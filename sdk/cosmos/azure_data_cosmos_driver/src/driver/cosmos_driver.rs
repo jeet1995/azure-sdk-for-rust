@@ -4916,6 +4916,52 @@ impl CosmosDriver {
         Ok(Some(ranges.to_vec()))
     }
 
+    /// Resolves all partition key ranges for `container`, propagating topology
+    /// fetch and refresh errors instead of falling back to a stale cached map.
+    #[cfg(feature = "unstable_change_feed_processor")]
+    #[allow(dead_code)] // Consumed by CFP bootstrapper and split recovery in Slices 2-3.
+    pub(crate) async fn resolve_all_partition_key_ranges_or_err(
+        &self,
+        container: &ContainerReference,
+        force_refresh: bool,
+        options: OperationOptions,
+    ) -> crate::error::Result<Vec<crate::models::partition_key_range::PartitionKeyRange>> {
+        let deadline = self
+            .operation_options_view(&options)
+            .end_to_end_latency_policy()
+            .map(|policy| Instant::now() + policy.timeout());
+        let routing_map = self
+            .pk_range_cache
+            .try_lookup_shared_for_session(
+                container,
+                force_refresh,
+                self.pk_range_page_fetcher(options, deadline),
+                deadline,
+            )
+            .await
+            .map_err(crate::error::CosmosError::into_public_error)?;
+        let Some(routing_map) = routing_map else {
+            return Err(crate::error::CosmosError::builder()
+                .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
+                .with_message(format!(
+                    "partition key ranges could not be resolved for container '{}'",
+                    container.rid()
+                ))
+                .build());
+        };
+        let ranges = routing_map.ranges();
+        if ranges.is_empty() {
+            return Err(crate::error::CosmosError::builder()
+                .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
+                .with_message(format!(
+                    "partition key range routing map is empty for container '{}'",
+                    container.rid()
+                ))
+                .build());
+        }
+        Ok(ranges.to_vec())
+    }
+
     /// Returns the partition key ranges covering the given partition key.
     ///
     /// Handles both full keys (single range via point lookup) and prefix keys

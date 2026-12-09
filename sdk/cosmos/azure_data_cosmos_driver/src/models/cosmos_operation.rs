@@ -171,6 +171,11 @@ pub struct CosmosOperation {
     /// `None` means strategy resolution has not classified the operation and
     /// therefore fails closed.
     patch_retry_safe: Option<bool>,
+    /// Explicit per-operation opt-out of ambiguous-outcome retries (e.g., for
+    /// conditional lease-store mutations where a silent retry after a committed
+    /// lost-response write would turn into a false 409/412/404).
+    #[cfg(feature = "unstable_change_feed_processor")]
+    allow_ambiguous_outcome_retry: bool,
     /// `true` when the caller asked for a **text** payload over a binary wire
     /// (`BinaryEncodingOptions::request_text_response`) and this operation
     /// negotiated binary anyway. Recorded at negotiation time so pipeline nodes
@@ -738,6 +743,14 @@ impl CosmosOperation {
         self
     }
 
+    /// Opts this operation out of retries after ambiguous failures (`408`,
+    /// `500`/`502`/`504`, or sent/unknown transport drops).
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) fn without_ambiguous_outcome_retry(mut self) -> Self {
+        self.allow_ambiguous_outcome_retry = false;
+        self
+    }
+
     /// Returns whether PATCH strategy resolution classified this operation.
     pub(crate) fn patch_strategy_is_resolved(&self) -> bool {
         self.patch_retry_safe.is_some()
@@ -809,6 +822,8 @@ impl CosmosOperation {
             change_feed_start: None,
             is_patch_sub_operation: false,
             patch_retry_safe: None,
+            #[cfg(feature = "unstable_change_feed_processor")]
+            allow_ambiguous_outcome_retry: true,
             transcodes_response_to_text: false,
             resolved_utf8_decoding_mode: Utf8DecodingMode::Strict,
             internal_read_routing: InternalReadRouting::Default,
@@ -1419,6 +1434,10 @@ impl CosmosOperation {
     /// cross-region failover in the operation pipeline, and the same-endpoint
     /// shard retry in the transport pipeline.
     pub fn allows_ambiguous_outcome_retry(&self) -> bool {
+        #[cfg(feature = "unstable_change_feed_processor")]
+        if !self.allow_ambiguous_outcome_retry {
+            return false;
+        }
         match self.operation_type {
             OperationType::Execute | OperationType::DeleteByPartitionKey => false,
             OperationType::Patch => self.patch_retry_safe.unwrap_or(false),
@@ -1993,6 +2012,30 @@ mod tests {
                 "{:?} must stay eligible for retry after an ambiguous failure",
                 op.operation_type()
             );
+        }
+    }
+
+    #[cfg(feature = "unstable_change_feed_processor")]
+    #[test]
+    fn without_ambiguous_outcome_retry_disables_ambiguous_retries_on_mutations() {
+        let pk = PartitionKey::from("pk1");
+        let item = |op: fn(ItemReference) -> CosmosOperation| {
+            op(ItemReference::from_name(
+                &test_container(),
+                pk.clone(),
+                "doc1",
+            ))
+        };
+
+        for op in [
+            item(CosmosOperation::create_item),
+            item(CosmosOperation::replace_item),
+            item(CosmosOperation::delete_item),
+        ] {
+            assert!(op.allows_ambiguous_outcome_retry());
+            assert!(!op
+                .without_ambiguous_outcome_retry()
+                .allows_ambiguous_outcome_retry());
         }
     }
 
