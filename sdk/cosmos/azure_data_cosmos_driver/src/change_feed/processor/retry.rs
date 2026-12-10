@@ -1,9 +1,15 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Monotonic retry, timeout, and panic-isolation helpers for CFP I/O.
+//! Monotonic retry, timeout, and panic-isolation boundary for CFP I/O.
 //!
-//! Implements the timing and retry rules from Spec 0034: Change feed processor.
+//! Implements the timing and retry rules from Spec 0034: Change feed processor §7.
+//!
+//! # Layout
+//!
+//! 1. Lease-store retries & panic isolation (`30s` budget, up to 6 attempts)
+//! 2. Source change-feed read retries (`6s` per attempt, positive `Retry-After` on `429`/`5xx`)
+//! 3. Shared monotonic timeout & cancellation primitives
 
 use crate::{
     change_feed::processor::lease_store::{CancellationSignal, LeaseStoreContext, LeaseStoreError},
@@ -24,6 +30,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+// =============================================================================
+// 1. Lease-Store Retries & Panic Isolation
+// =============================================================================
+
 /// Default monotonic per-operation budget for lease-store calls.
 pub(crate) const LEASE_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -33,34 +43,129 @@ pub(crate) const LEASE_OPERATION_MAX_ATTEMPTS: u32 = 6;
 /// Default exponential backoff schedule (milliseconds) between lease-store retries.
 pub(crate) const LEASE_RETRY_BACKOFF_MS: [u64; 5] = [100, 200, 400, 800, 1600];
 
-/// Per-attempt monotonic timeout for source change feed reads.
-pub(crate) const SOURCE_IO_TIMEOUT: Duration = Duration::from_secs(6);
-
-/// Maximum total outer invocations for a source change feed read.
-pub(crate) const SOURCE_READ_MAX_ATTEMPTS: u32 = 6;
-
-fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
-    if let Some(msg) = payload.downcast_ref::<&str>() {
-        (*msg).to_owned()
-    } else if let Some(msg) = payload.downcast_ref::<String>() {
-        msg.clone()
-    } else {
-        "non-string panic payload".to_owned()
-    }
+#[derive(Clone, Copy)]
+enum StoreOperationKind {
+    Read,
+    Mutation,
 }
 
-fn store_panic_error(operation: &str, payload: Box<dyn Any + Send>) -> LeaseStoreError {
-    let detail = panic_payload_message(payload);
-    tracing::error!(
-        target: "cfp",
-        event = "cfp.store_panic",
+/// Executes a read-only lease-store operation (`validate`, `read`, `list`)
+/// with the unified `30s` monotonic budget and up to 6 retry attempts.
+pub(crate) async fn execute_lease_store_read<F, Fut, T>(
+    operation: &str,
+    clock: &Clock,
+    cancellation: Option<&CancellationSignal>,
+    make_future: F,
+) -> Result<T, LeaseStoreError>
+where
+    F: FnMut(LeaseStoreContext) -> Fut,
+    Fut: Future<Output = Result<T, LeaseStoreError>>,
+{
+    execute_lease_store_op(
         operation,
-        panic = %detail,
-        "lease store provider panicked; treating write outcome as unknown"
-    );
-    LeaseStoreError::permanent(io::Error::other(format!(
-        "lease store '{operation}' panicked: {detail}"
-    )))
+        StoreOperationKind::Read,
+        clock,
+        None,
+        cancellation,
+        make_future,
+    )
+    .await
+}
+
+/// Executes a mutating lease-store operation (`create`, `replace`, `delete`)
+/// with the unified `30s` monotonic budget (optionally capped by
+/// `authority_expiry`) and up to 6 attempts on proven `NotApplied` errors.
+pub(crate) async fn execute_lease_store_mutation<F, Fut, T>(
+    operation: &str,
+    clock: &Clock,
+    authority_expiry: Option<Instant>,
+    cancellation: Option<&CancellationSignal>,
+    make_future: F,
+) -> Result<T, LeaseStoreError>
+where
+    F: FnMut(LeaseStoreContext) -> Fut,
+    Fut: Future<Output = Result<T, LeaseStoreError>>,
+{
+    execute_lease_store_op(
+        operation,
+        StoreOperationKind::Mutation,
+        clock,
+        authority_expiry,
+        cancellation,
+        make_future,
+    )
+    .await
+}
+
+async fn execute_lease_store_op<F, Fut, T>(
+    operation: &str,
+    kind: StoreOperationKind,
+    clock: &Clock,
+    authority_expiry: Option<Instant>,
+    cancellation: Option<&CancellationSignal>,
+    mut make_future: F,
+) -> Result<T, LeaseStoreError>
+where
+    F: FnMut(LeaseStoreContext) -> Fut,
+    Fut: Future<Output = Result<T, LeaseStoreError>>,
+{
+    let default_deadline = clock.now() + LEASE_OPERATION_TIMEOUT;
+    let deadline = match authority_expiry {
+        Some(expiry) => default_deadline.min(expiry),
+        None => default_deadline,
+    };
+
+    for attempt in 1..=LEASE_OPERATION_MAX_ATTEMPTS {
+        let result =
+            invoke_store_once(operation, clock, deadline, cancellation, &mut make_future).await;
+        let err = match result {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
+        };
+
+        let retryable = match kind {
+            StoreOperationKind::Read => err.is_transient(),
+            StoreOperationKind::Mutation => err.is_transient() && err.is_write_not_applied(),
+        };
+
+        if !retryable || attempt == LEASE_OPERATION_MAX_ATTEMPTS {
+            return Err(err);
+        }
+
+        let remaining = deadline.saturating_duration_since(clock.now());
+        if remaining.is_zero() {
+            // Preserve the confirmed NotApplied error rather than synthesizing an Unknown timeout.
+            return Err(err);
+        }
+
+        let default_delay = Duration::from_millis(
+            LEASE_RETRY_BACKOFF_MS
+                .get((attempt - 1) as usize)
+                .copied()
+                .unwrap_or(1600),
+        );
+        let wait = err.retry_after().unwrap_or(default_delay).min(remaining);
+
+        tracing::debug!(
+            target: "cfp",
+            event = "cfp.retry_scheduled",
+            operation,
+            attempt,
+            delay_ms = wait.as_millis() as u64,
+            "scheduling lease store retry"
+        );
+
+        if !sleep_or_cancel(clock, wait, cancellation).await {
+            return Err(err);
+        }
+
+        if clock.now() >= deadline {
+            // Backoff sleep reached the deadline after a confirmed failure; return it verbatim.
+            return Err(err);
+        }
+    }
+
+    unreachable!("retry loop always returns on attempt == LEASE_OPERATION_MAX_ATTEMPTS")
 }
 
 /// Invokes a single lease-store operation with synchronous and asynchronous
@@ -93,31 +198,167 @@ where
     };
 
     let guarded = AssertUnwindSafe(fut).catch_unwind();
-    let timed = with_timeout(remaining, guarded, clock.clone());
-    let outcome = match cancellation {
+    match await_with_timeout_and_cancel(guarded, remaining, clock, cancellation).await {
+        TimedOutcome::Completed(Ok(result)) => result,
+        TimedOutcome::Completed(Err(payload)) => Err(store_panic_error(operation, payload)),
+        TimedOutcome::TimedOut => Err(LeaseStoreError::transient(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("lease store '{operation}' timed out after monotonic budget elapsed"),
+        ))),
+        TimedOutcome::Cancelled => Err(LeaseStoreError::transient(io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!("lease store '{operation}' cancelled while in flight"),
+        ))),
+    }
+}
+
+fn store_panic_error(operation: &str, payload: Box<dyn Any + Send>) -> LeaseStoreError {
+    let detail = panic_payload_message(payload);
+    tracing::error!(
+        target: "cfp",
+        event = "cfp.store_panic",
+        operation,
+        panic = %detail,
+        "lease store provider panicked; treating write outcome as unknown"
+    );
+    LeaseStoreError::permanent(io::Error::other(format!(
+        "lease store '{operation}' panicked: {detail}"
+    )))
+}
+
+fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+// =============================================================================
+// 2. Source Change-Feed Read Retries
+// =============================================================================
+
+/// Per-attempt monotonic timeout for source change feed reads.
+pub(crate) const SOURCE_IO_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Maximum total outer invocations for a source change feed read.
+pub(crate) const SOURCE_READ_MAX_ATTEMPTS: u32 = 6;
+
+/// Executes a source change feed read with a `6s` monotonic timeout per attempt
+/// and up to 6 total invocations, retrying only on `429` or `5xx` with a
+/// positive `Retry-After` header and waiting the full header delay.
+#[allow(dead_code)] // Used by polling runtime in Slice 3.
+pub(crate) async fn execute_source_read<F, Fut, T>(
+    clock: &Clock,
+    cancellation: Option<&CancellationSignal>,
+    mut read_fn: F,
+) -> crate::error::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = crate::error::Result<T>>,
+{
+    for attempt in 1..=SOURCE_READ_MAX_ATTEMPTS {
+        if cancellation.is_some_and(CancellationSignal::is_cancelled) {
+            return Err(source_timeout_error("source change feed read cancelled"));
+        }
+
+        let error =
+            match await_with_timeout_and_cancel(read_fn(), SOURCE_IO_TIMEOUT, clock, cancellation)
+                .await
+            {
+                TimedOutcome::Completed(Ok(value)) => return Ok(value),
+                TimedOutcome::Completed(Err(error)) => error,
+                TimedOutcome::TimedOut => {
+                    return Err(source_timeout_error(format!(
+                        "source change feed read timed out after {SOURCE_IO_TIMEOUT:?}"
+                    )));
+                }
+                TimedOutcome::Cancelled => {
+                    return Err(source_timeout_error(
+                        "source change feed read cancelled while in flight",
+                    ));
+                }
+            };
+
+        if attempt == SOURCE_READ_MAX_ATTEMPTS {
+            return Err(error);
+        }
+
+        let Some(retry_delay) = source_retry_after_delay(&error) else {
+            return Err(error);
+        };
+
+        tracing::debug!(
+            target: "cfp",
+            event = "cfp.retry_scheduled",
+            operation = "source_read",
+            attempt,
+            delay_ms = retry_delay.as_millis() as u64,
+            "scheduling source change feed retry after server Retry-After"
+        );
+
+        if !sleep_or_cancel(clock, retry_delay, cancellation).await {
+            return Err(error);
+        }
+    }
+
+    unreachable!("retry loop always returns on attempt == SOURCE_READ_MAX_ATTEMPTS")
+}
+
+/// Extracts the positive `Retry-After` delay from a `429` or `5xx` Cosmos error.
+fn source_retry_after_delay(error: &CosmosError) -> Option<Duration> {
+    let code = u16::from(error.status().status_code());
+    if code != 429 && !(500..600).contains(&code) {
+        return None;
+    }
+    let ms = error.wire_payload()?.headers().retry_after_ms?;
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+fn source_timeout_error(message: impl Into<String>) -> CosmosError {
+    CosmosError::builder()
+        .with_status(CosmosStatus::from_parts(
+            StatusCode::RequestTimeout,
+            Some(status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
+        ))
+        .with_message(message.into())
+        .build()
+}
+
+// =============================================================================
+// 3. Shared Monotonic Timeout & Cancellation Primitives
+// =============================================================================
+
+enum TimedOutcome<T> {
+    Completed(T),
+    TimedOut,
+    Cancelled,
+}
+
+async fn await_with_timeout_and_cancel<F: Future>(
+    fut: F,
+    timeout: Duration,
+    clock: &Clock,
+    cancellation: Option<&CancellationSignal>,
+) -> TimedOutcome<F::Output> {
+    let timed = with_timeout(timeout, fut, clock.clone());
+    let raced = match cancellation {
         Some(signal) => {
             let cancel = signal.cancelled();
             pin_mut!(timed, cancel);
             match future::select(timed, cancel).await {
                 Either::Left((res, _)) => res,
-                Either::Right(((), _)) => {
-                    return Err(LeaseStoreError::transient(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        format!("lease store '{operation}' cancelled while in flight"),
-                    )));
-                }
+                Either::Right(((), _)) => return TimedOutcome::Cancelled,
             }
         }
         None => timed.await,
     };
 
-    match outcome {
-        Ok(Ok(result)) => result,
-        Ok(Err(payload)) => Err(store_panic_error(operation, payload)),
-        Err(_) => Err(LeaseStoreError::transient(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("lease store '{operation}' timed out after monotonic budget elapsed"),
-        ))),
+    match raced {
+        Ok(output) => TimedOutcome::Completed(output),
+        Err(_) => TimedOutcome::TimedOut,
     }
 }
 
@@ -147,215 +388,6 @@ pub(crate) async fn sleep_or_cancel(
             true
         }
     }
-}
-
-/// Executes a read-only lease-store operation (`validate`, `read`, `list`)
-/// with the unified `30s` monotonic budget and up to 6 retry attempts.
-pub(crate) async fn execute_lease_store_read<F, Fut, T>(
-    operation: &str,
-    clock: &Clock,
-    cancellation: Option<&CancellationSignal>,
-    make_future: F,
-) -> Result<T, LeaseStoreError>
-where
-    F: FnMut(LeaseStoreContext) -> Fut,
-    Fut: Future<Output = Result<T, LeaseStoreError>>,
-{
-    execute_lease_store_op(operation, false, clock, None, cancellation, make_future).await
-}
-
-/// Executes a mutating lease-store operation (`create`, `replace`, `delete`)
-/// with the unified `30s` monotonic budget (optionally capped by
-/// `authority_expiry`) and up to 6 attempts on proven `NotApplied` errors.
-pub(crate) async fn execute_lease_store_mutation<F, Fut, T>(
-    operation: &str,
-    clock: &Clock,
-    authority_expiry: Option<Instant>,
-    cancellation: Option<&CancellationSignal>,
-    make_future: F,
-) -> Result<T, LeaseStoreError>
-where
-    F: FnMut(LeaseStoreContext) -> Fut,
-    Fut: Future<Output = Result<T, LeaseStoreError>>,
-{
-    execute_lease_store_op(
-        operation,
-        true,
-        clock,
-        authority_expiry,
-        cancellation,
-        make_future,
-    )
-    .await
-}
-
-async fn execute_lease_store_op<F, Fut, T>(
-    operation: &str,
-    is_mutation: bool,
-    clock: &Clock,
-    authority_expiry: Option<Instant>,
-    cancellation: Option<&CancellationSignal>,
-    mut make_future: F,
-) -> Result<T, LeaseStoreError>
-where
-    F: FnMut(LeaseStoreContext) -> Fut,
-    Fut: Future<Output = Result<T, LeaseStoreError>>,
-{
-    let default_deadline = clock.now() + LEASE_OPERATION_TIMEOUT;
-    let deadline = match authority_expiry {
-        Some(expiry) => default_deadline.min(expiry),
-        None => default_deadline,
-    };
-
-    for attempt in 1..=LEASE_OPERATION_MAX_ATTEMPTS {
-        let result =
-            invoke_store_once(operation, clock, deadline, cancellation, &mut make_future).await;
-        let err = match result {
-            Ok(value) => return Ok(value),
-            Err(err) => err,
-        };
-
-        let retryable = if is_mutation {
-            err.is_transient() && err.is_write_not_applied()
-        } else {
-            err.is_transient()
-        };
-
-        if !retryable || attempt == LEASE_OPERATION_MAX_ATTEMPTS {
-            return Err(err);
-        }
-
-        let remaining = deadline.saturating_duration_since(clock.now());
-        if remaining.is_zero() {
-            // Preserve the confirmed NotApplied error rather than synthesizing an Unknown timeout.
-            return Err(err);
-        }
-
-        let default_delay = Duration::from_millis(
-            LEASE_RETRY_BACKOFF_MS
-                .get((attempt - 1) as usize)
-                .copied()
-                .unwrap_or(1600),
-        );
-        let requested_delay = err.retry_after().unwrap_or(default_delay);
-        let wait = requested_delay.min(remaining);
-
-        tracing::debug!(
-            target: "cfp",
-            event = "cfp.retry_scheduled",
-            operation,
-            attempt,
-            delay_ms = wait.as_millis() as u64,
-            "scheduling lease store retry"
-        );
-
-        if !sleep_or_cancel(clock, wait, cancellation).await {
-            return Err(err);
-        }
-
-        if clock.now() >= deadline {
-            // Backoff sleep reached the deadline after a confirmed failure; return it verbatim.
-            return Err(err);
-        }
-    }
-
-    unreachable!("retry loop always returns on attempt == LEASE_OPERATION_MAX_ATTEMPTS")
-}
-
-/// Extracts the positive `Retry-After` delay from a `429` or `5xx` Cosmos error.
-fn source_retry_after_delay(error: &CosmosError) -> Option<Duration> {
-    let code = u16::from(error.status().status_code());
-    if code != 429 && !(500..600).contains(&code) {
-        return None;
-    }
-    let ms = error.wire_payload()?.headers().retry_after_ms?;
-    (ms > 0).then(|| Duration::from_millis(ms))
-}
-
-/// Executes a source change feed read with a `6s` monotonic timeout per attempt
-/// and up to 6 total invocations, retrying only on `429` or `5xx` with a
-/// positive `Retry-After` header and waiting the full header delay.
-#[allow(dead_code)] // Used by polling runtime in Slice 3.
-pub(crate) async fn execute_source_read<F, Fut, T>(
-    clock: &Clock,
-    cancellation: Option<&CancellationSignal>,
-    mut read_fn: F,
-) -> crate::error::Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = crate::error::Result<T>>,
-{
-    for attempt in 1..=SOURCE_READ_MAX_ATTEMPTS {
-        if cancellation.is_some_and(CancellationSignal::is_cancelled) {
-            return Err(CosmosError::builder()
-                .with_status(CosmosStatus::from_parts(
-                    StatusCode::RequestTimeout,
-                    Some(status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
-                ))
-                .with_message("source change feed read cancelled")
-                .build());
-        }
-
-        let timed = with_timeout(SOURCE_IO_TIMEOUT, read_fn(), clock.clone());
-        let attempt_result = match cancellation {
-            Some(signal) => {
-                let cancel = signal.cancelled();
-                pin_mut!(timed, cancel);
-                match future::select(timed, cancel).await {
-                    Either::Left((res, _)) => res,
-                    Either::Right(((), _)) => {
-                        return Err(CosmosError::builder()
-                            .with_status(CosmosStatus::from_parts(
-                                StatusCode::RequestTimeout,
-                                Some(status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
-                            ))
-                            .with_message("source change feed read cancelled while in flight")
-                            .build());
-                    }
-                }
-            }
-            None => timed.await,
-        };
-
-        let error = match attempt_result {
-            Ok(Ok(value)) => return Ok(value),
-            Ok(Err(error)) => error,
-            Err(_) => {
-                return Err(CosmosError::builder()
-                    .with_status(CosmosStatus::from_parts(
-                        StatusCode::RequestTimeout,
-                        Some(status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
-                    ))
-                    .with_message(format!(
-                        "source change feed read timed out after {SOURCE_IO_TIMEOUT:?}"
-                    ))
-                    .build());
-            }
-        };
-
-        if attempt == SOURCE_READ_MAX_ATTEMPTS {
-            return Err(error);
-        }
-
-        let Some(retry_delay) = source_retry_after_delay(&error) else {
-            return Err(error);
-        };
-
-        tracing::debug!(
-            target: "cfp",
-            event = "cfp.retry_scheduled",
-            operation = "source_read",
-            attempt,
-            delay_ms = retry_delay.as_millis() as u64,
-            "scheduling source change feed retry after server Retry-After"
-        );
-
-        if !sleep_or_cancel(clock, retry_delay, cancellation).await {
-            return Err(error);
-        }
-    }
-
-    unreachable!("retry loop always returns on attempt == SOURCE_READ_MAX_ATTEMPTS")
 }
 
 #[cfg(test)]
