@@ -7,6 +7,16 @@
 //! processor §5 using 100% monotonic clock decisions, bounded concurrent lease
 //! creation, in-memory full-coverage verification, and refreshed container
 //! retention across recreations.
+//!
+//! # Layout
+//!
+//! 1. Protocol constants & contract types (`BootstrapConfig`, `BootstrappedWorkload`, `Bootstrapper`)
+//! 2. Top-level 7-step orchestration (`bootstrap`, `initialize_under_lock`)
+//! 3. `.info` marker read/publish helpers (Steps 2, 4a, 6)
+//! 4. `.lock` exclusivity, `15s` renewal, `60s` takeover, and release (Steps 3, 7)
+//! 5. Lease listing and atomic creation helpers (Steps 4c, 4e)
+//! 6. Pure EPK range-coverage & overlap planner (Steps 4d, 5)
+//! 7. Source topology seam (`BootstrapTopologySource`) & error mapping helpers
 
 use crate::{
     change_feed::processor::{
@@ -44,6 +54,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+// =============================================================================
+// 1. Protocol Constants & Contract Types
+// =============================================================================
+
 /// Monotonic duration a `.lock` concurrency token must remain unchanged before
 /// a waiting worker may take it over via conditional `replace`.
 pub(crate) const BOOTSTRAP_LOCK_EXPIRATION: Duration = Duration::from_secs(60);
@@ -71,102 +85,15 @@ pub(crate) struct BootstrapConfig {
     pub lease_verification_enabled_on_restart: bool,
 }
 
-/// Verified bootstrap output retained by the runtime for subsequent polling,
-/// split recovery, and monitoring.
+/// Resolved workload metadata produced by [`Bootstrapper::bootstrap`] and
+/// retained by the runtime for subsequent polling, split recovery, and monitoring.
 #[allow(dead_code)] // Consumed by SupervisorActor in Slice 3.
 #[derive(Clone, Debug)]
-pub(crate) struct BootstrapOutcome {
+pub(crate) struct BootstrappedWorkload {
     /// Refreshed source container reference (reflecting any pre-start recreation).
     pub container: ContainerReference,
     pub workload_identity: WorkloadIdentity,
     pub workload_key: String,
-}
-
-/// Narrow source-metadata seam used by [`Bootstrapper`] so production uses
-/// [`CosmosDriver`] while Tier 1/2 tests drive deterministic topologies.
-#[async_trait]
-pub(crate) trait BootstrapTopologySource: Send + Sync {
-    async fn refresh_container(
-        &self,
-        container: &ContainerReference,
-    ) -> crate::error::Result<ContainerReference>;
-
-    async fn resolve_account_id(&self) -> crate::error::Result<String>;
-
-    async fn resolve_partition_key_ranges(
-        &self,
-        container: &ContainerReference,
-        force_refresh: bool,
-    ) -> crate::error::Result<Vec<PartitionKeyRange>>;
-}
-
-#[async_trait]
-impl BootstrapTopologySource for CosmosDriver {
-    async fn refresh_container(
-        &self,
-        container: &ContainerReference,
-    ) -> crate::error::Result<ContainerReference> {
-        let refreshed = self
-            .refresh_container_if_recreated(container, OperationOptions::default())
-            .await?;
-        Ok(refreshed.unwrap_or_else(|| container.clone()))
-    }
-
-    async fn resolve_account_id(&self) -> crate::error::Result<String> {
-        CosmosDriver::resolve_account_id(self).await
-    }
-
-    async fn resolve_partition_key_ranges(
-        &self,
-        container: &ContainerReference,
-        force_refresh: bool,
-    ) -> crate::error::Result<Vec<PartitionKeyRange>> {
-        self.resolve_all_partition_key_ranges_or_err(
-            container,
-            force_refresh,
-            OperationOptions::default(),
-        )
-        .await
-    }
-}
-
-fn bad_request(message: impl Into<String>) -> CosmosError {
-    CosmosError::builder()
-        .with_status(CosmosStatus::new(StatusCode::BadRequest))
-        .with_message(message.into())
-        .build()
-}
-
-fn cancelled_error(message: &'static str) -> CosmosError {
-    CosmosError::builder()
-        .with_status(CosmosStatus::from_parts(
-            StatusCode::RequestTimeout,
-            Some(status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
-        ))
-        .with_message(message)
-        .build()
-}
-
-fn map_store_error(operation: &str, err: LeaseStoreError) -> CosmosError {
-    if let Some(cosmos_err) = err.source().and_then(|s| s.downcast_ref::<CosmosError>()) {
-        return cosmos_err.clone();
-    }
-    let status = if err.is_transient() {
-        CosmosStatus::new(StatusCode::ServiceUnavailable)
-    } else {
-        CosmosStatus::new(StatusCode::InternalServerError)
-    };
-    CosmosError::builder()
-        .with_status(status)
-        .with_message(format!("lease store '{operation}' failed: {err}"))
-        .with_source(err)
-        .build()
-}
-
-/// Returns `true` strictly after `BOOTSTRAP_LOCK_EXPIRATION` (`> 60s`) has
-/// elapsed monotonically since `first_seen`.
-pub(crate) fn is_bootstrap_lock_expired(first_seen: Instant, now: Instant) -> bool {
-    now.saturating_duration_since(first_seen) > BOOTSTRAP_LOCK_EXPIRATION
 }
 
 /// Resolved workload and worker identity shared across all steps of one bootstrap run.
@@ -188,6 +115,10 @@ pub(crate) struct Bootstrapper {
     clock: Clock,
 }
 
+// =============================================================================
+// 2. Top-Level 7-Step Orchestration
+// =============================================================================
+
 #[allow(dead_code)] // Invoked by SupervisorActor in Slice 3.
 impl Bootstrapper {
     pub(crate) fn new(
@@ -208,7 +139,7 @@ impl Bootstrapper {
         &self,
         config: &BootstrapConfig,
         cancellation: Option<&CancellationSignal>,
-    ) -> crate::error::Result<BootstrapOutcome> {
+    ) -> crate::error::Result<BootstrappedWorkload> {
         validate_workload_name(&config.workload_name)?;
         validate_worker_name(&config.worker_name)?;
 
@@ -254,7 +185,7 @@ impl Bootstrapper {
                 fast_path = true,
                 "CFP bootstrap completed via .info fast path"
             );
-            return Ok(BootstrapOutcome {
+            return Ok(BootstrappedWorkload {
                 container,
                 workload_identity: session.workload_identity,
                 workload_key: session.workload_key,
@@ -336,7 +267,7 @@ impl Bootstrapper {
                     fast_path = false,
                     "CFP bootstrap completed"
                 );
-                Ok(BootstrapOutcome {
+                Ok(BootstrappedWorkload {
                     container,
                     workload_identity: session.workload_identity,
                     workload_key: session.workload_key,
@@ -366,6 +297,114 @@ impl Bootstrapper {
         }
     }
 
+    async fn initialize_under_lock(
+        &self,
+        config: &BootstrapConfig,
+        container: &ContainerReference,
+        session: &BootstrapSession<'_>,
+        lock_lost: &CancellationSource,
+        cancellation: &CancellationSignal,
+    ) -> crate::error::Result<()> {
+        // Step 4a: Re-read `.info` after acquiring `.lock`.
+        let info_exists = self
+            .read_and_validate_info(session, Some(cancellation))
+            .await?
+            .is_some();
+
+        if info_exists && !config.lease_verification_enabled_on_restart {
+            return Ok(());
+        }
+
+        // Step 4b: Discover source partition key ranges via error-propagating lookup.
+        let pk_ranges = self
+            .topology
+            .resolve_partition_key_ranges(container, true)
+            .await?;
+        let mut discovered_ranges = Vec::with_capacity(pk_ranges.len());
+        for pkr in &pk_ranges {
+            discovered_ranges.push(FeedRange::try_from(pkr)?);
+        }
+
+        // Step 4c: List existing leases for this workload (30s budget per page).
+        let existing_leases = self.list_existing_leases(session, cancellation).await?;
+
+        // Step 4d: Compute missing ranges via O(P log P + L log L) linear matching.
+        let missing_ranges =
+            plan_missing_ranges(&discovered_ranges, &existing_leases, info_exists)?;
+
+        if info_exists && missing_ranges.is_empty() {
+            // Complete coverage already confirmed and `.info` already exists.
+            return Ok(());
+        }
+
+        // Step 4e: Create only missing leases with bounded concurrency.
+        let mut confirmed_new_ranges = Vec::with_capacity(missing_ranges.len());
+        let mut create_stream =
+            stream::iter(missing_ranges.into_iter().map(|feed_range| async move {
+                if lock_lost.is_cancelled() || cancellation.is_cancelled() {
+                    return Err(cancelled_error(
+                        "bootstrap aborted before admitting new lease create",
+                    ));
+                }
+                self.create_or_validate_lease(session, &feed_range, cancellation)
+                    .await?;
+                Ok(feed_range)
+            }))
+            .buffer_unordered(BOOTSTRAP_CREATE_CONCURRENCY);
+
+        let mut first_create_error: Option<CosmosError> = None;
+        while let Some(result) = create_stream.next().await {
+            match result {
+                Ok(range) => confirmed_new_ranges.push(range),
+                Err(err) => {
+                    if first_create_error.is_none() {
+                        first_create_error = Some(err);
+                    }
+                    // Continue draining already-admitted in-flight creates so all issued
+                    // creates settle before `.lock` release, while stopping further work
+                    // if lock was lost.
+                    if lock_lost.is_cancelled() {
+                        break;
+                    }
+                }
+            }
+        }
+        // Drop remaining unpolled stream items (already-started ones finish cleanly above).
+        drop(create_stream);
+
+        if let Some(err) = first_create_error {
+            return Err(err);
+        }
+        if lock_lost.is_cancelled() || cancellation.is_cancelled() {
+            return Err(cancelled_error(
+                "bootstrap lost .lock or was cancelled before publishing .info",
+            ));
+        }
+
+        // Step 5: Verify full `["", "FF")` coverage in memory (no redundant re-list).
+        let mut all_ranges: Vec<FeedRange> = existing_leases
+            .iter()
+            .map(|lease| lease.feed_range.clone())
+            .collect();
+        all_ranges.extend(confirmed_new_ranges);
+        if !union_covers_full_keyspace(&all_ranges) {
+            return Err(bad_request(
+                "in-memory bootstrap coverage verification failed: leases do not cover [\"\", \"FF\")",
+            ));
+        }
+
+        // Step 6: Publish `.info` (create-only; validate on AlreadyExists or Unknown).
+        if !info_exists {
+            self.publish_info(session, cancellation).await?;
+        }
+
+        Ok(())
+    }
+
+    // =========================================================================
+    // 3. `.info` Marker Helpers (Steps 2, 4a, 6)
+    // =========================================================================
+
     async fn read_and_validate_info(
         &self,
         session: &BootstrapSession<'_>,
@@ -389,6 +428,66 @@ impl Bootstrapper {
             ))),
         }
     }
+
+    async fn publish_info(
+        &self,
+        session: &BootstrapSession<'_>,
+        cancellation: &CancellationSignal,
+    ) -> crate::error::Result<()> {
+        let info = CoordinationRecord::Info(InfoRecord {
+            id: INFO_RECORD_ID.to_owned(),
+            workload_identity: session.workload_identity.clone(),
+            feed_mode: session.feed_mode,
+        });
+        let payload = info.to_json_bytes()?;
+
+        let result = execute_lease_store_mutation(
+            "create_info",
+            &self.clock,
+            None,
+            Some(cancellation),
+            |ctx| {
+                let store = Arc::clone(&self.store);
+                let key = session.workload_key.clone();
+                let body = payload.clone();
+                async move { store.create(&ctx, &key, INFO_RECORD_ID, &body).await }
+            },
+        )
+        .await;
+
+        match result {
+            Ok(CreateOutcome::Applied(_)) => Ok(()),
+            Ok(CreateOutcome::AlreadyExists) => {
+                if self
+                    .read_and_validate_info(session, Some(cancellation))
+                    .await?
+                    .is_some()
+                {
+                    Ok(())
+                } else {
+                    Err(bad_request(
+                        "bootstrap .info reported AlreadyExists but read-back returned None",
+                    ))
+                }
+            }
+            Err(err) if err.is_transient() && !err.is_write_not_applied() => {
+                if self
+                    .read_and_validate_info(session, Some(cancellation))
+                    .await?
+                    .is_some()
+                {
+                    Ok(())
+                } else {
+                    Err(map_store_error("create_info", err))
+                }
+            }
+            Err(err) => Err(map_store_error("create_info", err)),
+        }
+    }
+
+    // =========================================================================
+    // 4. `.lock` Exclusivity, Renewal, & Release (Steps 3, 7)
+    // =========================================================================
 
     async fn acquire_lock(
         &self,
@@ -673,109 +772,9 @@ impl Bootstrapper {
         }
     }
 
-    async fn initialize_under_lock(
-        &self,
-        config: &BootstrapConfig,
-        container: &ContainerReference,
-        session: &BootstrapSession<'_>,
-        lock_lost: &CancellationSource,
-        cancellation: &CancellationSignal,
-    ) -> crate::error::Result<()> {
-        // Step 4a: Re-read `.info` after acquiring `.lock`.
-        let info_exists = self
-            .read_and_validate_info(session, Some(cancellation))
-            .await?
-            .is_some();
-
-        if info_exists && !config.lease_verification_enabled_on_restart {
-            return Ok(());
-        }
-
-        // Step 4b: Discover source partition key ranges via error-propagating lookup.
-        let pk_ranges = self
-            .topology
-            .resolve_partition_key_ranges(container, true)
-            .await?;
-        let mut discovered_ranges = Vec::with_capacity(pk_ranges.len());
-        for pkr in &pk_ranges {
-            discovered_ranges.push(FeedRange::try_from(pkr)?);
-        }
-
-        // Step 4c: List existing leases for this workload (30s budget per page).
-        let existing_leases = self.list_existing_leases(session, cancellation).await?;
-
-        // Step 4d: Compute missing ranges via O(P log P + L log L) linear matching.
-        let missing_ranges =
-            plan_missing_ranges(&discovered_ranges, &existing_leases, info_exists)?;
-
-        if info_exists && missing_ranges.is_empty() {
-            // Complete coverage already confirmed and `.info` already exists.
-            return Ok(());
-        }
-
-        // Step 4e: Create only missing leases with bounded concurrency.
-        let mut confirmed_new_ranges = Vec::with_capacity(missing_ranges.len());
-        let mut create_stream =
-            stream::iter(missing_ranges.into_iter().map(|feed_range| async move {
-                if lock_lost.is_cancelled() || cancellation.is_cancelled() {
-                    return Err(cancelled_error(
-                        "bootstrap aborted before admitting new lease create",
-                    ));
-                }
-                self.create_or_validate_lease(session, &feed_range, cancellation)
-                    .await?;
-                Ok(feed_range)
-            }))
-            .buffer_unordered(BOOTSTRAP_CREATE_CONCURRENCY);
-
-        let mut first_create_error: Option<CosmosError> = None;
-        while let Some(result) = create_stream.next().await {
-            match result {
-                Ok(range) => confirmed_new_ranges.push(range),
-                Err(err) => {
-                    if first_create_error.is_none() {
-                        first_create_error = Some(err);
-                    }
-                    // Continue draining already-admitted in-flight creates so all issued
-                    // creates settle before `.lock` release, while stopping further work
-                    // if lock was lost.
-                    if lock_lost.is_cancelled() {
-                        break;
-                    }
-                }
-            }
-        }
-        // Drop remaining unpolled stream items (already-started ones finish cleanly above).
-        drop(create_stream);
-
-        if let Some(err) = first_create_error {
-            return Err(err);
-        }
-        if lock_lost.is_cancelled() || cancellation.is_cancelled() {
-            return Err(cancelled_error(
-                "bootstrap lost .lock or was cancelled before publishing .info",
-            ));
-        }
-
-        // Step 5: Verify full `["", "FF")` coverage in memory (no redundant re-list).
-        let mut all_ranges: Vec<FeedRange> = existing_leases
-            .iter()
-            .map(|lease| lease.feed_range.clone())
-            .collect();
-        all_ranges.extend(confirmed_new_ranges);
-        if !union_covers_full_keyspace(&all_ranges) {
-            return Err(bad_request(
-                "in-memory bootstrap coverage verification failed: leases do not cover [\"\", \"FF\")",
-            ));
-        }
-
-        // Step 6: Publish `.info` (create-only; validate on AlreadyExists or Unknown).
-        if !info_exists {
-            self.publish_info(session, cancellation).await?;
-        }
-
-        Ok(())
-    }
+    // =========================================================================
+    // 5. Lease Listing & Atomic Creation Helpers (Steps 4c, 4e)
+    // =========================================================================
 
     async fn list_existing_leases(
         &self,
@@ -913,143 +912,17 @@ impl Bootstrapper {
             ))),
         }
     }
-
-    async fn publish_info(
-        &self,
-        session: &BootstrapSession<'_>,
-        cancellation: &CancellationSignal,
-    ) -> crate::error::Result<()> {
-        let info = CoordinationRecord::Info(InfoRecord {
-            id: INFO_RECORD_ID.to_owned(),
-            workload_identity: session.workload_identity.clone(),
-            feed_mode: session.feed_mode,
-        });
-        let payload = info.to_json_bytes()?;
-
-        let result = execute_lease_store_mutation(
-            "create_info",
-            &self.clock,
-            None,
-            Some(cancellation),
-            |ctx| {
-                let store = Arc::clone(&self.store);
-                let key = session.workload_key.clone();
-                let body = payload.clone();
-                async move { store.create(&ctx, &key, INFO_RECORD_ID, &body).await }
-            },
-        )
-        .await;
-
-        match result {
-            Ok(CreateOutcome::Applied(_)) => Ok(()),
-            Ok(CreateOutcome::AlreadyExists) => {
-                if self
-                    .read_and_validate_info(session, Some(cancellation))
-                    .await?
-                    .is_some()
-                {
-                    Ok(())
-                } else {
-                    Err(bad_request(
-                        "bootstrap .info reported AlreadyExists but read-back returned None",
-                    ))
-                }
-            }
-            Err(err) if err.is_transient() && !err.is_write_not_applied() => {
-                if self
-                    .read_and_validate_info(session, Some(cancellation))
-                    .await?
-                    .is_some()
-                {
-                    Ok(())
-                } else {
-                    Err(map_store_error("create_info", err))
-                }
-            }
-            Err(err) => Err(map_store_error("create_info", err)),
-        }
-    }
 }
 
-/// Validates existing lease overlaps in `O(L)` after sorting by
-/// `(min_inclusive ASC, max_exclusive DESC)`.
-///
-/// Partial straddling overlaps and duplicate identical ranges are always
-/// rejected. Strict nested containment (`parent` contains `child`) is permitted
-/// only when `allow_nested_parent_child` is `true` (post-`.info` re-verification
-/// tolerating an interrupted 3-step split).
-fn validate_existing_overlaps(
-    sorted_leases: &[&LeaseDocument],
-    allow_nested_parent_child: bool,
-) -> crate::error::Result<()> {
-    let mut stack: Vec<&FeedRange> = Vec::new();
-    for lease in sorted_leases {
-        let range = &lease.feed_range;
-        while stack
-            .last()
-            .is_some_and(|top| top.max_exclusive() <= range.min_inclusive())
-        {
-            stack.pop();
-        }
-        if let Some(parent) = stack.last() {
-            if range.max_exclusive() > parent.max_exclusive() {
-                return Err(bad_request(format!(
-                    "partial overlapping leases detected: [{}, {}) overlaps [{}, {})",
-                    parent.min_inclusive().to_canonical_hex(),
-                    parent.max_exclusive().to_canonical_hex(),
-                    range.min_inclusive().to_canonical_hex(),
-                    range.max_exclusive().to_canonical_hex(),
-                )));
-            }
-            if range.min_inclusive() == parent.min_inclusive()
-                && range.max_exclusive() == parent.max_exclusive()
-            {
-                return Err(bad_request(format!(
-                    "duplicate lease range detected for '{}'",
-                    lease.id
-                )));
-            }
-            if !allow_nested_parent_child {
-                return Err(bad_request(format!(
-                    "overlapping leases detected before .info exists: [{}, {}) contains [{}, {})",
-                    parent.min_inclusive().to_canonical_hex(),
-                    parent.max_exclusive().to_canonical_hex(),
-                    range.min_inclusive().to_canonical_hex(),
-                    range.max_exclusive().to_canonical_hex(),
-                )));
-            }
-        }
-        stack.push(range);
-    }
-    Ok(())
+/// Returns `true` strictly after `BOOTSTRAP_LOCK_EXPIRATION` (`> 60s`) has
+/// elapsed monotonically since `first_seen`.
+pub(crate) fn is_bootstrap_lock_expired(first_seen: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(first_seen) > BOOTSTRAP_LOCK_EXPIRATION
 }
 
-/// Returns `true` if the union of `ranges` completely tiles `["", "FF")` with zero gaps.
-pub(crate) fn union_covers_full_keyspace(ranges: &[FeedRange]) -> bool {
-    if ranges.is_empty() {
-        return false;
-    }
-    let mut sorted: Vec<&FeedRange> = ranges.iter().collect();
-    sorted.sort_by(|a, b| {
-        a.min_inclusive()
-            .cmp(b.min_inclusive())
-            .then_with(|| b.max_exclusive().cmp(a.max_exclusive()))
-    });
-
-    if sorted[0].min_inclusive() != &EffectivePartitionKey::MIN {
-        return false;
-    }
-    let mut covered_until = sorted[0].max_exclusive();
-    for range in &sorted[1..] {
-        if range.min_inclusive() > covered_until {
-            return false;
-        }
-        if range.max_exclusive() > covered_until {
-            covered_until = range.max_exclusive();
-        }
-    }
-    covered_until == &EffectivePartitionKey::MAX
-}
+// =============================================================================
+// 6. Pure Range-Coverage & Overlap Planning (Steps 4d, 5)
+// =============================================================================
 
 /// Validates discovered topology & existing leases and returns only the
 /// uncovered discovered ranges using forward-only linear matching
@@ -1184,6 +1057,171 @@ pub(crate) fn plan_missing_ranges(
     }
 
     Ok(missing)
+}
+
+/// Validates existing lease overlaps in `O(L)` after sorting by
+/// `(min_inclusive ASC, max_exclusive DESC)`.
+///
+/// Partial straddling overlaps and duplicate identical ranges are always
+/// rejected. Strict nested containment (`parent` contains `child`) is permitted
+/// only when `allow_nested_parent_child` is `true` (post-`.info` re-verification
+/// tolerating an interrupted 3-step split).
+fn validate_existing_overlaps(
+    sorted_leases: &[&LeaseDocument],
+    allow_nested_parent_child: bool,
+) -> crate::error::Result<()> {
+    let mut stack: Vec<&FeedRange> = Vec::new();
+    for lease in sorted_leases {
+        let range = &lease.feed_range;
+        while stack
+            .last()
+            .is_some_and(|top| top.max_exclusive() <= range.min_inclusive())
+        {
+            stack.pop();
+        }
+        if let Some(parent) = stack.last() {
+            if range.max_exclusive() > parent.max_exclusive() {
+                return Err(bad_request(format!(
+                    "partial overlapping leases detected: [{}, {}) overlaps [{}, {})",
+                    parent.min_inclusive().to_canonical_hex(),
+                    parent.max_exclusive().to_canonical_hex(),
+                    range.min_inclusive().to_canonical_hex(),
+                    range.max_exclusive().to_canonical_hex(),
+                )));
+            }
+            if range.min_inclusive() == parent.min_inclusive()
+                && range.max_exclusive() == parent.max_exclusive()
+            {
+                return Err(bad_request(format!(
+                    "duplicate lease range detected for '{}'",
+                    lease.id
+                )));
+            }
+            if !allow_nested_parent_child {
+                return Err(bad_request(format!(
+                    "overlapping leases detected before .info exists: [{}, {}) contains [{}, {})",
+                    parent.min_inclusive().to_canonical_hex(),
+                    parent.max_exclusive().to_canonical_hex(),
+                    range.min_inclusive().to_canonical_hex(),
+                    range.max_exclusive().to_canonical_hex(),
+                )));
+            }
+        }
+        stack.push(range);
+    }
+    Ok(())
+}
+
+/// Returns `true` if the union of `ranges` completely tiles `["", "FF")` with zero gaps.
+pub(crate) fn union_covers_full_keyspace(ranges: &[FeedRange]) -> bool {
+    if ranges.is_empty() {
+        return false;
+    }
+    let mut sorted: Vec<&FeedRange> = ranges.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.min_inclusive()
+            .cmp(b.min_inclusive())
+            .then_with(|| b.max_exclusive().cmp(a.max_exclusive()))
+    });
+
+    if sorted[0].min_inclusive() != &EffectivePartitionKey::MIN {
+        return false;
+    }
+    let mut covered_until = sorted[0].max_exclusive();
+    for range in &sorted[1..] {
+        if range.min_inclusive() > covered_until {
+            return false;
+        }
+        if range.max_exclusive() > covered_until {
+            covered_until = range.max_exclusive();
+        }
+    }
+    covered_until == &EffectivePartitionKey::MAX
+}
+
+// =============================================================================
+// 7. Source Topology Seam & Error Mapping Helpers
+// =============================================================================
+
+/// Narrow source-metadata seam used by [`Bootstrapper`] so production uses
+/// [`CosmosDriver`] while Tier 1/2 tests drive deterministic topologies.
+#[async_trait]
+pub(crate) trait BootstrapTopologySource: Send + Sync {
+    async fn refresh_container(
+        &self,
+        container: &ContainerReference,
+    ) -> crate::error::Result<ContainerReference>;
+
+    async fn resolve_account_id(&self) -> crate::error::Result<String>;
+
+    async fn resolve_partition_key_ranges(
+        &self,
+        container: &ContainerReference,
+        force_refresh: bool,
+    ) -> crate::error::Result<Vec<PartitionKeyRange>>;
+}
+
+#[async_trait]
+impl BootstrapTopologySource for CosmosDriver {
+    async fn refresh_container(
+        &self,
+        container: &ContainerReference,
+    ) -> crate::error::Result<ContainerReference> {
+        let refreshed = self
+            .refresh_container_if_recreated(container, OperationOptions::default())
+            .await?;
+        Ok(refreshed.unwrap_or_else(|| container.clone()))
+    }
+
+    async fn resolve_account_id(&self) -> crate::error::Result<String> {
+        CosmosDriver::resolve_account_id(self).await
+    }
+
+    async fn resolve_partition_key_ranges(
+        &self,
+        container: &ContainerReference,
+        force_refresh: bool,
+    ) -> crate::error::Result<Vec<PartitionKeyRange>> {
+        self.resolve_all_partition_key_ranges_or_err(
+            container,
+            force_refresh,
+            OperationOptions::default(),
+        )
+        .await
+    }
+}
+
+fn bad_request(message: impl Into<String>) -> CosmosError {
+    CosmosError::builder()
+        .with_status(CosmosStatus::new(StatusCode::BadRequest))
+        .with_message(message.into())
+        .build()
+}
+
+fn cancelled_error(message: &'static str) -> CosmosError {
+    CosmosError::builder()
+        .with_status(CosmosStatus::from_parts(
+            StatusCode::RequestTimeout,
+            Some(status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
+        ))
+        .with_message(message)
+        .build()
+}
+
+fn map_store_error(operation: &str, err: LeaseStoreError) -> CosmosError {
+    if let Some(cosmos_err) = err.source().and_then(|s| s.downcast_ref::<CosmosError>()) {
+        return cosmos_err.clone();
+    }
+    let status = if err.is_transient() {
+        CosmosStatus::new(StatusCode::ServiceUnavailable)
+    } else {
+        CosmosStatus::new(StatusCode::InternalServerError)
+    };
+    CosmosError::builder()
+        .with_status(status)
+        .with_message(format!("lease store '{operation}' failed: {err}"))
+        .with_source(err)
+        .build()
 }
 
 #[cfg(test)]
