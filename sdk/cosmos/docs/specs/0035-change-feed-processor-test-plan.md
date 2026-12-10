@@ -64,7 +64,7 @@ wall-clock controls) with zero real sleeps.
 
 | ID | Scenario | Expected Assertion |
 | --- | --- | --- |
-| `U-CFG-01` | Blank `workload_name` or `worker_name`; `Beginning`/`PointInTime` with `AVAD`; zero/negative Deferred `max_interval` | `build()` returns `400 BadRequest` locally (zero I/O). |
+| `U-CFG-01` | Blank or invalid `workload_name` (leading/trailing whitespace, control chars, `/`, `\`, `?`, `#`, `:`, or `> 512` bytes), blank `worker_name`, `Beginning`/`PointInTime` with `AVAD`, or zero/negative Deferred `max_interval` | `build()` returns `400 BadRequest` locally (zero I/O). |
 | `U-CFG-02` | `lease_renew_interval < 1s`, or `lease_expiration_interval < 2 * lease_renew_interval` | `build()` returns `400 BadRequest`. Valid custom intervals (e.g., `30s` / `180s`) succeed. |
 | `U-CFG-03` | Canonical lease IDs (`to_canonical_hex()`) for padded vs. trimmed EPK bounds (`"80"` vs. `"8000"`) | Produce identical canonical IDs; never create duplicate overlapping leases. |
 | `U-CFG-04` | Unknown JSON fields in `.info`, `.lock`, `<min>-<max>` vs. unknown `record_type`, blank `concurrency_token`, malformed RFC 3339 timestamp | Unknown extra fields ignored (rolling-upgrade safe); unknown `record_type`, blank token, or malformed timestamp fail closed with `400 BadRequest` (zero panics). |
@@ -176,7 +176,7 @@ live accounts using `ExclusiveContainer`, `FaultInjectionRule`,
 | `E-WIRE-04` | Lease container with positive `defaultTtl` or non-`/id` PK | Rejected by `validate()` on **both** `LeaseStoreOptions::CosmosDb` and `LeaseStoreOptions::Custom(Arc::new(CosmosDbLeaseStore::...))`. |
 | `E-WIRE-05` | `DiagnosticsHandler` registered on both monitored and lease `CosmosClient`s | Monitored handler receives source feed completions; lease handler receives lease store completions. |
 | `E-WIRE-06` | `stop()` with dirty Deferred progress (`!is_splitting`) | `HttpTap` confirms **1** conditional `replace` per lease (atomic Flush + Release), not 2. |
-| `E-WIRE-07` | Readable Cosmos lease documents & binary fallback | CFP records persist with percent-encoded readable IDs (`cfp.<ns>.<id>`) and nested JSON `payload` (queryable via SQL in Data Explorer); arbitrary non-JSON binary payloads round-trip cleanly via `payload_b64` fallback. |
+| `E-WIRE-07` | Readable Cosmos lease documents, fail-fast ID validation, & binary fallback | CFP records persist with direct validated readable IDs (`cfp:<ns>:<id>`) and nested JSON `payload` (queryable via SQL in Data Explorer); invalid characters (`/`, `\`, `?`, `#`, `:`, controls) or `> 1,023`-byte IDs fail fast with permanent `NotApplied` `400 BadRequest`; arbitrary non-JSON binary payloads round-trip cleanly via `payload_b64` fallback. |
 
 ### 5.4 `ChangeFeedProcessorMonitor` & Stuck-Worker Observability
 

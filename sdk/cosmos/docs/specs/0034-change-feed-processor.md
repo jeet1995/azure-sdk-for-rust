@@ -137,7 +137,7 @@ no-model-sharing rule). `build()` performs local validation only and returns
 
 | Option | Default | Validation (`build()` → `400 BadRequest`) |
 | --- | --- | --- |
-| `workload_name`, `worker_name` | Required | Non-blank (`!trim().is_empty()`). Document that `worker_name` should uniquely identify the running process/pod (e.g., Kubernetes pod name or hostname) so Hop 1 (`owner()`) maps 1:1 to a worker instance. |
+| `workload_name`, `worker_name` | Required | Non-blank (`!trim().is_empty()`). `workload_name` must also have no leading/trailing whitespace, no control characters, none of `/`, `\`, `?`, `#`, `:`, and length `<= 512` bytes (`build()` returns `400 BadRequest`). Document that `worker_name` should uniquely identify the running process/pod (e.g., Kubernetes pod name or hostname) so Hop 1 (`owner()`) maps 1:1 to a worker instance. |
 | `change_feed_mode` | Required | SDK-owned `LatestVersion` or `AllVersionsAndDeletes`. |
 | Initial start position | `Now` | `Beginning` and `PointInTime` are valid for `LatestVersion` only. Last setter wins. Never overrides a saved continuation. |
 | `checkpoint_policy` | `Deferred { 300s }` | Explicit Deferred interval must be positive and representable. |
@@ -252,10 +252,14 @@ Cosmos `_etag` as the opaque `concurrency_token`, designed for direct
 live-site readability in Azure Portal Data Explorer without breaking storage
 opacity:
 
-- **Readable physical IDs:** Percent-encoded `cfp.<escaped_namespace>.<escaped_record_id>`
-  (escaping `%`, `.`, `/`, `\`, `?`, `#`; falling back to a bounded
-  hash-suffixed ID only when the raw ID exceeds Cosmos DB's 1,023-byte item ID
-  limit).
+- **Readable fail-fast physical IDs:** Direct `cfp:<namespace>:<record_id>`
+  with zero silent escaping or hashing. Both `namespace` and `record_id` must be
+  non-empty, have no leading/trailing whitespace, contain no control characters
+  or `/`, `\`, `?`, `#`, `:`, and keep the combined ID `<= 1,023` bytes (Cosmos
+  DB's item ID limit); invalid inputs fail fast with
+  `LeaseStoreError::permanent(400 BadRequest).with_write_not_applied()` (and
+  `ChangeFeedProcessorBuilder::build()` enforces the matching `workload_name`
+  rules locally with zero I/O).
 - **Readable nested JSON payloads:** When `payload` is valid UTF-8 JSON (as for
   all CFP coordination records), `CosmosDbLeaseStore` stores it directly as a
   nested JSON object (`payload: { ... }`) so operators can run ad-hoc Portal
@@ -304,7 +308,8 @@ server-side `PATCH`):
 
 All records share one namespace
 (`workload_name_account_id_feed_database_rid_feed_container_rid`, with lowercase
-`AccountProperties.id` and `%` → `%25`, `_` → `%5F` escaping) and one tagged
+`AccountProperties.id` and no silent escaping—neither `AccountProperties.id` nor
+canonical Cosmos RIDs contain `_`, `/`, `\`, `?`, `#`, or `:`) and one tagged
 snake_case JSON schema:
 
 | `record_type` | Document ID | Fields |
@@ -881,7 +886,8 @@ policies live in the companion test plan,
 | Lease IDs | **Canonical hex (`to_canonical_hex()`)** | Matches `EffectivePartitionKey` equality and the driver's query-fingerprinting logic; prevents padded vs. trimmed boundaries from creating duplicate leases. |
 | Recreated container | **Treated as a new workload** | Bootstrap retains the refreshed `ContainerReference` before `start()`; a running processor never bleeds old checkpoints onto a recreated container. |
 | Workload monitor API | **`ChangeFeedProcessorMonitor` with `leases()` (0 source RUs) + `estimate_lag()` exposing `owner`, `last_heartbeat_at`, `processed_at`, and `u64` GLSN lag** | Clearer than `ChangeFeedEstimator`, read-only RBAC friendly (`validate`/`read`/`list` only), safe to inspect owners/heartbeats during source `429` storms, and serves as Hop 1 of the 3-hop drill-down into an offending worker's `status()` and `cfp.*` logs. |
-| Diagnostics & debuggability | **3-hop drill-down (`ChangeFeedProcessorMonitor` → non-blocking `StatusRegistry` `status()` → `cfp.*` logs/Kusto), readable Cosmos JSON + percent-encoded IDs, both Cosmos `DiagnosticsHandler`s, uniform `cfp.lease_store_op`, and Java/.NET-parity `cfp.*` logs** | Makes leases directly queryable in Cosmos Portal Data Explorer, never blocks `/healthz` probes, keeps `WARN` compact single-line (Java `#49320`), exposes config/`container_rid`/`time_since_last_checkpoint`/`callback_duration_ms`, catches all 5 stuck-worker modes across all store backends, and omits secrets and document payloads. |
+| Diagnostics & debuggability | **3-hop drill-down (`ChangeFeedProcessorMonitor` → non-blocking `StatusRegistry` `status()` → `cfp.*` logs/Kusto), readable Cosmos JSON + direct fail-fast IDs (`cfp:<namespace>:<record_id>`), both Cosmos `DiagnosticsHandler`s, uniform `cfp.lease_store_op`, and Java/.NET-parity `cfp.*` logs** | Makes leases directly queryable in Cosmos Portal Data Explorer, never blocks `/healthz` probes, keeps `WARN` compact single-line (Java `#49320`), exposes config/`container_rid`/`time_since_last_checkpoint`/`callback_duration_ms`, catches all 5 stuck-worker modes across all store backends, and omits secrets and document payloads. |
+| Cosmos lease physical IDs | **Fail-fast validation (`cfp:<namespace>:<record_id>`) instead of silent percent-encoding or hash fallback** | Canonical Cosmos RIDs already substitute `-` for `/` and never contain illegal item ID characters, so only caller-supplied `workload_name` (or direct `CosmosDbLeaseStore` callers) can introduce `/`, `\`, `?`, `#`, `:`, controls, or `> 1,023` bytes. Failing fast in `ChangeFeedProcessorBuilder::build()` and `CosmosDbLeaseStore` avoids silent mutation/escaping, removes the `percent-encoding` dependency, and keeps Portal IDs directly readable. |
 | Overlapping `start()` error | **`500 InternalServerError`** | Preserves existing PR #5689 contract while ensuring failed `start()` settles to `Stopped` before returning `Err`. |
 | Custom lease store setup | **`LeaseStoreOptions::Custom(Arc<dyn ChangeFeedLeaseStore>)`** | Per-processor selection (mirrors `CosmosDb`), compile-time safe, lets one singleton `CosmosClient` run multiple stores, keeps `CosmosClient`/`DriverOptions` clean, drops `DriverConfigured` and `From<Arc<CosmosDriver>>`, and maps cleanly to each language SDK's own `LeaseStoreOptions` over FFI. |
 | GA protection & C ABI | **SDK-owned `ChangeFeedMode`; defer native C ABI & SDK notification builder hooks** | Zero ungated GA diff; avoids freezing premature C ABI structs before a native processor exists. |
