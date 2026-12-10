@@ -33,7 +33,7 @@ use crate::{
         retry::{execute_lease_store_mutation, execute_lease_store_read, sleep_or_cancel},
     },
     clock::Clock,
-    driver::CosmosDriver,
+    driver::{dataflow::validate_exact_coverage, CosmosDriver},
     error::{status_codes, CosmosError, CosmosStatus},
     models::{
         effective_partition_key::EffectivePartitionKey, partition_key_range::PartitionKeyRange,
@@ -944,21 +944,19 @@ pub(crate) fn plan_missing_ranges(
             .cmp(b.min_inclusive())
             .then_with(|| a.max_exclusive().cmp(b.max_exclusive()))
     });
-    // Ensure discovered topology itself cleanly tiles ["", "FF") without gaps/overlaps.
-    let mut expected_min = &EffectivePartitionKey::MIN;
-    for range in &discovered {
-        if range.min_inclusive() >= range.max_exclusive() || range.min_inclusive() != expected_min {
-            return Err(bad_request(
-                "discovered source partition key ranges do not cleanly tile [\"\", \"FF\")",
-            ));
-        }
-        expected_min = range.max_exclusive();
-    }
-    if expected_min != &EffectivePartitionKey::MAX {
+    if discovered
+        .iter()
+        .any(|range| range.min_inclusive() >= range.max_exclusive())
+    {
         return Err(bad_request(
-            "discovered source partition key ranges do not reach \"FF\"",
+            "discovered source partition key ranges contain an empty or inverted range",
         ));
     }
+    validate_exact_coverage(&FeedRange::full(), discovered.iter()).map_err(|err| {
+        bad_request(format!(
+            "discovered source partition key ranges do not cleanly tile [\"\", \"FF\"): {err}"
+        ))
+    })?;
 
     let mut sorted_existing: Vec<&LeaseDocument> = existing_leases.iter().collect();
     sorted_existing.sort_by(|a, b| {
@@ -1013,37 +1011,31 @@ pub(crate) fn plan_missing_ranges(
             idx += 1;
         }
 
-        if idx == sorted_existing.len()
-            || sorted_existing[idx].feed_range.min_inclusive() >= target.max_exclusive()
-        {
+        if idx == sorted_existing.len() || !sorted_existing[idx].feed_range.overlaps(target) {
             missing.push(target.clone());
             continue;
         }
 
         let current = &sorted_existing[idx].feed_range;
         // Case 1: Retained parent covers this discovered child — preserve unchanged.
-        if current.min_inclusive() <= target.min_inclusive()
-            && current.max_exclusive() >= target.max_exclusive()
-        {
+        if target.is_subset_of(current) {
             continue;
         }
 
-        // Case 2: Existing leases strictly inside `target` must completely tile `target`.
-        if current.min_inclusive() == target.min_inclusive()
-            && current.max_exclusive() < target.max_exclusive()
-        {
-            let mut cursor = current.max_exclusive();
+        // Case 2: Existing leases overlapping `target` must exactly tile `target`.
+        let start_idx = idx;
+        while idx < sorted_existing.len() && sorted_existing[idx].feed_range.overlaps(target) {
             idx += 1;
-            while idx < sorted_existing.len()
-                && sorted_existing[idx].feed_range.min_inclusive() == cursor
-                && sorted_existing[idx].feed_range.max_exclusive() <= target.max_exclusive()
-            {
-                cursor = sorted_existing[idx].feed_range.max_exclusive();
-                idx += 1;
-            }
-            if cursor == target.max_exclusive() {
-                continue;
-            }
+        }
+        if validate_exact_coverage(
+            target,
+            sorted_existing[start_idx..idx]
+                .iter()
+                .map(|lease| &lease.feed_range),
+        )
+        .is_ok()
+        {
+            continue;
         }
 
         // Any other overlap is a partial/straddling mismatch — fail without mutating storage.
@@ -1073,14 +1065,11 @@ fn validate_existing_overlaps(
     let mut stack: Vec<&FeedRange> = Vec::new();
     for lease in sorted_leases {
         let range = &lease.feed_range;
-        while stack
-            .last()
-            .is_some_and(|top| top.max_exclusive() <= range.min_inclusive())
-        {
+        while stack.last().is_some_and(|top| !top.overlaps(range)) {
             stack.pop();
         }
-        if let Some(parent) = stack.last() {
-            if range.max_exclusive() > parent.max_exclusive() {
+        if let Some(&parent) = stack.last() {
+            if !range.is_subset_of(parent) {
                 return Err(bad_request(format!(
                     "partial overlapping leases detected: [{}, {}) overlaps [{}, {})",
                     parent.min_inclusive().to_canonical_hex(),
@@ -1089,9 +1078,7 @@ fn validate_existing_overlaps(
                     range.max_exclusive().to_canonical_hex(),
                 )));
             }
-            if range.min_inclusive() == parent.min_inclusive()
-                && range.max_exclusive() == parent.max_exclusive()
-            {
+            if range == parent {
                 return Err(bad_request(format!(
                     "duplicate lease range detected for '{}'",
                     lease.id
