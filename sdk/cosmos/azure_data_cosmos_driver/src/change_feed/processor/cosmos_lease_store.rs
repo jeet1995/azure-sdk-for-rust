@@ -8,12 +8,12 @@ use crate::{
         ChangeFeedLeaseStore, ConditionalOutcome, CreateOutcome, LeaseStoreContext,
         LeaseStoreError, LeaseStoreListPage, LeaseStoreRecord,
     },
-    diagnostics::RequestDiagnostics,
+    diagnostics::{DiagnosticsContext, RequestDiagnostics},
     driver::CosmosDriver,
     error::{CosmosError, CosmosStatus},
     models::{
-        ContainerReference, ContinuationToken, CosmosOperation, CosmosRequestHeaders, FeedRange,
-        ItemReference, MaxItemCountHint, PartitionKey, Precondition,
+        ContainerReference, ContinuationToken, CosmosOperation, CosmosRequestHeaders,
+        CosmosResponse, FeedRange, ItemReference, MaxItemCountHint, PartitionKey, Precondition,
     },
     options::{
         ContentResponseOnWrite, EndToEndOperationLatencyPolicy, OperationOptions, PlanOptions,
@@ -32,26 +32,78 @@ const MAX_COSMOS_ITEM_ID_BYTES: usize = 1023;
 const LIST_QUERY: &str = "SELECT c.recordId, c.payload, c.payload_b64, c._etag \
                           FROM c WHERE c.workloadKey = @workloadKey";
 
+/// Callback invoked once per completed Cosmos lease-store operation with the
+/// operation name and finalized [`DiagnosticsContext`].
+pub type LeaseDiagnosticsObserver = Arc<dyn Fn(&str, &Arc<DiagnosticsContext>) + Send + Sync>;
+
 /// Built-in Cosmos DB lease store backed by an `/id`-partitioned container.
 ///
 /// Stores coordination records with direct validated physical IDs
 /// (`cfp:<workload_key>:<record_id>`) and nested JSON payloads (falling back to
 /// base64 `payload_b64` for non-JSON binary payloads).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CosmosDbLeaseStore {
     driver: Arc<CosmosDriver>,
     container: ContainerReference,
+    diagnostics_observer: Option<LeaseDiagnosticsObserver>,
+}
+
+impl std::fmt::Debug for CosmosDbLeaseStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CosmosDbLeaseStore")
+            .field("container", &self.container)
+            .field(
+                "has_diagnostics_observer",
+                &self.diagnostics_observer.is_some(),
+            )
+            .finish()
+    }
 }
 
 impl CosmosDbLeaseStore {
     /// Creates a new Cosmos DB lease store targeting `container`.
     pub fn new(driver: Arc<CosmosDriver>, container: ContainerReference) -> Self {
-        Self { driver, container }
+        Self {
+            driver,
+            container,
+            diagnostics_observer: None,
+        }
+    }
+
+    /// Attaches an observer invoked once per completed Cosmos lease-store
+    /// operation (both success and error) with the operation name and finalized
+    /// [`DiagnosticsContext`].
+    pub fn with_diagnostics_observer(mut self, observer: LeaseDiagnosticsObserver) -> Self {
+        self.diagnostics_observer = Some(observer);
+        self
     }
 
     /// Returns the resolved container reference used for lease storage.
     pub fn container(&self) -> &ContainerReference {
         &self.container
+    }
+
+    fn observe_diagnostics(&self, operation: &str, result: &Result<CosmosResponse, CosmosError>) {
+        let Some(observer) = &self.diagnostics_observer else {
+            return;
+        };
+        match result {
+            Ok(response) => observer(operation, &response.diagnostics()),
+            Err(error) => {
+                if let Some(diagnostics) = error.diagnostics() {
+                    observer(operation, &diagnostics);
+                }
+            }
+        }
+    }
+
+    fn observe_error_diagnostics(&self, operation: &str, error: &CosmosError) {
+        let Some(observer) = &self.diagnostics_observer else {
+            return;
+        };
+        if let Some(diagnostics) = error.diagnostics() {
+            observer(operation, &diagnostics);
+        }
     }
 
     fn operation_options(ctx: &LeaseStoreContext) -> OperationOptions {
@@ -453,11 +505,12 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
         }
 
         let op = CosmosOperation::read_container(self.container.clone());
-        let response = self
+        let result = self
             .driver
             .execute_singleton_operation(op, Self::operation_options(ctx))
-            .await
-            .map_err(classify_cosmos_error)?;
+            .await;
+        self.observe_diagnostics("read_container", &result);
+        let response = result.map_err(classify_cosmos_error)?;
         let doc: LeaseContainerValidationDoc = response
             .into_body()
             .into_single()
@@ -473,11 +526,12 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
     ) -> Result<Option<LeaseStoreRecord>, LeaseStoreError> {
         let physical_id = build_physical_id(workload_key, id)?;
         let op = CosmosOperation::read_item(self.item_reference(physical_id));
-        match self
+        let result = self
             .driver
             .execute_singleton_operation(op, Self::operation_options(ctx))
-            .await
-        {
+            .await;
+        self.observe_diagnostics("read_item", &result);
+        match result {
             Ok(response) => {
                 let header_etag = response.headers().etag.as_ref().map(ToString::to_string);
                 let doc: LeaseDocumentRead = response
@@ -526,7 +580,7 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
         let options = Self::operation_options(ctx);
         let resume_token =
             continuation.map(|token| ContinuationToken::from_string(token.to_owned()));
-        let mut plan = self
+        let plan_result = self
             .driver
             .plan_operation(
                 operation,
@@ -534,15 +588,32 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
                 resume_token.as_ref(),
                 &PlanOptions::default(),
             )
-            .await
-            .map_err(classify_cosmos_error)?;
+            .await;
+        let mut plan = match plan_result {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.observe_error_diagnostics("query_items", &err);
+                return Err(classify_cosmos_error(err));
+            }
+        };
 
-        let Some(response) = self
+        let page_result = self
             .driver
             .execute_plan(&mut plan, Some(self.container.clone()), options)
-            .await
-            .map_err(classify_cosmos_error)?
-        else {
+            .await;
+        let Some(response) = (match page_result {
+            Ok(Some(response)) => {
+                if let Some(observer) = &self.diagnostics_observer {
+                    observer("query_items", &response.diagnostics());
+                }
+                Some(response)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                self.observe_error_diagnostics("query_items", &err);
+                return Err(classify_cosmos_error(err));
+            }
+        }) else {
             return Ok(LeaseStoreListPage::new(Vec::new(), None));
         };
 
@@ -582,11 +653,12 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
             .with_body(body)
             .without_ambiguous_outcome_retry();
 
-        match self
+        let result = self
             .driver
             .execute_singleton_operation(op, Self::write_operation_options(ctx))
-            .await
-        {
+            .await;
+        self.observe_diagnostics("create_item", &result);
+        match result {
             Ok(response) => {
                 let etag = response
                     .headers()
@@ -625,11 +697,12 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
             .with_body(body)
             .without_ambiguous_outcome_retry();
 
-        match self
+        let result = self
             .driver
             .execute_singleton_operation(op, Self::write_operation_options(ctx))
-            .await
-        {
+            .await;
+        self.observe_diagnostics("replace_item", &result);
+        match result {
             Ok(response) => {
                 let etag = response
                     .headers()
@@ -668,11 +741,12 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
             ))
             .without_ambiguous_outcome_retry();
 
-        match self
+        let result = self
             .driver
             .execute_singleton_operation(op, Self::operation_options(ctx))
-            .await
-        {
+            .await;
+        self.observe_diagnostics("delete_item", &result);
+        match result {
             Ok(_) => Ok(ConditionalOutcome::Applied(())),
             Err(err) if err.status().is_precondition_failed() => {
                 Ok(ConditionalOutcome::ConcurrencyMismatch)

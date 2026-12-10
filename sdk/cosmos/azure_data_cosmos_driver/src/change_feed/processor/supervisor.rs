@@ -54,6 +54,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tracing::instrument::WithSubscriber;
 
 // =============================================================================
 // 1. Supervisor Constants, Commands, & Active Lease Handle
@@ -656,12 +657,16 @@ impl SupervisorActor {
         let (cmd_tx, cmd_rx) = mpsc::unbounded();
         let (join_tx, join_rx) = oneshot::channel();
         let exit_tx = self.exit_tx.clone();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
         drop(
-            azure_core::async_runtime::get_async_runtime().spawn(Box::pin(async move {
-                let exit = actor.run(cmd_rx, exit_tx).await;
-                let _ = join_tx.send(exit);
-            })),
+            azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
+                async move {
+                    let exit = actor.run(cmd_rx, exit_tx).await;
+                    let _ = join_tx.send(exit);
+                }
+                .with_subscriber(dispatch),
+            )),
         );
 
         self.active_leases.insert(
@@ -934,8 +939,21 @@ impl DriverProcessorRuntime {
         store: Arc<dyn ChangeFeedLeaseStore>,
         driver: Arc<crate::driver::CosmosDriver>,
     ) -> crate::error::Result<Self> {
-        let topology: Arc<dyn BootstrapTopologySource> = Arc::clone(&driver) as _;
-        let source: Arc<dyn ChangeFeedSource> = driver as _;
+        let source: Arc<dyn ChangeFeedSource> = Arc::clone(&driver) as _;
+        Self::for_cosmos_driver_with_source(config, monitored_container, store, driver, source)
+    }
+
+    /// Constructs a validated driver runtime wired to a [`CosmosDriver`](crate::driver::CosmosDriver)
+    /// for bootstrap topology discovery and a custom [`ChangeFeedSource`] wrapper
+    /// (for example to observe source-read diagnostics in the SDK layer).
+    pub fn for_cosmos_driver_with_source(
+        config: ChangeFeedProcessorConfig,
+        monitored_container: ContainerReference,
+        store: Arc<dyn ChangeFeedLeaseStore>,
+        driver: Arc<crate::driver::CosmosDriver>,
+        source: Arc<dyn ChangeFeedSource>,
+    ) -> crate::error::Result<Self> {
+        let topology: Arc<dyn BootstrapTopologySource> = driver as _;
         Self::new(
             config,
             monitored_container,
@@ -1038,90 +1056,103 @@ impl DriverProcessorRuntime {
             let status = self.status.clone();
             let notifications = self.notifications.clone();
             let cancel_sig = start_cancel.signal();
+            let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
             drop(
-                azure_core::async_runtime::get_async_runtime().spawn(Box::pin(async move {
-                    let bootstrapper =
-                        Bootstrapper::new(Arc::clone(&store), Arc::clone(&topology), clock.clone());
-                    let boot_cfg = BootstrapConfig {
-                        workload_name: config.workload_name.clone(),
-                        worker_name: config.worker_name.clone(),
-                        feed_mode: config.feed_mode,
-                        container: monitored_container,
-                        lease_verification_enabled_on_restart: config
-                            .lease_verification_enabled_on_restart,
-                    };
+                azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
+                    async move {
+                        let bootstrapper = Bootstrapper::new(
+                            Arc::clone(&store),
+                            Arc::clone(&topology),
+                            clock.clone(),
+                        );
+                        let boot_cfg = BootstrapConfig {
+                            workload_name: config.workload_name.clone(),
+                            worker_name: config.worker_name.clone(),
+                            feed_mode: config.feed_mode,
+                            container: monitored_container,
+                            lease_verification_enabled_on_restart: config
+                                .lease_verification_enabled_on_restart,
+                        };
 
-                    let boot_res = bootstrapper.bootstrap(&boot_cfg, Some(&cancel_sig)).await;
+                        let boot_res = bootstrapper.bootstrap(&boot_cfg, Some(&cancel_sig)).await;
 
-                    match boot_res {
-                        Ok(bootstrapped) if !cancel_sig.is_cancelled() => {
-                            let running = spawn_running_runtime(
-                                Arc::clone(&config),
-                                bootstrapped,
-                                store,
-                                source,
-                                status.clone(),
-                                notifications,
-                                clock,
-                            );
+                        match boot_res {
+                            Ok(bootstrapped) if !cancel_sig.is_cancelled() => {
+                                let running = spawn_running_runtime(
+                                    Arc::clone(&config),
+                                    bootstrapped,
+                                    store,
+                                    source,
+                                    status.clone(),
+                                    notifications,
+                                    clock,
+                                );
 
-                            let mut stop_raced = None;
-                            {
-                                let mut lc = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-                                if matches!(*lc, RuntimeLifecycle::Starting { .. }) {
-                                    *lc = RuntimeLifecycle::Running(running);
-                                    status.set_state(ProcessorState::Running);
+                                let mut stop_raced = None;
+                                {
+                                    let mut lc =
+                                        lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                                    if matches!(*lc, RuntimeLifecycle::Starting { .. }) {
+                                        *lc = RuntimeLifecycle::Running(running);
+                                        status.set_state(ProcessorState::Running);
+                                    } else {
+                                        // `stop()` transitioned us to `Stopping` just as bootstrap finished.
+                                        stop_raced = Some(running);
+                                    }
+                                }
+
+                                if let Some(running) = stop_raced {
+                                    let stop_res = execute_running_shutdown(running).await;
+                                    let _ = done_tx.send(
+                                        stop_res
+                                            .map_err(|e| SharedStopError::from_cosmos_error(&e)),
+                                    );
+                                    let _ = result_tx.send(Err(CosmosError::builder()
+                                        .with_status(CosmosStatus::new(StatusCode::RequestTimeout))
+                                        .with_message(
+                                            "change feed processor startup cancelled by stop",
+                                        )
+                                        .build()));
                                 } else {
-                                    // `stop()` transitioned us to `Stopping` just as bootstrap finished.
-                                    stop_raced = Some(running);
+                                    let _ = done_tx.send(Ok(()));
+                                    let _ = result_tx.send(Ok(()));
                                 }
                             }
-
-                            if let Some(running) = stop_raced {
-                                let stop_res = execute_running_shutdown(running).await;
-                                let _ = done_tx.send(
-                                    stop_res.map_err(|e| SharedStopError::from_cosmos_error(&e)),
-                                );
+                            Ok(_) => {
+                                // Cancelled just after bootstrap returned Ok.
+                                {
+                                    let mut lc =
+                                        lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                                    if matches!(*lc, RuntimeLifecycle::Starting { .. }) {
+                                        *lc = RuntimeLifecycle::Stopped;
+                                        status.set_state(ProcessorState::Stopped);
+                                    }
+                                }
+                                let _ = done_tx.send(Ok(()));
                                 let _ = result_tx.send(Err(CosmosError::builder()
                                     .with_status(CosmosStatus::new(StatusCode::RequestTimeout))
-                                    .with_message("change feed processor startup cancelled by stop")
+                                    .with_message("change feed processor startup cancelled")
                                     .build()));
-                            } else {
-                                let _ = done_tx.send(Ok(()));
-                                let _ = result_tx.send(Ok(()));
                             }
-                        }
-                        Ok(_) => {
-                            // Cancelled just after bootstrap returned Ok.
-                            {
-                                let mut lc = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-                                if matches!(*lc, RuntimeLifecycle::Starting { .. }) {
-                                    *lc = RuntimeLifecycle::Stopped;
-                                    status.set_state(ProcessorState::Stopped);
+                            Err(err) => {
+                                let shared_err = SharedStopError::from_cosmos_error(&err);
+                                // Settle to `Stopped` BEFORE sending Err to `start().await` (U-ERR-05).
+                                {
+                                    let mut lc =
+                                        lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                                    if matches!(*lc, RuntimeLifecycle::Starting { .. }) {
+                                        *lc = RuntimeLifecycle::Stopped;
+                                        status.set_state(ProcessorState::Stopped);
+                                    }
                                 }
+                                let _ = done_tx.send(Err(shared_err));
+                                let _ = result_tx.send(Err(err));
                             }
-                            let _ = done_tx.send(Ok(()));
-                            let _ = result_tx.send(Err(CosmosError::builder()
-                                .with_status(CosmosStatus::new(StatusCode::RequestTimeout))
-                                .with_message("change feed processor startup cancelled")
-                                .build()));
-                        }
-                        Err(err) => {
-                            let shared_err = SharedStopError::from_cosmos_error(&err);
-                            // Settle to `Stopped` BEFORE sending Err to `start().await` (U-ERR-05).
-                            {
-                                let mut lc = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-                                if matches!(*lc, RuntimeLifecycle::Starting { .. }) {
-                                    *lc = RuntimeLifecycle::Stopped;
-                                    status.set_state(ProcessorState::Stopped);
-                                }
-                            }
-                            let _ = done_tx.send(Err(shared_err));
-                            let _ = result_tx.send(Err(err));
                         }
                     }
-                })),
+                    .with_subscriber(dispatch),
+                )),
             );
 
             (start_cancel, result_rx)
@@ -1202,6 +1233,7 @@ impl DriverProcessorRuntime {
                     let lifecycle = Arc::clone(&self.lifecycle);
                     let status = self.status.clone();
                     let (stop_tx, stop_rx) = oneshot::channel::<Result<(), SharedStopError>>();
+                    let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
                     drop(
                         azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
@@ -1216,7 +1248,8 @@ impl DriverProcessorRuntime {
                                     status.set_state(ProcessorState::Stopped);
                                 }
                                 let _ = stop_tx.send(res);
-                            },
+                            }
+                            .with_subscriber(dispatch),
                         )),
                     );
 
@@ -1322,15 +1355,20 @@ fn spawn_running_runtime(
         clock: clock.clone(),
     };
 
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let mut poller_joins = Vec::with_capacity(config.poller_count);
     for _ in 0..config.poller_count {
         let ctx = poller_ctx.clone();
         let (tx, rx) = oneshot::channel();
+        let poller_dispatch = dispatch.clone();
         drop(
-            azure_core::async_runtime::get_async_runtime().spawn(Box::pin(async move {
-                run_poller_worker(ctx).await;
-                let _ = tx.send(());
-            })),
+            azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
+                async move {
+                    run_poller_worker(ctx).await;
+                    let _ = tx.send(());
+                }
+                .with_subscriber(poller_dispatch),
+            )),
         );
         poller_joins.push(rx);
     }
@@ -1354,10 +1392,13 @@ fn spawn_running_runtime(
     let (supervisor_join_tx, supervisor_join_rx) = oneshot::channel();
 
     drop(
-        azure_core::async_runtime::get_async_runtime().spawn(Box::pin(async move {
-            supervisor.run(supervisor_rx).await;
-            let _ = supervisor_join_tx.send(());
-        })),
+        azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
+            async move {
+                supervisor.run(supervisor_rx).await;
+                let _ = supervisor_join_tx.send(());
+            }
+            .with_subscriber(dispatch),
+        )),
     );
 
     RunningHandle {

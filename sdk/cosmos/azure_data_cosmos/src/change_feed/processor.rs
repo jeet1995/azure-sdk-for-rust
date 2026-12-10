@@ -1,0 +1,523 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+//! Public [`ChangeFeedProcessorBuilder`] and [`ChangeFeedProcessor`] host loop.
+//!
+//! Implements Spec 0034 §§3, 6, 9, and 10.
+//!
+//! # Layout
+//!
+//! 1. `ChangeFeedProcessorBuilder<T>` (local `400 BadRequest` validation only)
+//! 2. `ChangeFeedProcessor<T>` (lifecycle `start`, `stop`, `is_started`, `status`, `Drop`)
+//! 3. Serial 1-permit host dispatch loop (`ChangeFeedItem<T>` decode & panic isolation)
+
+use crate::{
+    change_feed::{
+        lease_store::{resolve_driver_lease_store, LeaseStoreOptions},
+        observing_source::ObservingChangeFeedSource,
+        status::{
+            mode_to_driver, ChangeFeedCheckpointPolicy, ChangeFeedProcessorContext,
+            ChangeFeedProcessorStatus,
+        },
+    },
+    clients::ContainerClient,
+    models::ChangeFeedItem,
+    options::{ChangeFeedMode, ChangeFeedStartFrom, MaxItemCountHint},
+};
+use azure_data_cosmos_driver::change_feed::processor::{
+    ChangeFeedProcessorConfig as DriverConfig, DriverProcessorRuntime,
+};
+use futures::{
+    channel::oneshot,
+    future::{self, BoxFuture, Either, Shared},
+    pin_mut, FutureExt,
+};
+use serde::de::DeserializeOwned;
+use std::{
+    any::Any,
+    future::Future,
+    marker::PhantomData,
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use time::OffsetDateTime;
+use tracing::instrument::WithSubscriber;
+
+// =============================================================================
+// 1. ChangeFeedProcessorBuilder<T>
+// =============================================================================
+
+type ErasedBatchHandler<T> = Arc<
+    dyn Fn(
+            ChangeFeedProcessorContext,
+            Vec<ChangeFeedItem<T>>,
+        ) -> BoxFuture<'static, crate::Result<()>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// Builder for a single-worker [`ChangeFeedProcessor<T>`].
+///
+/// [`build`](Self::build) validates all options locally and returns `400 BadRequest`
+/// on invalid configuration without performing any network I/O or panicking.
+pub struct ChangeFeedProcessorBuilder<T>
+where
+    T: DeserializeOwned + Send + 'static,
+{
+    monitored_container: ContainerClient,
+    lease_store: LeaseStoreOptions,
+    config: DriverConfig,
+    handler: ErasedBatchHandler<T>,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T> ChangeFeedProcessorBuilder<T>
+where
+    T: DeserializeOwned + Send + 'static,
+{
+    /// Creates a new processor builder with the required workload parameters.
+    ///
+    /// - `workload_name`: shared logical workload name across workers reading
+    ///   this stream (non-blank, no leading/trailing whitespace, no control
+    ///   characters or `/`, `\`, `?`, `#`, `:`, `<= 512` bytes).
+    /// - `worker_name`: unique identifier for this running process or pod
+    ///   (e.g., Kubernetes pod name or hostname) so monitor `owner()` maps 1:1
+    ///   to an individual worker instance.
+    /// - `mode`: SDK-owned [`ChangeFeedMode`] (`LatestVersion` or
+    ///   `AllVersionsAndDeletes`).
+    /// - `handler`: async callback invoked serially per batch with
+    ///   `Send + Sync + 'static` bounds.
+    pub fn new<F, Fut>(
+        monitored_container: ContainerClient,
+        lease_store: LeaseStoreOptions,
+        workload_name: impl Into<String>,
+        worker_name: impl Into<String>,
+        mode: ChangeFeedMode,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = crate::Result<()>> + Send + 'static,
+    {
+        let erased: ErasedBatchHandler<T> =
+            Arc::new(move |ctx, items| Box::pin(handler(ctx, items)));
+        Self {
+            monitored_container,
+            lease_store,
+            config: DriverConfig::new(workload_name, worker_name, mode_to_driver(mode)),
+            handler: erased,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Sets the initial start position used only when a lease has no saved continuation.
+    ///
+    /// Defaults to [`ChangeFeedStartFrom::Now`]. `Beginning` and `PointInTime`
+    /// are valid for [`ChangeFeedMode::LatestVersion`] only. Last setter wins.
+    pub fn with_start_from(mut self, start_from: ChangeFeedStartFrom) -> Self {
+        self.config.start_from = start_from;
+        self
+    }
+
+    /// Starts from the beginning of the container history (`LatestVersion` only).
+    pub fn with_start_from_beginning(self) -> Self {
+        self.with_start_from(ChangeFeedStartFrom::Beginning)
+    }
+
+    /// Starts from now (default).
+    pub fn with_start_from_now(self) -> Self {
+        self.with_start_from(ChangeFeedStartFrom::Now)
+    }
+
+    /// Starts from a specific UTC timestamp (`LatestVersion` only).
+    pub fn with_start_from_time(self, timestamp: OffsetDateTime) -> Self {
+        self.with_start_from(ChangeFeedStartFrom::PointInTime(timestamp))
+    }
+
+    /// Sets the checkpointing policy (default: `Deferred { max_interval: 300s }`).
+    pub fn with_checkpoint_policy(mut self, policy: ChangeFeedCheckpointPolicy) -> Self {
+        self.config.checkpoint_policy = policy.to_driver();
+        self
+    }
+
+    /// Sets the page-size hint sent via `x-ms-max-item-count` (default: `Limit(100)`).
+    pub fn with_max_item_count(mut self, max_item_count: MaxItemCountHint) -> Self {
+        self.config.max_item_count = max_item_count;
+        self
+    }
+
+    /// Sets the monotonic delay between empty (`304`) polls of a lease (default: `5s`; `0` allowed).
+    pub fn with_feed_poll_delay(mut self, delay: Duration) -> Self {
+        self.config.feed_poll_delay = delay;
+        self
+    }
+
+    /// Sets the monotonic lease heartbeat renewal interval (default: `10s`, min: `1s`,
+    /// must be `<= lease_expiration_interval / 2`).
+    pub fn with_lease_renew_interval(mut self, interval: Duration) -> Self {
+        self.config.lease_renew_interval = interval;
+        self
+    }
+
+    /// Sets the monotonic lease expiration interval (default: `90s`, must be
+    /// `>= 2 * lease_renew_interval`).
+    pub fn with_lease_expiration_interval(mut self, interval: Duration) -> Self {
+        self.config.lease_expiration_interval = interval;
+        self
+    }
+
+    /// Enables full-keyspace lease coverage re-verification on restart even when
+    /// the `.info` marker already exists (default: `false`).
+    pub fn with_lease_verification_enabled_on_restart(mut self, enabled: bool) -> Self {
+        self.config.lease_verification_enabled_on_restart = enabled;
+        self
+    }
+
+    /// Validates all options locally and constructs the [`ChangeFeedProcessor<T>`].
+    ///
+    /// Performs zero network I/O and returns `400 BadRequest` on invalid configuration.
+    pub fn build(mut self) -> crate::Result<ChangeFeedProcessor<T>> {
+        let (driver_store, store_kind) = resolve_driver_lease_store(&self.lease_store);
+        self.config.lease_store_kind = store_kind;
+        self.config.validate()?;
+
+        let workload_name = self.config.workload_name.clone();
+        let worker_name = self.config.worker_name.clone();
+        let container_ref = self.monitored_container.container_reference().clone();
+        let driver = Arc::clone(&self.monitored_container.client_context().driver);
+        let source =
+            ObservingChangeFeedSource::new(&self.monitored_container, "change_feed_processor_poll");
+
+        let runtime = DriverProcessorRuntime::for_cosmos_driver_with_source(
+            self.config,
+            container_ref,
+            driver_store,
+            driver,
+            source,
+        )?;
+
+        Ok(ChangeFeedProcessor {
+            workload_name,
+            worker_name,
+            runtime: Arc::new(runtime),
+            handler: self.handler,
+            host_loop: Arc::new(Mutex::new(None)),
+        })
+    }
+}
+
+// =============================================================================
+// 2. ChangeFeedProcessor<T>
+// =============================================================================
+
+struct HostLoopHandle {
+    cancel_tx: Option<oneshot::Sender<()>>,
+    join: Shared<BoxFuture<'static, ()>>,
+}
+
+/// Single-worker Azure Cosmos DB Change Feed Processor.
+///
+/// Manages lease bootstrap, ownership acquisition, monotonic heartbeats,
+/// partition split/merge recovery, checkpointing, and serial host callback
+/// dispatch for one monitored container.
+pub struct ChangeFeedProcessor<T>
+where
+    T: DeserializeOwned + Send + 'static,
+{
+    workload_name: String,
+    worker_name: String,
+    runtime: Arc<DriverProcessorRuntime>,
+    handler: ErasedBatchHandler<T>,
+    host_loop: Arc<Mutex<Option<HostLoopHandle>>>,
+}
+
+impl<T> ChangeFeedProcessor<T>
+where
+    T: DeserializeOwned + Send + 'static,
+{
+    /// Convenience alias for [`ChangeFeedProcessorBuilder::new`].
+    pub fn builder<F, Fut>(
+        monitored_container: ContainerClient,
+        lease_store: LeaseStoreOptions,
+        workload_name: impl Into<String>,
+        worker_name: impl Into<String>,
+        mode: ChangeFeedMode,
+        handler: F,
+    ) -> ChangeFeedProcessorBuilder<T>
+    where
+        F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = crate::Result<()>> + Send + 'static,
+    {
+        ChangeFeedProcessorBuilder::new(
+            monitored_container,
+            lease_store,
+            workload_name,
+            worker_name,
+            mode,
+            handler,
+        )
+    }
+
+    /// Starts the processor (validating the lease store, bootstrapping workload
+    /// leases if needed, and launching background polling and callback dispatch).
+    ///
+    /// - No-op `Ok(())` if already running.
+    /// - Returns `500 InternalServerError` if a `start()` or `stop()` transition
+    ///   is already in progress.
+    /// - Settles back to `Stopped` before returning `Err` so an immediate retry
+    ///   can start cleanly.
+    pub async fn start(&self) -> crate::Result<()> {
+        self.runtime.start().await?;
+
+        let mut guard = self.host_loop.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() && self.runtime.is_started() {
+            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+            let (join_tx, join_rx) = oneshot::channel::<()>();
+            let runtime = Arc::clone(&self.runtime);
+            let handler = Arc::clone(&self.handler);
+            let workload_name = self.workload_name.clone();
+            let worker_name = self.worker_name.clone();
+            let dispatch = tracing::dispatcher::get_default(Clone::clone);
+
+            drop(
+                azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
+                    async move {
+                        run_host_loop(runtime, handler, workload_name, worker_name, cancel_rx)
+                            .await;
+                        let _ = join_tx.send(());
+                    }
+                    .with_subscriber(dispatch),
+                )),
+            );
+
+            let join: Shared<BoxFuture<'static, ()>> = async move {
+                let _ = join_rx.await;
+            }
+            .boxed()
+            .shared();
+
+            *guard = Some(HostLoopHandle {
+                cancel_tx: Some(cancel_tx),
+                join,
+            });
+        }
+        Ok(())
+    }
+
+    /// Gracefully stops the processor: closes admission, cooperatively cancels
+    /// pending callbacks without advancing progress, atomically flushes dirty
+    /// Deferred progress + releases every owned lease, and awaits full task join.
+    ///
+    /// Concurrent and repeated `stop()` calls share one completion future.
+    pub async fn stop(&self) -> crate::Result<()> {
+        let host_join = {
+            let mut guard = self.host_loop.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(handle) = guard.as_mut() {
+                if let Some(tx) = handle.cancel_tx.take() {
+                    let _ = tx.send(());
+                }
+                Some(handle.join.clone())
+            } else {
+                None
+            }
+        };
+
+        let stop_result = self.runtime.stop().await;
+
+        if let Some(join) = host_join {
+            join.await;
+        }
+
+        if !self.runtime.is_started() {
+            let mut guard = self.host_loop.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+
+        stop_result
+    }
+
+    /// Returns `true` when the processor is currently running.
+    pub fn is_started(&self) -> bool {
+        self.runtime.is_started()
+    }
+
+    /// Captures a non-blocking, zero-I/O worker health snapshot safe to call
+    /// from `/healthz` probes even when callbacks or lease storage are stalled.
+    pub fn status(&self) -> ChangeFeedProcessorStatus {
+        self.runtime.status().into()
+    }
+}
+
+impl<T> Drop for ChangeFeedProcessor<T>
+where
+    T: DeserializeOwned + Send + 'static,
+{
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.host_loop.lock() {
+            if let Some(handle) = guard.as_mut() {
+                if let Some(tx) = handle.cancel_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 3. Serial 1-Permit Host Dispatch Loop
+// =============================================================================
+
+async fn run_host_loop<T>(
+    runtime: Arc<DriverProcessorRuntime>,
+    handler: ErasedBatchHandler<T>,
+    workload_name: String,
+    worker_name: String,
+    cancel_rx: oneshot::Receiver<()>,
+) where
+    T: DeserializeOwned + Send + 'static,
+{
+    let cancel_shared = cancel_rx.shared();
+
+    loop {
+        let next_batch = {
+            let batch_fut = runtime.next_batch();
+            let cancel_fut = cancel_shared.clone();
+            pin_mut!(batch_fut);
+            pin_mut!(cancel_fut);
+            match future::select(batch_fut, cancel_fut).await {
+                Either::Left((batch, _)) => batch,
+                Either::Right((_, _)) => return,
+            }
+        };
+
+        let Some(batch) = next_batch else {
+            return;
+        };
+
+        let lease_token = batch.lease_token;
+        let diagnostics = batch.diagnostics;
+        let ack_handle = batch.ack_handle;
+
+        // Decode raw JSON slices into `Vec<ChangeFeedItem<T>>`.
+        let decoded: Result<Vec<ChangeFeedItem<T>>, _> = batch
+            .items
+            .iter()
+            .map(|raw_item| serde_json::from_slice::<ChangeFeedItem<T>>(raw_item))
+            .collect();
+        let decoded = match decoded {
+            Ok(items) => items,
+            Err(err) => {
+                tracing::warn!(
+                    target: "cfp",
+                    event = "cfp.failure",
+                    workload_name = %workload_name,
+                    worker_name = %worker_name,
+                    lease_token = %lease_token,
+                    phase = "decode",
+                    error = %sanitize_single_line(&err.to_string()),
+                    "failed to deserialize change feed item; abandoning batch for replay"
+                );
+                ack_handle.abandon("decode_error");
+                continue;
+            }
+        };
+
+        let ctx = ChangeFeedProcessorContext::new(lease_token.clone(), diagnostics);
+        let started = Instant::now();
+
+        let fut_result = catch_unwind(AssertUnwindSafe(|| handler(ctx, decoded)));
+        let callback_fut = match fut_result {
+            Ok(fut) => fut,
+            Err(payload) => {
+                let detail = panic_payload_message(payload);
+                tracing::error!(
+                    target: "cfp",
+                    event = "cfp.failure",
+                    workload_name = %workload_name,
+                    worker_name = %worker_name,
+                    lease_token = %lease_token,
+                    phase = "handler_panic",
+                    error = %sanitize_single_line(&detail),
+                    "change feed handler panicked synchronously; abandoning batch for replay"
+                );
+                ack_handle.abandon("handler_panic");
+                continue;
+            }
+        };
+
+        // Race the user callback against cooperative stop cancellation while
+        // isolating asynchronous panics via `catch_unwind`.
+        let outcome = {
+            let guarded = AssertUnwindSafe(callback_fut).catch_unwind();
+            let cancel_fut = cancel_shared.clone();
+            pin_mut!(guarded);
+            pin_mut!(cancel_fut);
+            match future::select(guarded, cancel_fut).await {
+                Either::Left((res, _)) => Some(res),
+                Either::Right((_, _)) => None,
+            }
+        };
+
+        let elapsed = started.elapsed();
+
+        match outcome {
+            None => {
+                // Cooperative shutdown cancelled an in-flight callback: drop
+                // `ack_handle` without calling `ack()` so progress does not advance.
+                drop(ack_handle);
+                return;
+            }
+            Some(Ok(Ok(()))) => {
+                ack_handle.ack(elapsed).await;
+            }
+            Some(Ok(Err(err))) => {
+                tracing::warn!(
+                    target: "cfp",
+                    event = "cfp.failure",
+                    workload_name = %workload_name,
+                    worker_name = %worker_name,
+                    lease_token = %lease_token,
+                    phase = "handler",
+                    duration_ms = elapsed.as_millis() as u64,
+                    error = %sanitize_single_line(&err.to_string()),
+                    "change feed handler returned error; abandoning batch for replay"
+                );
+                ack_handle.abandon("handler_error");
+            }
+            Some(Err(payload)) => {
+                let detail = panic_payload_message(payload);
+                tracing::error!(
+                    target: "cfp",
+                    event = "cfp.failure",
+                    workload_name = %workload_name,
+                    worker_name = %worker_name,
+                    lease_token = %lease_token,
+                    phase = "handler_panic",
+                    duration_ms = elapsed.as_millis() as u64,
+                    error = %sanitize_single_line(&detail),
+                    "change feed handler panicked asynchronously; abandoning batch for replay"
+                );
+                ack_handle.abandon("handler_panic");
+            }
+        }
+    }
+}
+
+fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+fn sanitize_single_line(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+        .collect()
+}

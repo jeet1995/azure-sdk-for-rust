@@ -10,6 +10,7 @@ mod cosmos_lease_store;
 mod dst;
 pub(crate) mod lease_actor;
 mod lease_store;
+pub(crate) mod monitor;
 pub(crate) mod poll_queue;
 pub(crate) mod records;
 pub(crate) mod retry;
@@ -28,6 +29,9 @@ pub use cosmos_lease_store::CosmosDbLeaseStore;
 pub use lease_store::{
     ChangeFeedLeaseStore, ConditionalOutcome, CreateOutcome, LeaseStoreContext, LeaseStoreError,
     LeaseStoreListPage, LeaseStoreRecord,
+};
+pub use monitor::{
+    DriverLagEstimate, DriverLeaseState, DriverPartitionLag, DriverProcessorMonitor,
 };
 pub use poll_queue::{BatchAckHandle, ReadyBatch};
 pub use records::ChangeFeedProcessorMode;
