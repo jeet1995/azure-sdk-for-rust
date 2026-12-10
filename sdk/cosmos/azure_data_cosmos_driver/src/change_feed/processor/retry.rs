@@ -109,7 +109,8 @@ where
     F: FnMut(LeaseStoreContext) -> Fut,
     Fut: Future<Output = Result<T, LeaseStoreError>>,
 {
-    let default_deadline = clock.now() + LEASE_OPERATION_TIMEOUT;
+    let op_started = clock.now();
+    let default_deadline = op_started + LEASE_OPERATION_TIMEOUT;
     let deadline = match authority_expiry {
         Some(expiry) => default_deadline.min(expiry),
         None => default_deadline,
@@ -119,7 +120,18 @@ where
         let result =
             invoke_store_once(operation, clock, deadline, cancellation, &mut make_future).await;
         let err = match result {
-            Ok(value) => return Ok(value),
+            Ok(value) => {
+                tracing::debug!(
+                    target: "cfp",
+                    event = "cfp.lease_store_op",
+                    operation,
+                    attempt,
+                    duration_ms = clock.now().saturating_duration_since(op_started).as_millis() as u64,
+                    outcome = "ok",
+                    "lease store operation completed"
+                );
+                return Ok(value);
+            }
             Err(err) => err,
         };
 
@@ -129,6 +141,22 @@ where
         };
 
         if !retryable || attempt == LEASE_OPERATION_MAX_ATTEMPTS {
+            let outcome = if err.is_write_not_applied() {
+                "error_not_applied"
+            } else {
+                "error_unknown"
+            };
+            tracing::debug!(
+                target: "cfp",
+                event = "cfp.lease_store_op",
+                operation,
+                attempt,
+                duration_ms = clock.now().saturating_duration_since(op_started).as_millis() as u64,
+                is_transient = err.is_transient(),
+                write_not_applied = err.is_write_not_applied(),
+                outcome,
+                "lease store operation failed"
+            );
             return Err(err);
         }
 
@@ -249,7 +277,6 @@ pub(crate) const SOURCE_READ_MAX_ATTEMPTS: u32 = 6;
 /// Executes a source change feed read with a `6s` monotonic timeout per attempt
 /// and up to 6 total invocations, retrying only on `429` or `5xx` with a
 /// positive `Retry-After` header and waiting the full header delay.
-#[allow(dead_code)] // Used by polling runtime in Slice 3.
 pub(crate) async fn execute_source_read<F, Fut, T>(
     clock: &Clock,
     cancellation: Option<&CancellationSignal>,
@@ -308,7 +335,7 @@ where
 }
 
 /// Extracts the positive `Retry-After` delay from a `429` or `5xx` Cosmos error.
-fn source_retry_after_delay(error: &CosmosError) -> Option<Duration> {
+pub(crate) fn source_retry_after_delay(error: &CosmosError) -> Option<Duration> {
     let code = u16::from(error.status().status_code());
     if code != 429 && !(500..600).contains(&code) {
         return None;

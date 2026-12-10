@@ -32,6 +32,15 @@ pub enum ChangeFeedProcessorMode {
     AllVersionsAndDeletes,
 }
 
+impl ChangeFeedProcessorMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::LatestVersion => "latest_version",
+            Self::AllVersionsAndDeletes => "all_versions_and_deletes",
+        }
+    }
+}
+
 fn bad_request(message: impl Into<String>) -> CosmosError {
     CosmosError::builder()
         .with_status(CosmosStatus::new(StatusCode::BadRequest))

@@ -90,9 +90,25 @@ pub enum ConditionalOutcome<T> {
 /// Cooperative cancellation trigger paired with one or more [`LeaseStoreContext`] instances.
 #[derive(Clone, Debug)]
 pub(crate) struct CancellationSource {
-    cancelled: Arc<AtomicBool>,
-    sender: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    inner: Arc<CancellationSourceInner>,
     signal: CancellationSignal,
+}
+
+#[derive(Debug)]
+struct CancellationSourceInner {
+    cancelled: Arc<AtomicBool>,
+    sender: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl Drop for CancellationSourceInner {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.sender.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
 }
 
 impl CancellationSource {
@@ -104,8 +120,10 @@ impl CancellationSource {
             waiter: rx.shared(),
         };
         Self {
-            cancelled,
-            sender: Arc::new(Mutex::new(Some(tx))),
+            inner: Arc::new(CancellationSourceInner {
+                cancelled,
+                sender: Mutex::new(Some(tx)),
+            }),
             signal,
         }
     }
@@ -115,8 +133,8 @@ impl CancellationSource {
     }
 
     pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.sender.lock() {
+        self.inner.cancelled.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.inner.sender.lock() {
             if let Some(tx) = guard.take() {
                 let _ = tx.send(());
             }
@@ -124,7 +142,7 @@ impl CancellationSource {
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.inner.cancelled.load(Ordering::Acquire)
     }
 }
 

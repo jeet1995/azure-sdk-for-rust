@@ -35,10 +35,7 @@ use crate::{
     clock::Clock,
     driver::{dataflow::validate_exact_coverage, CosmosDriver},
     error::{status_codes, CosmosError, CosmosStatus},
-    models::{
-        effective_partition_key::EffectivePartitionKey, partition_key_range::PartitionKeyRange,
-        ContainerReference, FeedRange,
-    },
+    models::{partition_key_range::PartitionKeyRange, ContainerReference, FeedRange},
     options::OperationOptions,
 };
 use async_trait::async_trait;
@@ -75,7 +72,6 @@ const BOOTSTRAP_LOCK_WAIT_MAX: Duration = Duration::from_secs(5);
 const BOOTSTRAP_CREATE_CONCURRENCY: usize = 8;
 
 /// Static configuration inputs for one bootstrap run.
-#[allow(dead_code)] // Consumed by SupervisorActor in Slice 3.
 #[derive(Clone, Debug)]
 pub(crate) struct BootstrapConfig {
     pub workload_name: String,
@@ -87,7 +83,6 @@ pub(crate) struct BootstrapConfig {
 
 /// Resolved workload metadata produced by [`Bootstrapper::bootstrap`] and
 /// retained by the runtime for subsequent polling, split recovery, and monitoring.
-#[allow(dead_code)] // Consumed by SupervisorActor in Slice 3.
 #[derive(Clone, Debug)]
 pub(crate) struct BootstrappedWorkload {
     /// Refreshed source container reference (reflecting any pre-start recreation).
@@ -108,7 +103,6 @@ struct BootstrapSession<'a> {
 }
 
 /// Coordinates safe workload initialization across single or concurrent workers.
-#[allow(dead_code)] // Constructed by SupervisorActor in Slice 3.
 pub(crate) struct Bootstrapper {
     store: Arc<dyn ChangeFeedLeaseStore>,
     topology: Arc<dyn BootstrapTopologySource>,
@@ -1099,31 +1093,53 @@ fn validate_existing_overlaps(
     Ok(())
 }
 
-/// Returns `true` if the union of `ranges` completely tiles `["", "FF")` with zero gaps.
-pub(crate) fn union_covers_full_keyspace(ranges: &[FeedRange]) -> bool {
-    if ranges.is_empty() {
-        return false;
-    }
-    let mut sorted: Vec<&FeedRange> = ranges.iter().collect();
-    sorted.sort_by(|a, b| {
+/// Returns the minimal sorted, disjoint sub-ranges of `target` not covered by
+/// any range in `existing`.
+pub(crate) fn uncovered_sub_ranges(target: &FeedRange, existing: &[FeedRange]) -> Vec<FeedRange> {
+    let mut overlapping: Vec<&FeedRange> = existing.iter().filter(|r| r.overlaps(target)).collect();
+    overlapping.sort_by(|a, b| {
         a.min_inclusive()
             .cmp(b.min_inclusive())
             .then_with(|| b.max_exclusive().cmp(a.max_exclusive()))
     });
 
-    if sorted[0].min_inclusive() != &EffectivePartitionKey::MIN {
-        return false;
-    }
-    let mut covered_until = sorted[0].max_exclusive();
-    for range in &sorted[1..] {
-        if range.min_inclusive() > covered_until {
-            return false;
+    let mut gaps = Vec::new();
+    let mut cursor = target.min_inclusive().clone();
+    let end = target.max_exclusive();
+
+    for range in overlapping {
+        if range.min_inclusive() > &cursor {
+            let gap_end = range.min_inclusive().min(end).clone();
+            if cursor < gap_end {
+                if let Ok(gap) = FeedRange::new(cursor.clone(), gap_end) {
+                    gaps.push(gap);
+                }
+            }
         }
-        if range.max_exclusive() > covered_until {
-            covered_until = range.max_exclusive();
+        if range.max_exclusive() > &cursor {
+            cursor = range.max_exclusive().min(end).clone();
+        }
+        if &cursor >= end {
+            break;
         }
     }
-    covered_until == &EffectivePartitionKey::MAX
+
+    if &cursor < end {
+        if let Ok(gap) = FeedRange::new(cursor, end.clone()) {
+            gaps.push(gap);
+        }
+    }
+    gaps
+}
+
+/// Returns `true` if the union of `ranges` completely tiles `target` with zero gaps.
+pub(crate) fn union_covers_range(target: &FeedRange, ranges: &[FeedRange]) -> bool {
+    uncovered_sub_ranges(target, ranges).is_empty()
+}
+
+/// Returns `true` if the union of `ranges` completely tiles `["", "FF")` with zero gaps.
+pub(crate) fn union_covers_full_keyspace(ranges: &[FeedRange]) -> bool {
+    union_covers_range(&FeedRange::full(), ranges)
 }
 
 // =============================================================================

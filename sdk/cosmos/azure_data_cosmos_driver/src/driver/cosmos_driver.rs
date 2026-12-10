@@ -3780,6 +3780,20 @@ impl CosmosDriver {
         Box::pin(self.execute_operation_direct_inner(operation, overrides, options, false)).await
     }
 
+    /// Executes a single-range Change Feed Processor read against the pinned
+    /// container generation captured during bootstrap without silently
+    /// re-canonicalizing onto a recreated container.
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) async fn execute_cfp_range_read(
+        &self,
+        operation: &CosmosOperation,
+        overrides: OperationOverrides,
+        options: &OperationOptions,
+    ) -> crate::error::Result<CosmosResponse> {
+        self.execute_planned_operation_direct(operation, overrides, options)
+            .await
+    }
+
     async fn execute_operation_direct_inner(
         &self,
         operation: &CosmosOperation,
