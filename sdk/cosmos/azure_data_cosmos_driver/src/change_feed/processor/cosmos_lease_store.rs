@@ -12,9 +12,8 @@ use crate::{
     driver::CosmosDriver,
     error::{CosmosError, CosmosStatus},
     models::{
-        murmur_hash::murmurhash3_128, ContainerReference, ContinuationToken, CosmosOperation,
-        CosmosRequestHeaders, FeedRange, ItemReference, MaxItemCountHint, PartitionKey,
-        Precondition,
+        ContainerReference, ContinuationToken, CosmosOperation, CosmosRequestHeaders, FeedRange,
+        ItemReference, MaxItemCountHint, PartitionKey, Precondition,
     },
     options::{
         ContentResponseOnWrite, EndToEndOperationLatencyPolicy, OperationOptions, PlanOptions,
@@ -23,7 +22,6 @@ use crate::{
 use async_trait::async_trait;
 use azure_core::http::StatusCode;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::{io, num::NonZeroU32, sync::Arc, time::Duration};
@@ -31,22 +29,13 @@ use std::{io, num::NonZeroU32, sync::Arc, time::Duration};
 /// Maximum Cosmos DB item ID length in UTF-8 bytes.
 const MAX_COSMOS_ITEM_ID_BYTES: usize = 1023;
 
-/// Characters escaped in physical lease document IDs: controls plus `%`, `.`, `/`, `\`, `?`, `#`.
-const PHYSICAL_ID_ESCAPE_SET: &AsciiSet = &CONTROLS
-    .add(b'%')
-    .add(b'.')
-    .add(b'/')
-    .add(b'\\')
-    .add(b'?')
-    .add(b'#');
-
 const LIST_QUERY: &str =
     "SELECT c.recordId, c.payload, c.payload_b64, c._etag FROM c WHERE c.namespace = @namespace";
 
 /// Built-in Cosmos DB lease store backed by an `/id`-partitioned container.
 ///
-/// Stores coordination records with percent-encoded readable physical IDs
-/// (`cfp.<namespace>.<record_id>`) and nested JSON payloads (falling back to
+/// Stores coordination records with direct validated physical IDs
+/// (`cfp:<namespace>:<record_id>`) and nested JSON payloads (falling back to
 /// base64 `payload_b64` for non-JSON binary payloads).
 #[derive(Clone, Debug)]
 pub struct CosmosDbLeaseStore {
@@ -89,52 +78,52 @@ impl CosmosDbLeaseStore {
     }
 }
 
-/// Encodes `(namespace, record_id)` into a readable Cosmos DB item ID bounded
-/// to 1,023 bytes.
-///
-/// Direct IDs have the exact form `cfp.<escaped_namespace>.<escaped_id>`
-/// (two literal dots). When that exceeds 1,023 bytes, a disjoint 3-dot hashed
-/// form `cfp.<prefix>.h.<32-hex-murmur128>` is used so hashed and direct IDs
-/// can never collide.
-pub(crate) fn encode_physical_id(namespace: &str, record_id: &str) -> String {
-    let escaped_ns = utf8_percent_encode(namespace, PHYSICAL_ID_ESCAPE_SET).to_string();
-    let escaped_id = utf8_percent_encode(record_id, PHYSICAL_ID_ESCAPE_SET).to_string();
-    let candidate = format!("cfp.{escaped_ns}.{escaped_id}");
-    if candidate.len() <= MAX_COSMOS_ITEM_ID_BYTES {
-        return candidate;
-    }
-
-    // Length-prefixed hash input guarantees uniqueness over (namespace, record_id).
-    let mut hash_input = Vec::with_capacity(16 + namespace.len() + record_id.len());
-    hash_input.extend_from_slice(&(namespace.len() as u64).to_le_bytes());
-    hash_input.extend_from_slice(namespace.as_bytes());
-    hash_input.extend_from_slice(&(record_id.len() as u64).to_le_bytes());
-    hash_input.extend_from_slice(record_id.as_bytes());
-    let digest = murmurhash3_128(&hash_input, 0);
-    let suffix = format!(".h.{digest:032x}");
-
-    // Strip leading `cfp.` and replace the inner `.` with `_` so the prefix
-    // contains zero literal dots, keeping the 3-dot layout disjoint.
-    let prefix_source = format!("{escaped_ns}_{escaped_id}");
-    let max_prefix_bytes = MAX_COSMOS_ITEM_ID_BYTES - "cfp.".len() - suffix.len();
-    let prefix = truncate_safe_percent_prefix(&prefix_source, max_prefix_bytes);
-    format!("cfp.{prefix}{suffix}")
+fn invalid_physical_id_error(message: impl Into<String>) -> LeaseStoreError {
+    LeaseStoreError::permanent(
+        CosmosError::builder()
+            .with_status(CosmosStatus::new(StatusCode::BadRequest))
+            .with_message(message.into())
+            .build(),
+    )
+    .with_write_not_applied()
 }
 
-/// Truncates `s` to at most `max_bytes` on a UTF-8 boundary without slicing a
-/// `%XX` percent-escape sequence in half.
-fn truncate_safe_percent_prefix(s: &str, max_bytes: usize) -> &str {
-    let mut end = s.len().min(max_bytes);
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
+fn validate_id_segment(label: &str, value: &str) -> Result<(), LeaseStoreError> {
+    if value.is_empty() || value.trim() != value {
+        return Err(invalid_physical_id_error(format!(
+            "lease {label} must be non-empty without leading or trailing whitespace"
+        )));
     }
-    let bytes = s.as_bytes();
-    if end >= 1 && bytes[end - 1] == b'%' {
-        end -= 1;
-    } else if end >= 2 && bytes[end - 2] == b'%' {
-        end -= 2;
+    if let Some(ch) = value
+        .chars()
+        .find(|c| c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | ':'))
+    {
+        return Err(invalid_physical_id_error(format!(
+            "lease {label} contains disallowed character {ch:?}"
+        )));
     }
-    &s[..end]
+    Ok(())
+}
+
+/// Validates and builds the direct Cosmos DB physical item ID `cfp:<namespace>:<record_id>`.
+///
+/// Fails fast with permanent `NotApplied` `400 BadRequest` instead of silently
+/// escaping or hashing invalid inputs.
+pub(crate) fn build_physical_id(
+    namespace: &str,
+    record_id: &str,
+) -> Result<String, LeaseStoreError> {
+    validate_id_segment("namespace", namespace)?;
+    validate_id_segment("record_id", record_id)?;
+
+    let physical_id = format!("cfp:{namespace}:{record_id}");
+    if physical_id.len() > MAX_COSMOS_ITEM_ID_BYTES {
+        return Err(invalid_physical_id_error(format!(
+            "physical lease document id length ({} bytes) exceeds Cosmos DB's {MAX_COSMOS_ITEM_ID_BYTES}-byte limit",
+            physical_id.len()
+        )));
+    }
+    Ok(physical_id)
 }
 
 #[derive(Serialize)]
@@ -481,7 +470,7 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
         namespace: &str,
         id: &str,
     ) -> Result<Option<LeaseStoreRecord>, LeaseStoreError> {
-        let physical_id = encode_physical_id(namespace, id);
+        let physical_id = build_physical_id(namespace, id)?;
         let op = CosmosOperation::read_item(self.item_reference(physical_id));
         match self
             .driver
@@ -586,7 +575,7 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
         id: &str,
         payload: &[u8],
     ) -> Result<CreateOutcome, LeaseStoreError> {
-        let physical_id = encode_physical_id(namespace, id);
+        let physical_id = build_physical_id(namespace, id)?;
         let body = serialize_lease_document(&physical_id, namespace, id, payload)?;
         let op = CosmosOperation::create_item(self.item_reference(physical_id))
             .with_body(body)
@@ -626,7 +615,7 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
         payload: &[u8],
     ) -> Result<ConditionalOutcome<String>, LeaseStoreError> {
         require_non_blank_token(expected_concurrency_token)?;
-        let physical_id = encode_physical_id(namespace, id);
+        let physical_id = build_physical_id(namespace, id)?;
         let body = serialize_lease_document(&physical_id, namespace, id, payload)?;
         let op = CosmosOperation::replace_item(self.item_reference(physical_id))
             .with_precondition(Precondition::if_match(
@@ -671,7 +660,7 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
         expected_concurrency_token: &str,
     ) -> Result<ConditionalOutcome<()>, LeaseStoreError> {
         require_non_blank_token(expected_concurrency_token)?;
-        let physical_id = encode_physical_id(namespace, id);
+        let physical_id = build_physical_id(namespace, id)?;
         let op = CosmosOperation::delete_item(self.item_reference(physical_id))
             .with_precondition(Precondition::if_match(
                 expected_concurrency_token.to_owned(),
@@ -696,7 +685,7 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_cosmos_error, decode_lease_record, encode_physical_id, serialize_lease_document,
+        build_physical_id, classify_cosmos_error, decode_lease_record, serialize_lease_document,
         validate_container_properties, LeaseContainerPartitionKey, LeaseContainerValidationDoc,
         LeaseDocumentRead, MAX_COSMOS_ITEM_ID_BYTES,
     };
@@ -767,49 +756,56 @@ mod tests {
     }
 
     #[test]
-    fn physical_id_percent_encodes_reserved_chars_and_bounds_long_ids() {
+    fn physical_id_formats_directly_and_rejects_disallowed_or_oversized_inputs() {
         assert_eq!(
-            encode_physical_id("orders_acct_db_coll", "00-80"),
-            "cfp.orders_acct_db_coll.00-80"
+            build_physical_id("orders.v1_acct_db_coll", "00-80").unwrap(),
+            "cfp:orders.v1_acct_db_coll:00-80"
         );
         assert_eq!(
-            encode_physical_id("ns.with/slash\\?#%", ".info"),
-            concat!(
-                "cfp.ns",
-                "%2E",
-                "with",
-                "%2F",
-                "slash",
-                "%5C%3F%23%25.",
-                "%2E",
-                "info"
-            )
+            build_physical_id("orders_acct_db-1_coll+2=", ".info").unwrap(),
+            "cfp:orders_acct_db-1_coll+2=:.info"
         );
-        // Dot escaping ensures distinct (ns, id) pairs never collide.
-        assert_ne!(
-            encode_physical_id("a.b", "c"),
-            encode_physical_id("a", "b.c")
-        );
+        // Rejecting `:` ensures distinct (namespace, record_id) pairs never collide.
+        for (ns, id) in [
+            ("", "00-80"),
+            ("ns", ""),
+            (" ns", "00-80"),
+            ("ns ", "00-80"),
+            ("ns", " 00-80"),
+            ("ns/bad", "00-80"),
+            ("ns\\bad", "00-80"),
+            ("ns?bad", "00-80"),
+            ("ns#bad", "00-80"),
+            ("ns:bad", "00-80"),
+            ("ns\nbad", "00-80"),
+            ("ns", "00:80"),
+            ("ns", "00/80"),
+        ] {
+            let err =
+                build_physical_id(ns, id).expect_err(&format!("must reject ({ns:?}, {id:?})"));
+            assert!(!err.is_transient());
+            assert!(err.is_write_not_applied());
+        }
 
-        // Long IDs fall back to the bounded 3-dot hashed form <= 1023 bytes.
-        let long_ns = "n".repeat(900);
-        let long_id = "r".repeat(200);
-        let hashed_a = encode_physical_id(&long_ns, &long_id);
-        let hashed_b = encode_physical_id(&long_ns, &format!("{long_id}x"));
-        assert!(hashed_a.len() <= MAX_COSMOS_ITEM_ID_BYTES);
-        assert!(hashed_b.len() <= MAX_COSMOS_ITEM_ID_BYTES);
-        assert!(hashed_a.starts_with("cfp."));
-        assert!(hashed_a.contains(".h."));
-        assert_ne!(hashed_a, hashed_b);
+        // Exact 1,023-byte boundary succeeds; 1,024 bytes fails fast.
+        let exact_ns = "a".repeat(MAX_COSMOS_ITEM_ID_BYTES - "cfp::00-80".len());
+        assert_eq!(
+            build_physical_id(&exact_ns, "00-80").unwrap().len(),
+            MAX_COSMOS_ITEM_ID_BYTES
+        );
+        let too_long_ns = "a".repeat(MAX_COSMOS_ITEM_ID_BYTES - "cfp::00-80".len() + 1);
+        let err = build_physical_id(&too_long_ns, "00-80").unwrap_err();
+        assert!(!err.is_transient());
+        assert!(err.is_write_not_applied());
     }
 
     #[test]
     fn payload_serializes_json_nested_and_binary_via_payload_b64() {
         let json_bytes = br#"{"record_type":"lease","owner":"w1"}"#;
         let doc_bytes =
-            serialize_lease_document("cfp.ns.00-FF", "ns", "00-FF", json_bytes).unwrap();
+            serialize_lease_document("cfp:ns:00-FF", "ns", "00-FF", json_bytes).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&doc_bytes).unwrap();
-        assert_eq!(value["id"], "cfp.ns.00-FF");
+        assert_eq!(value["id"], "cfp:ns:00-FF");
         assert_eq!(value["namespace"], "ns");
         assert_eq!(value["recordId"], "00-FF");
         assert_eq!(value["payload"]["owner"], "w1");

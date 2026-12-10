@@ -581,8 +581,8 @@ async fn e_wire_04_validate_rejects_positive_ttl_and_non_id_pk_on_both_paths() {
     assert!(err_dyn.is_write_not_applied());
 }
 
-// E-WIRE-07: Readable percent-encoded IDs + nested JSON payloads queryable via SQL,
-// plus transparent binary payload_b64 fallback.
+// E-WIRE-07: Readable direct validated IDs (`cfp:<ns>:<id>`) + nested JSON payloads
+// queryable via SQL, fail-fast invalid ID rejection (zero I/O), and binary payload_b64 fallback.
 #[tokio::test]
 async fn e_wire_07_readable_json_docs_are_sql_queryable_and_binary_uses_payload_b64() {
     let env = setup_env(vec![], None).await;
@@ -607,7 +607,7 @@ async fn e_wire_07_readable_json_docs_are_sql_queryable_and_binary_uses_payload_
     // Raw SQL query directly against the Cosmos container proves Data Explorer readability.
     let sql_body = serde_json::json!({
         "query": "SELECT c.id, c.recordId, c.payload.owner, c.payload.last_heartbeat_at FROM c WHERE c.id = @id",
-        "parameters": [{ "name": "@id", "value": "cfp.orders_acct_db_coll.00-80" }]
+        "parameters": [{ "name": "@id", "value": "cfp:orders_acct_db_coll:00-80" }]
     });
     let mut headers = CosmosRequestHeaders::new();
     headers.enable_cross_partition_query = true;
@@ -623,10 +623,32 @@ async fn e_wire_07_readable_json_docs_are_sql_queryable_and_binary_uses_payload_
     let envelope: serde_json::Value = response.into_body().into_single().unwrap();
     let rows = envelope["Documents"].as_array().expect("Documents array");
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["id"], "cfp.orders_acct_db_coll.00-80");
+    assert_eq!(rows[0]["id"], "cfp:orders_acct_db_coll:00-80");
     assert_eq!(rows[0]["recordId"], "00-80");
     assert_eq!(rows[0]["owner"], "worker-alpha");
     assert_eq!(rows[0]["last_heartbeat_at"], "2026-12-09T20:00:00Z");
+
+    // Invalid ID characters and > 1,023-byte IDs fail fast locally with zero HTTP requests.
+    env.observer.clear();
+    let oversized_ns = "n".repeat(1020);
+    for (ns, id) in [
+        ("bad/ns", "00-80"),
+        ("bad:ns", "00-80"),
+        ("bad?ns", "00-80"),
+        (oversized_ns.as_str(), "00-80"),
+    ] {
+        let err = store
+            .create(&ctx, ns, id, br#"{"record_type":"lease"}"#)
+            .await
+            .expect_err("invalid physical ID must fail fast");
+        assert!(!err.is_transient());
+        assert!(err.is_write_not_applied());
+    }
+    assert_eq!(
+        env.observer.count(OperationType::Create),
+        0,
+        "fail-fast ID validation must issue zero HTTP requests"
+    );
 
     // Non-JSON binary, empty, and literal `null` payloads round-trip cleanly via payload_b64.
     let raw_cases: [(&str, &[u8]); 3] = [
