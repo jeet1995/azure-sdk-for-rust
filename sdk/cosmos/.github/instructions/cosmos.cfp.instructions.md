@@ -45,7 +45,7 @@ applyTo: "sdk/cosmos/**/change_feed/**/*"
     retries on `CosmosOperation` (`408`, `500`/`502`/`504`, post-send drops),
     return `continuation: None` immediately when a query plan drains, run
     `validate()` on both `CosmosDb` and `Custom` paths, and store readable
-    fail-fast validated IDs (`cfp:<namespace>:<record_id>`) + nested JSON
+    fail-fast validated IDs (`cfp:<workload_key>:<record_id>`) + nested JSON
     payloads (`payload_b64` binary fallback).
   - Wrap every `ChangeFeedLeaseStore` invocation in `catch_unwind`.
 - **Diagnostics & logging discipline:**

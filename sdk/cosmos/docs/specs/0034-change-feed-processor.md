@@ -69,7 +69,7 @@ lease container. You build a `ChangeFeedProcessor` with `workload_name = "billin
    `validate()` hook (for `CosmosDbLeaseStore`, checking `/id` partitioning and no
    positive TTL; custom non-Cosmos stores can leave it as a no-op or run their
    own checks), refreshes `orders` to obtain its current container RID, and
-   computes a unique workload namespace:
+   computes a unique `workload_key`:
    `billing_<account-id>_<db-rid>_<container-rid>`.
 2. **Bootstrap sets up initial leases once.**  
    Because no `.info` marker exists yet, the worker creates a short-lived `.lock`
@@ -168,7 +168,7 @@ monitoring and KEDA autoscaler pods to run with read-only RBAC):
 
 - **`leases().await` (0 source container RUs):** Validates the lease store,
   resolves workload identity from the refreshed `ContainerReference`, lists all
-  leases in the namespace, logs a `WARN` if range coverage gaps or unexpected
+  leases under `workload_key`, logs a `WARN` if range coverage gaps or unexpected
   overlaps are detected against `["", "FF")`, and returns
   `Vec<ChangeFeedLeaseState>` (`[]` if uninitialized). Safe to run even during
   a source-container `429` storm.
@@ -206,11 +206,11 @@ completion-queue request/reply pattern without blocking Tokio threads.
 | Method | Parameters | `Ok` Return | Contract & Guarantees |
 | --- | --- | --- | --- |
 | `validate` *(default no-op)* | `(ctx)` | `()` | Optional safety precheck invoked by bootstrap and `ChangeFeedProcessorMonitor` on **both** `CosmosDb` and `Custom` paths. |
-| `read` | `(ctx, namespace, id)` | `Option<LeaseStoreRecord>` | Returns `Some(record)` or confirmed absence `None`. Operational errors must never map to `None`. |
-| `list` | `(ctx, namespace, continuation, limit)` | `LeaseStoreListPage` | `30s` budget applies **per page**. `limit` is an upper bound only: providers (e.g., Blob `ListBlobs` + `GetBlob`) may return fewer than `limit` records with `continuation: Some(...)`. `None` ends listing. |
-| `create` | `(ctx, namespace, id, payload)` | `CreateOutcome`: `Applied(concurrency_token)` \| `AlreadyExists` | Atomic create-if-absent. Invalid states (`NotFound`, `ConcurrencyMismatch`) are unrepresentable at compile time. `AlreadyExists` guarantees this call did **not** mutate storage. |
-| `replace` | `(ctx, namespace, id, expected_concurrency_token, payload)` | `ConditionalOutcome<String>`: `Applied(concurrency_token)` \| `ConcurrencyMismatch` \| `NotFound` | Atomic CAS. Never refreshes a stale token to overwrite. `ConcurrencyMismatch`/`NotFound` guarantee this call did **not** mutate storage. |
-| `delete` | `(ctx, namespace, id, expected_concurrency_token)` | `ConditionalOutcome<()>`: `Applied(())` \| `ConcurrencyMismatch` \| `NotFound` | Atomic conditional delete. Must distinguish `NotFound` from `ConcurrencyMismatch` (e.g., SQL via transaction/existence check) because split parent delete treats `NotFound` as `SplitDeleted` vs. mismatch as lost authority. |
+| `read` | `(ctx, workload_key, id)` | `Option<LeaseStoreRecord>` | Returns `Some(record)` or confirmed absence `None`. Operational errors must never map to `None`. |
+| `list` | `(ctx, workload_key, continuation, limit)` | `LeaseStoreListPage` | `30s` budget applies **per page**. `limit` is an upper bound only: providers (e.g., Blob `ListBlobs` + `GetBlob`) may return fewer than `limit` records with `continuation: Some(...)`. `None` ends listing. |
+| `create` | `(ctx, workload_key, id, payload)` | `CreateOutcome`: `Applied(concurrency_token)` \| `AlreadyExists` | Atomic create-if-absent. Invalid states (`NotFound`, `ConcurrencyMismatch`) are unrepresentable at compile time. `AlreadyExists` guarantees this call did **not** mutate storage. |
+| `replace` | `(ctx, workload_key, id, expected_concurrency_token, payload)` | `ConditionalOutcome<String>`: `Applied(concurrency_token)` \| `ConcurrencyMismatch` \| `NotFound` | Atomic CAS. Never refreshes a stale token to overwrite. `ConcurrencyMismatch`/`NotFound` guarantee this call did **not** mutate storage. |
+| `delete` | `(ctx, workload_key, id, expected_concurrency_token)` | `ConditionalOutcome<()>`: `Applied(())` \| `ConcurrencyMismatch` \| `NotFound` | Atomic conditional delete. Must distinguish `NotFound` from `ConcurrencyMismatch` (e.g., SQL via transaction/existence check) because split parent delete treats `NotFound` as `SplitDeleted` vs. mismatch as lost authority. |
 
 **Forward-compatible request context (`LeaseStoreContext`):** Every method
 receives a `#[non_exhaustive]` `LeaseStoreContext` carrying the driver's
@@ -238,7 +238,7 @@ explicitly proven otherwise):
 | `LeaseStoreError::permanent(source).with_write_not_applied()` | `false` | `true` *(proven)* | Never retried; confirms storage was not mutated by this call. | `400` bad request, `401`/`403` RBAC, `413` payload too large, missing table/container (`404/1003`). |
 
 **Provider invariants:** Providers must never reuse a `concurrency_token` string
-for the same `(namespace, id)` across updates, identical replacements, or
+for the same `(workload_key, id)` across updates, identical replacements, or
 delete-then-recreate (preventing ABA bugs), and must never override the supplied
 client's consistency, region routing, or write mode. The driver isolates any
 provider panic with `catch_unwind` (never polling a provider future while
@@ -252,11 +252,11 @@ Cosmos `_etag` as the opaque `concurrency_token`, designed for direct
 live-site readability in Azure Portal Data Explorer without breaking storage
 opacity:
 
-- **Readable fail-fast physical IDs:** Direct `cfp:<namespace>:<record_id>`
-  with zero silent escaping or hashing. Both `namespace` and `record_id` must be
-  non-empty, have no leading/trailing whitespace, contain no control characters
-  or `/`, `\`, `?`, `#`, `:`, and keep the combined ID `<= 1,023` bytes (Cosmos
-  DB's item ID limit); invalid inputs fail fast with
+- **Readable fail-fast physical IDs:** Direct `cfp:<workload_key>:<record_id>`
+  with zero silent escaping or hashing. Both `workload_key` and `record_id` must
+  be non-empty, have no leading/trailing whitespace, contain no control
+  characters or `/`, `\`, `?`, `#`, `:`, and keep the combined ID `<= 1,023`
+  bytes (Cosmos DB's item ID limit); invalid inputs fail fast with
   `LeaseStoreError::permanent(400 BadRequest).with_write_not_applied()` (and
   `ChangeFeedProcessorBuilder::build()` enforces the matching `workload_name`
   rules locally with zero I/O).
@@ -306,7 +306,7 @@ server-side `PATCH`):
 
 ### Persisted coordination schema
 
-All records share one namespace
+All records for a workload share one `workload_key`
 (`workload_name_account_id_feed_database_rid_feed_container_rid`, with lowercase
 `AccountProperties.id` and no silent escaping—neither `AccountProperties.id` nor
 canonical Cosmos RIDs contain `_`, `/`, `\`, `?`, `#`, or `:`) and one tagged
@@ -365,7 +365,7 @@ flowchart LR
    container if recreated (`refresh_container_if_recreated`). A deleted and
    recreated container with the same name has a new RID and is a **brand-new
    workload**:
-   - Recreated *before* `start()` → bootstrap computes the new namespace and
+   - Recreated *before* `start()` → bootstrap computes the new `workload_key` and
      **retains the refreshed `ContainerReference`** for all subsequent polling,
      splits, and monitor calls.
    - Recreated *while already running* → the running processor never carries old
@@ -886,8 +886,8 @@ policies live in the companion test plan,
 | Lease IDs | **Canonical hex (`to_canonical_hex()`)** | Matches `EffectivePartitionKey` equality and the driver's query-fingerprinting logic; prevents padded vs. trimmed boundaries from creating duplicate leases. |
 | Recreated container | **Treated as a new workload** | Bootstrap retains the refreshed `ContainerReference` before `start()`; a running processor never bleeds old checkpoints onto a recreated container. |
 | Workload monitor API | **`ChangeFeedProcessorMonitor` with `leases()` (0 source RUs) + `estimate_lag()` exposing `owner`, `last_heartbeat_at`, `processed_at`, and `u64` GLSN lag** | Clearer than `ChangeFeedEstimator`, read-only RBAC friendly (`validate`/`read`/`list` only), safe to inspect owners/heartbeats during source `429` storms, and serves as Hop 1 of the 3-hop drill-down into an offending worker's `status()` and `cfp.*` logs. |
-| Diagnostics & debuggability | **3-hop drill-down (`ChangeFeedProcessorMonitor` → non-blocking `StatusRegistry` `status()` → `cfp.*` logs/Kusto), readable Cosmos JSON + direct fail-fast IDs (`cfp:<namespace>:<record_id>`), both Cosmos `DiagnosticsHandler`s, uniform `cfp.lease_store_op`, and Java/.NET-parity `cfp.*` logs** | Makes leases directly queryable in Cosmos Portal Data Explorer, never blocks `/healthz` probes, keeps `WARN` compact single-line (Java `#49320`), exposes config/`container_rid`/`time_since_last_checkpoint`/`callback_duration_ms`, catches all 5 stuck-worker modes across all store backends, and omits secrets and document payloads. |
-| Cosmos lease physical IDs | **Fail-fast validation (`cfp:<namespace>:<record_id>`) instead of silent percent-encoding or hash fallback** | Canonical Cosmos RIDs already substitute `-` for `/` and never contain illegal item ID characters, so only caller-supplied `workload_name` (or direct `CosmosDbLeaseStore` callers) can introduce `/`, `\`, `?`, `#`, `:`, controls, or `> 1,023` bytes. Failing fast in `ChangeFeedProcessorBuilder::build()` and `CosmosDbLeaseStore` avoids silent mutation/escaping, removes the `percent-encoding` dependency, and keeps Portal IDs directly readable. |
+| Diagnostics & debuggability | **3-hop drill-down (`ChangeFeedProcessorMonitor` → non-blocking `StatusRegistry` `status()` → `cfp.*` logs/Kusto), readable Cosmos JSON + direct fail-fast IDs (`cfp:<workload_key>:<record_id>`), both Cosmos `DiagnosticsHandler`s, uniform `cfp.lease_store_op`, and Java/.NET-parity `cfp.*` logs** | Makes leases directly queryable in Cosmos Portal Data Explorer, never blocks `/healthz` probes, keeps `WARN` compact single-line (Java `#49320`), exposes config/`container_rid`/`time_since_last_checkpoint`/`callback_duration_ms`, catches all 5 stuck-worker modes across all store backends, and omits secrets and document payloads. |
+| Cosmos lease physical IDs & scope naming | **Fail-fast validation (`cfp:<workload_key>:<record_id>`) using `workload_key` instead of `namespace` or silent escaping** | Canonical Cosmos RIDs already substitute `-` for `/` and never contain illegal item ID characters, so only caller-supplied `workload_name` (or direct `CosmosDbLeaseStore` callers) can introduce `/`, `\`, `?`, `#`, `:`, controls, or `> 1,023` bytes. Failing fast in `ChangeFeedProcessorBuilder::build()` and `CosmosDbLeaseStore` avoids silent escaping, removes the `percent-encoding` dependency, keeps Portal IDs readable, and names the shared workload partition key `workload_key` explicitly rather than the ambiguous `namespace`. |
 | Overlapping `start()` error | **`500 InternalServerError`** | Preserves existing PR #5689 contract while ensuring failed `start()` settles to `Stopped` before returning `Err`. |
 | Custom lease store setup | **`LeaseStoreOptions::Custom(Arc<dyn ChangeFeedLeaseStore>)`** | Per-processor selection (mirrors `CosmosDb`), compile-time safe, lets one singleton `CosmosClient` run multiple stores, keeps `CosmosClient`/`DriverOptions` clean, drops `DriverConfigured` and `From<Arc<CosmosDriver>>`, and maps cleanly to each language SDK's own `LeaseStoreOptions` over FFI. |
 | GA protection & C ABI | **SDK-owned `ChangeFeedMode`; defer native C ABI & SDK notification builder hooks** | Zero ungated GA diff; avoids freezing premature C ABI structs before a native processor exists. |

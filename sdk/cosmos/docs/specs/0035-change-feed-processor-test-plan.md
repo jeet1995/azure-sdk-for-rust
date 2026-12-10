@@ -176,7 +176,7 @@ live accounts using `ExclusiveContainer`, `FaultInjectionRule`,
 | `E-WIRE-04` | Lease container with positive `defaultTtl` or non-`/id` PK | Rejected by `validate()` on **both** `LeaseStoreOptions::CosmosDb` and `LeaseStoreOptions::Custom(Arc::new(CosmosDbLeaseStore::...))`. |
 | `E-WIRE-05` | `DiagnosticsHandler` registered on both monitored and lease `CosmosClient`s | Monitored handler receives source feed completions; lease handler receives lease store completions. |
 | `E-WIRE-06` | `stop()` with dirty Deferred progress (`!is_splitting`) | `HttpTap` confirms **1** conditional `replace` per lease (atomic Flush + Release), not 2. |
-| `E-WIRE-07` | Readable Cosmos lease documents, fail-fast ID validation, & binary fallback | CFP records persist with direct validated readable IDs (`cfp:<ns>:<id>`) and nested JSON `payload` (queryable via SQL in Data Explorer); invalid characters (`/`, `\`, `?`, `#`, `:`, controls) or `> 1,023`-byte IDs fail fast with permanent `NotApplied` `400 BadRequest`; arbitrary non-JSON binary payloads round-trip cleanly via `payload_b64` fallback. |
+| `E-WIRE-07` | Readable Cosmos lease documents, fail-fast ID validation, & binary fallback | CFP records persist with direct validated readable IDs (`cfp:<workload_key>:<id>`) and nested JSON `payload` (queryable via SQL in Data Explorer); invalid characters (`/`, `\`, `?`, `#`, `:`, controls) or `> 1,023`-byte IDs fail fast with permanent `NotApplied` `400 BadRequest`; arbitrary non-JSON binary payloads round-trip cleanly via `payload_b64` fallback. |
 
 ### 5.4 `ChangeFeedProcessorMonitor` & Stuck-Worker Observability
 
