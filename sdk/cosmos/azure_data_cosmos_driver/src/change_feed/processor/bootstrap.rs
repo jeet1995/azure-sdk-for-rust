@@ -78,8 +78,8 @@ pub(crate) struct BootstrapConfig {
 pub(crate) struct BootstrapOutcome {
     /// Refreshed source container reference (reflecting any pre-start recreation).
     pub container: ContainerReference,
-    pub identity: WorkloadIdentity,
-    pub namespace: String,
+    pub workload_identity: WorkloadIdentity,
+    pub workload_key: String,
 }
 
 /// Narrow source-metadata seam used by [`Bootstrapper`] so production uses
@@ -173,7 +173,7 @@ pub(crate) fn is_bootstrap_lock_expired(first_seen: Instant, now: Instant) -> bo
 struct BootstrapSession<'a> {
     workload_identity: WorkloadIdentity,
     /// Workload-level key (`workload_name_account_id_dbRid_collRid`) passed as
-    /// `ChangeFeedLeaseStore`'s `namespace` so all workers of one logical CFP
+    /// `ChangeFeedLeaseStore`'s `workload_key` so all workers of one logical CFP
     /// workload share the same `.info`/`.lock`/lease records in a shared container.
     workload_key: String,
     feed_mode: ChangeFeedProcessorMode,
@@ -229,7 +229,7 @@ impl Bootstrapper {
             feed_database_rid: container.database_rid().to_owned(),
             feed_container_rid: container.rid().to_owned(),
         };
-        let workload_key = workload_identity.namespace();
+        let workload_key = workload_identity.workload_key();
         let session = BootstrapSession {
             workload_identity,
             workload_key,
@@ -256,8 +256,8 @@ impl Bootstrapper {
             );
             return Ok(BootstrapOutcome {
                 container,
-                identity: session.workload_identity,
-                namespace: session.workload_key,
+                workload_identity: session.workload_identity,
+                workload_key: session.workload_key,
             });
         }
 
@@ -338,8 +338,8 @@ impl Bootstrapper {
                 );
                 Ok(BootstrapOutcome {
                     container,
-                    identity: session.workload_identity,
-                    namespace: session.workload_key,
+                    workload_identity: session.workload_identity,
+                    workload_key: session.workload_key,
                 })
             }
             (Ok(()), Err(cleanup_err)) => Err(cleanup_err),
@@ -1251,20 +1251,20 @@ mod tests {
             format!("\"etag-{n}\"")
         }
 
-        fn insert_raw(&self, ns: &str, id: &str, payload: Vec<u8>) -> String {
+        fn insert_raw(&self, workload_key: &str, id: &str, payload: Vec<u8>) -> String {
             let token = self.next_token();
-            self.records
-                .lock()
-                .unwrap()
-                .insert((ns.to_owned(), id.to_owned()), (token.clone(), payload));
+            self.records.lock().unwrap().insert(
+                (workload_key.to_owned(), id.to_owned()),
+                (token.clone(), payload),
+            );
             token
         }
 
-        fn get_raw(&self, ns: &str, id: &str) -> Option<(String, Vec<u8>)> {
+        fn get_raw(&self, workload_key: &str, id: &str) -> Option<(String, Vec<u8>)> {
             self.records
                 .lock()
                 .unwrap()
-                .get(&(ns.to_owned(), id.to_owned()))
+                .get(&(workload_key.to_owned(), id.to_owned()))
                 .cloned()
         }
     }
@@ -1274,7 +1274,7 @@ mod tests {
         async fn read(
             &self,
             _ctx: &LeaseStoreContext,
-            namespace: &str,
+            workload_key: &str,
             id: &str,
         ) -> Result<Option<LeaseStoreRecord>, LeaseStoreError> {
             if id == LOCK_RECORD_ID {
@@ -1286,14 +1286,14 @@ mod tests {
             }
             let guard = self.records.lock().unwrap();
             Ok(guard
-                .get(&(namespace.to_owned(), id.to_owned()))
+                .get(&(workload_key.to_owned(), id.to_owned()))
                 .map(|(tok, body)| LeaseStoreRecord::new(id, tok.clone(), body.clone())))
         }
 
         async fn list(
             &self,
             _ctx: &LeaseStoreContext,
-            namespace: &str,
+            workload_key: &str,
             _continuation: Option<&str>,
             _limit: Option<u32>,
         ) -> Result<LeaseStoreListPage, LeaseStoreError> {
@@ -1301,7 +1301,7 @@ mod tests {
             let guard = self.records.lock().unwrap();
             let records = guard
                 .iter()
-                .filter(|((ns, _), _)| ns == namespace)
+                .filter(|((wk, _), _)| wk == workload_key)
                 .map(|((_, id), (tok, body))| LeaseStoreRecord::new(id, tok.clone(), body.clone()))
                 .collect();
             Ok(LeaseStoreListPage::new(records, None))
@@ -1310,7 +1310,7 @@ mod tests {
         async fn create(
             &self,
             _ctx: &LeaseStoreContext,
-            namespace: &str,
+            workload_key: &str,
             id: &str,
             payload: &[u8],
         ) -> Result<CreateOutcome, LeaseStoreError> {
@@ -1323,7 +1323,7 @@ mod tests {
             }
 
             let mut guard = self.records.lock().unwrap();
-            let key = (namespace.to_owned(), id.to_owned());
+            let key = (workload_key.to_owned(), id.to_owned());
             if guard.contains_key(&key) {
                 return Ok(CreateOutcome::AlreadyExists);
             }
@@ -1346,7 +1346,7 @@ mod tests {
         async fn replace(
             &self,
             _ctx: &LeaseStoreContext,
-            namespace: &str,
+            workload_key: &str,
             id: &str,
             expected_concurrency_token: &str,
             payload: &[u8],
@@ -1358,7 +1358,7 @@ mod tests {
                 }
             }
             let mut guard = self.records.lock().unwrap();
-            let key = (namespace.to_owned(), id.to_owned());
+            let key = (workload_key.to_owned(), id.to_owned());
             let Some((current_token, _)) = guard.get(&key) else {
                 return Ok(ConditionalOutcome::NotFound);
             };
@@ -1373,7 +1373,7 @@ mod tests {
         async fn delete(
             &self,
             _ctx: &LeaseStoreContext,
-            namespace: &str,
+            workload_key: &str,
             id: &str,
             expected_concurrency_token: &str,
         ) -> Result<ConditionalOutcome<()>, LeaseStoreError> {
@@ -1384,7 +1384,7 @@ mod tests {
                 }
             }
             let mut guard = self.records.lock().unwrap();
-            let key = (namespace.to_owned(), id.to_owned());
+            let key = (workload_key.to_owned(), id.to_owned());
             let Some((current_token, _)) = guard.get(&key) else {
                 return Ok(ConditionalOutcome::NotFound);
             };
@@ -1465,13 +1465,13 @@ mod tests {
     }
 
     fn lease_doc(
-        identity: &WorkloadIdentity,
+        workload_identity: &WorkloadIdentity,
         feed_range: FeedRange,
         continuation_token: Option<&str>,
     ) -> LeaseDocument {
         LeaseDocument {
             id: canonical_lease_id(&feed_range),
-            workload_identity: identity.clone(),
+            workload_identity: workload_identity.clone(),
             feed_mode: ChangeFeedProcessorMode::LatestVersion,
             feed_range,
             owner: None,
@@ -1481,7 +1481,7 @@ mod tests {
         }
     }
 
-    fn sample_identity(container: &ContainerReference) -> WorkloadIdentity {
+    fn sample_workload_identity(container: &ContainerReference) -> WorkloadIdentity {
         WorkloadIdentity {
             workload_name: "billing".to_owned(),
             account_id: "myaccount".to_owned(),
@@ -1505,20 +1505,23 @@ mod tests {
         ));
 
         let container = make_container_ref("collRid1==");
-        let identity = sample_identity(&container);
-        let ns = identity.namespace();
+        let workload_identity = sample_workload_identity(&container);
+        let workload_key = workload_identity.workload_key();
         let store = Arc::new(InMemoryLeaseStore::new());
 
         // Seed a peer-held `.lock`.
         let peer_claim = CoordinationRecord::InitializationClaim(InitializationClaimRecord {
             id: LOCK_RECORD_ID.to_owned(),
-            workload_identity: identity.clone(),
+            workload_identity: workload_identity.clone(),
             feed_mode: ChangeFeedProcessorMode::LatestVersion,
             worker_name: "peer-worker".to_owned(),
             last_heartbeat_at: format_rfc3339_utc(clock.utc_now()),
         });
-        let mut peer_token =
-            store.insert_raw(&ns, LOCK_RECORD_ID, peer_claim.to_json_bytes().unwrap());
+        let mut peer_token = store.insert_raw(
+            &workload_key,
+            LOCK_RECORD_ID,
+            peer_claim.to_json_bytes().unwrap(),
+        );
 
         let topology = Arc::new(MockTopologySource {
             account_id: "myaccount".to_owned(),
@@ -1556,7 +1559,7 @@ mod tests {
             let renewed = store
                 .replace(
                     &LeaseStoreContext::background(),
-                    &ns,
+                    &workload_key,
                     LOCK_RECORD_ID,
                     &peer_token,
                     &peer_claim.to_json_bytes().unwrap(),
@@ -1586,11 +1589,11 @@ mod tests {
         // One more poll past 60s -> steals via conditional replace and finishes bootstrap!
         clock.advance(Duration::from_secs(5));
         let outcome = fut.await.expect("waiter must steal after > 60s unchanged");
-        assert_eq!(outcome.namespace, ns);
-        assert!(store.get_raw(&ns, INFO_RECORD_ID).is_some());
-        assert!(store.get_raw(&ns, LOCK_RECORD_ID).is_none());
-        assert!(store.get_raw(&ns, "-80").is_some());
-        assert!(store.get_raw(&ns, "80-FF").is_some());
+        assert_eq!(outcome.workload_key, workload_key);
+        assert!(store.get_raw(&workload_key, INFO_RECORD_ID).is_some());
+        assert!(store.get_raw(&workload_key, LOCK_RECORD_ID).is_none());
+        assert!(store.get_raw(&workload_key, "-80").is_some());
+        assert!(store.get_raw(&workload_key, "80-FF").is_some());
         assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -1657,8 +1660,12 @@ mod tests {
             assert_eq!(store.lock_reads.load(Ordering::SeqCst), 0);
             assert_eq!(store.lease_creates.load(Ordering::SeqCst), 16);
             assert_eq!(store.lock_deletes.load(Ordering::SeqCst), 1);
-            assert!(store.get_raw(&outcome.namespace, LOCK_RECORD_ID).is_none());
-            assert!(store.get_raw(&outcome.namespace, INFO_RECORD_ID).is_some());
+            assert!(store
+                .get_raw(&outcome.workload_key, LOCK_RECORD_ID)
+                .is_none());
+            assert!(store
+                .get_raw(&outcome.workload_key, INFO_RECORD_ID)
+                .is_some());
         }
 
         // 2. Renewal returning 412 (ConcurrencyMismatch) or 404 (NotFound) aborts new creates cleanly.
@@ -1729,7 +1736,10 @@ mod tests {
                 "must not delete peer's lock after renewal loss"
             );
             assert!(store
-                .get_raw(&sample_identity(&container).namespace(), INFO_RECORD_ID)
+                .get_raw(
+                    &sample_workload_identity(&container).workload_key(),
+                    INFO_RECORD_ID
+                )
                 .is_none());
         }
     }
@@ -1737,14 +1747,14 @@ mod tests {
     #[test]
     fn coverage_planner_handles_interrupted_splits_retained_parents_and_rejects_corruption() {
         let container = make_container_ref("collRid1==");
-        let id = sample_identity(&container);
+        let workload_identity = sample_workload_identity(&container);
         let discovered = vec![range("", "40"), range("40", "80"), range("80", "FF")];
 
         // 1. After `.info` exists (re-verify): nested parent+children from an interrupted split is permitted!
         let interrupted_split = vec![
-            lease_doc(&id, range("", "80"), Some("parent-tok")),
-            lease_doc(&id, range("", "40"), Some("child-tok")),
-            lease_doc(&id, range("80", "FF"), Some("peer-tok")),
+            lease_doc(&workload_identity, range("", "80"), Some("parent-tok")),
+            lease_doc(&workload_identity, range("", "40"), Some("child-tok")),
+            lease_doc(&workload_identity, range("80", "FF"), Some("peer-tok")),
         ];
         let missing = plan_missing_ranges(&discovered, &interrupted_split, true).unwrap();
         assert!(missing.is_empty());
@@ -1755,8 +1765,8 @@ mod tests {
 
         // 3. Partial straddling overlap is rejected even when `.info` exists.
         let straddling = vec![
-            lease_doc(&id, range("", "60"), None),
-            lease_doc(&id, range("40", "FF"), None),
+            lease_doc(&workload_identity, range("", "60"), None),
+            lease_doc(&workload_identity, range("40", "FF"), None),
         ];
         assert_eq!(
             plan_missing_ranges(&discovered, &straddling, true)
@@ -1768,8 +1778,8 @@ mod tests {
 
         // 4. Coverage gap when `.info` exists fails closed.
         let gap = vec![
-            lease_doc(&id, range("", "40"), None),
-            lease_doc(&id, range("80", "FF"), None),
+            lease_doc(&workload_identity, range("", "40"), None),
+            lease_doc(&workload_identity, range("80", "FF"), None),
         ];
         assert_eq!(
             plan_missing_ranges(&discovered, &gap, true)
@@ -1780,7 +1790,11 @@ mod tests {
         );
 
         // 5. Missing range with surviving progress before `.info` exists fails closed.
-        let surviving_progress = vec![lease_doc(&id, range("", "40"), Some("tok-1"))];
+        let surviving_progress = vec![lease_doc(
+            &workload_identity,
+            range("", "40"),
+            Some("tok-1"),
+        )];
         assert_eq!(
             plan_missing_ranges(&discovered, &surviving_progress, false)
                 .unwrap_err()
@@ -1791,7 +1805,7 @@ mod tests {
 
         // 6. Retained parent covering split children before `.info` is preserved unchanged;
         // only uncovered `[80, FF)` is returned as missing.
-        let retained_parent = vec![lease_doc(&id, range("", "80"), None)];
+        let retained_parent = vec![lease_doc(&workload_identity, range("", "80"), None)];
         let missing = plan_missing_ranges(&discovered, &retained_parent, false).unwrap();
         assert_eq!(missing, vec![range("80", "FF")]);
     }
@@ -1827,7 +1841,9 @@ mod tests {
             .await
             .expect("bootstrap recovers from unknown create via read-back");
         assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
-        assert!(store.get_raw(&outcome.namespace, INFO_RECORD_ID).is_some());
+        assert!(store
+            .get_raw(&outcome.workload_key, INFO_RECORD_ID)
+            .is_some());
 
         // Second run: `.info` fast path skips `.lock` and `list()` completely.
         let lock_deletes_before = store.lock_deletes.load(Ordering::SeqCst);
@@ -1957,29 +1973,32 @@ mod tests {
             .unwrap();
 
         // 3. Bootstrap again using the stale `original_source` handle: must detect recreation,
-        // retain the refreshed ContainerReference (new RID), and initialize a brand-new namespace!
+        // retain the refreshed ContainerReference (new RID), and initialize a brand-new workload_key!
         let second = bootstrapper
             .bootstrap(&cfg, None)
             .await
             .expect("bootstrap after pre-start container recreation succeeds");
         assert_ne!(second.container.rid(), original_source.rid());
-        assert_eq!(second.identity.feed_container_rid, second.container.rid());
-        assert_ne!(second.namespace, first.namespace);
+        assert_eq!(
+            second.workload_identity.feed_container_rid,
+            second.container.rid()
+        );
+        assert_ne!(second.workload_key, first.workload_key);
 
-        // Both old and new namespaces have their own isolated `.info` + leases.
+        // Both old and new workloads have their own isolated `.info` + leases.
         let ctx = LeaseStoreContext::background();
         assert!(lease_store
-            .read(&ctx, &first.namespace, INFO_RECORD_ID)
+            .read(&ctx, &first.workload_key, INFO_RECORD_ID)
             .await
             .unwrap()
             .is_some());
         assert!(lease_store
-            .read(&ctx, &second.namespace, INFO_RECORD_ID)
+            .read(&ctx, &second.workload_key, INFO_RECORD_ID)
             .await
             .unwrap()
             .is_some());
         let new_page = lease_store
-            .list(&ctx, &second.namespace, None, None)
+            .list(&ctx, &second.workload_key, None, None)
             .await
             .unwrap();
         assert!(new_page.records.len() >= 2);

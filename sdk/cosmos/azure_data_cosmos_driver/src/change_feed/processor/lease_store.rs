@@ -24,7 +24,7 @@ use std::{
 #[derive(Clone, PartialEq, Eq, SafeDebug)]
 #[non_exhaustive]
 pub struct LeaseStoreRecord {
-    /// Logical record identifier within its namespace (for example `.info`, `.lock`, or `<min>-<max>`).
+    /// Logical record identifier within its workload (for example `.info`, `.lock`, or `<min>-<max>`).
     pub id: String,
     /// Opaque optimistic concurrency token assigned by the backing store.
     pub concurrency_token: String,
@@ -72,7 +72,7 @@ impl LeaseStoreListPage {
 pub enum CreateOutcome {
     /// The record did not exist and was created with the returned concurrency token.
     Applied(String),
-    /// A record with the same `(namespace, id)` already exists; storage was not mutated.
+    /// A record with the same `(workload_key, id)` already exists; storage was not mutated.
     AlreadyExists,
 }
 
@@ -309,8 +309,8 @@ impl StdError for LeaseStoreError {
 /// Pluggable, schema-blind lease storage backend for the Change Feed Processor.
 ///
 /// Implementations must enforce atomic optimistic concurrency control using
-/// non-reused `concurrency_token` values for each `(namespace, id)` record and
-/// distinguish confirmed absence (`NotFound`) from token mismatch
+/// non-reused `concurrency_token` values for each `(workload_key, id)` record
+/// and distinguish confirmed absence (`NotFound`) from token mismatch
 /// (`ConcurrencyMismatch`).
 #[async_trait]
 pub trait ChangeFeedLeaseStore: Send + Sync + 'static {
@@ -323,24 +323,24 @@ pub trait ChangeFeedLeaseStore: Send + Sync + 'static {
     async fn read(
         &self,
         ctx: &LeaseStoreContext,
-        namespace: &str,
+        workload_key: &str,
         id: &str,
     ) -> Result<Option<LeaseStoreRecord>, LeaseStoreError>;
 
-    /// Lists coordination records in `namespace`, returning at most `limit` records per page.
+    /// Lists coordination records for `workload_key`, returning at most `limit` records per page.
     async fn list(
         &self,
         ctx: &LeaseStoreContext,
-        namespace: &str,
+        workload_key: &str,
         continuation: Option<&str>,
         limit: Option<u32>,
     ) -> Result<LeaseStoreListPage, LeaseStoreError>;
 
-    /// Atomically creates a record only if no record exists for `(namespace, id)`.
+    /// Atomically creates a record only if no record exists for `(workload_key, id)`.
     async fn create(
         &self,
         ctx: &LeaseStoreContext,
-        namespace: &str,
+        workload_key: &str,
         id: &str,
         payload: &[u8],
     ) -> Result<CreateOutcome, LeaseStoreError>;
@@ -349,7 +349,7 @@ pub trait ChangeFeedLeaseStore: Send + Sync + 'static {
     async fn replace(
         &self,
         ctx: &LeaseStoreContext,
-        namespace: &str,
+        workload_key: &str,
         id: &str,
         expected_concurrency_token: &str,
         payload: &[u8],
@@ -359,7 +359,7 @@ pub trait ChangeFeedLeaseStore: Send + Sync + 'static {
     async fn delete(
         &self,
         ctx: &LeaseStoreContext,
-        namespace: &str,
+        workload_key: &str,
         id: &str,
         expected_concurrency_token: &str,
     ) -> Result<ConditionalOutcome<()>, LeaseStoreError>;

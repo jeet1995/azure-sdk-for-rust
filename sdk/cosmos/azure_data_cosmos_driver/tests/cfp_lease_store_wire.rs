@@ -169,11 +169,11 @@ async fn e_wire_01_single_page_list_emits_one_query_and_returns_none_continuatio
             .expect("create succeeds");
         assert!(matches!(outcome, CreateOutcome::Applied(_)));
     }
-    // Seed an unrelated namespace to verify namespace isolation in WHERE clause.
+    // Seed an unrelated workload to verify workload_key isolation in WHERE clause.
     store
-        .create(&ctx, "ns_other", "00-FF", br#"{"record_type":"lease"}"#)
+        .create(&ctx, "wk_other", "00-FF", br#"{"record_type":"lease"}"#)
         .await
-        .expect("other namespace create succeeds");
+        .expect("other workload create succeeds");
 
     env.observer.clear();
     let page = store
@@ -581,7 +581,7 @@ async fn e_wire_04_validate_rejects_positive_ttl_and_non_id_pk_on_both_paths() {
     assert!(err_dyn.is_write_not_applied());
 }
 
-// E-WIRE-07: Readable direct validated IDs (`cfp:<ns>:<id>`) + nested JSON payloads
+// E-WIRE-07: Readable direct validated IDs (`cfp:<workload_key>:<id>`) + nested JSON payloads
 // queryable via SQL, fail-fast invalid ID rejection (zero I/O), and binary payload_b64 fallback.
 #[tokio::test]
 async fn e_wire_07_readable_json_docs_are_sql_queryable_and_binary_uses_payload_b64() {
@@ -630,15 +630,15 @@ async fn e_wire_07_readable_json_docs_are_sql_queryable_and_binary_uses_payload_
 
     // Invalid ID characters and > 1,023-byte IDs fail fast locally with zero HTTP requests.
     env.observer.clear();
-    let oversized_ns = "n".repeat(1020);
-    for (ns, id) in [
-        ("bad/ns", "00-80"),
-        ("bad:ns", "00-80"),
-        ("bad?ns", "00-80"),
-        (oversized_ns.as_str(), "00-80"),
+    let oversized_wk = "n".repeat(1020);
+    for (wk, id) in [
+        ("bad/wk", "00-80"),
+        ("bad:wk", "00-80"),
+        ("bad?wk", "00-80"),
+        (oversized_wk.as_str(), "00-80"),
     ] {
         let err = store
-            .create(&ctx, ns, id, br#"{"record_type":"lease"}"#)
+            .create(&ctx, wk, id, br#"{"record_type":"lease"}"#)
             .await
             .expect_err("invalid physical ID must fail fast");
         assert!(!err.is_transient());

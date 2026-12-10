@@ -29,13 +29,13 @@ use std::{io, num::NonZeroU32, sync::Arc, time::Duration};
 /// Maximum Cosmos DB item ID length in UTF-8 bytes.
 const MAX_COSMOS_ITEM_ID_BYTES: usize = 1023;
 
-const LIST_QUERY: &str =
-    "SELECT c.recordId, c.payload, c.payload_b64, c._etag FROM c WHERE c.namespace = @namespace";
+const LIST_QUERY: &str = "SELECT c.recordId, c.payload, c.payload_b64, c._etag \
+                          FROM c WHERE c.workloadKey = @workloadKey";
 
 /// Built-in Cosmos DB lease store backed by an `/id`-partitioned container.
 ///
 /// Stores coordination records with direct validated physical IDs
-/// (`cfp:<namespace>:<record_id>`) and nested JSON payloads (falling back to
+/// (`cfp:<workload_key>:<record_id>`) and nested JSON payloads (falling back to
 /// base64 `payload_b64` for non-JSON binary payloads).
 #[derive(Clone, Debug)]
 pub struct CosmosDbLeaseStore {
@@ -105,18 +105,18 @@ fn validate_id_segment(label: &str, value: &str) -> Result<(), LeaseStoreError> 
     Ok(())
 }
 
-/// Validates and builds the direct Cosmos DB physical item ID `cfp:<namespace>:<record_id>`.
+/// Validates and builds the direct Cosmos DB physical item ID `cfp:<workload_key>:<record_id>`.
 ///
 /// Fails fast with permanent `NotApplied` `400 BadRequest` instead of silently
 /// escaping or hashing invalid inputs.
 pub(crate) fn build_physical_id(
-    namespace: &str,
+    workload_key: &str,
     record_id: &str,
 ) -> Result<String, LeaseStoreError> {
-    validate_id_segment("namespace", namespace)?;
+    validate_id_segment("workload_key", workload_key)?;
     validate_id_segment("record_id", record_id)?;
 
-    let physical_id = format!("cfp:{namespace}:{record_id}");
+    let physical_id = format!("cfp:{workload_key}:{record_id}");
     if physical_id.len() > MAX_COSMOS_ITEM_ID_BYTES {
         return Err(invalid_physical_id_error(format!(
             "physical lease document id length ({} bytes) exceeds Cosmos DB's {MAX_COSMOS_ITEM_ID_BYTES}-byte limit",
@@ -129,7 +129,8 @@ pub(crate) fn build_physical_id(
 #[derive(Serialize)]
 struct LeaseDocumentWrite<'a> {
     id: &'a str,
-    namespace: &'a str,
+    #[serde(rename = "workloadKey")]
+    workload_key: &'a str,
     #[serde(rename = "recordId")]
     record_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,7 +196,7 @@ struct ListQueryParameter<'a> {
 
 fn serialize_lease_document(
     physical_id: &str,
-    namespace: &str,
+    workload_key: &str,
     record_id: &str,
     payload: &[u8],
 ) -> Result<Vec<u8>, LeaseStoreError> {
@@ -208,7 +209,7 @@ fn serialize_lease_document(
 
     let doc = LeaseDocumentWrite {
         id: physical_id,
-        namespace,
+        workload_key,
         record_id,
         payload: json_payload,
         payload_b64: b64_payload,
@@ -467,10 +468,10 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
     async fn read(
         &self,
         ctx: &LeaseStoreContext,
-        namespace: &str,
+        workload_key: &str,
         id: &str,
     ) -> Result<Option<LeaseStoreRecord>, LeaseStoreError> {
-        let physical_id = build_physical_id(namespace, id)?;
+        let physical_id = build_physical_id(workload_key, id)?;
         let op = CosmosOperation::read_item(self.item_reference(physical_id));
         match self
             .driver
@@ -493,7 +494,7 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
     async fn list(
         &self,
         ctx: &LeaseStoreContext,
-        namespace: &str,
+        workload_key: &str,
         continuation: Option<&str>,
         limit: Option<u32>,
     ) -> Result<LeaseStoreListPage, LeaseStoreError> {
@@ -507,8 +508,8 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
         let query_body = serde_json::to_vec(&ListQueryBody {
             query: LIST_QUERY,
             parameters: [ListQueryParameter {
-                name: "@namespace",
-                value: namespace,
+                name: "@workloadKey",
+                value: workload_key,
             }],
         })
         .map_err(|err| LeaseStoreError::permanent(err).with_write_not_applied())?;
@@ -571,12 +572,12 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
     async fn create(
         &self,
         ctx: &LeaseStoreContext,
-        namespace: &str,
+        workload_key: &str,
         id: &str,
         payload: &[u8],
     ) -> Result<CreateOutcome, LeaseStoreError> {
-        let physical_id = build_physical_id(namespace, id)?;
-        let body = serialize_lease_document(&physical_id, namespace, id, payload)?;
+        let physical_id = build_physical_id(workload_key, id)?;
+        let body = serialize_lease_document(&physical_id, workload_key, id, payload)?;
         let op = CosmosOperation::create_item(self.item_reference(physical_id))
             .with_body(body)
             .without_ambiguous_outcome_retry();
@@ -609,14 +610,14 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
     async fn replace(
         &self,
         ctx: &LeaseStoreContext,
-        namespace: &str,
+        workload_key: &str,
         id: &str,
         expected_concurrency_token: &str,
         payload: &[u8],
     ) -> Result<ConditionalOutcome<String>, LeaseStoreError> {
         require_non_blank_token(expected_concurrency_token)?;
-        let physical_id = build_physical_id(namespace, id)?;
-        let body = serialize_lease_document(&physical_id, namespace, id, payload)?;
+        let physical_id = build_physical_id(workload_key, id)?;
+        let body = serialize_lease_document(&physical_id, workload_key, id, payload)?;
         let op = CosmosOperation::replace_item(self.item_reference(physical_id))
             .with_precondition(Precondition::if_match(
                 expected_concurrency_token.to_owned(),
@@ -655,12 +656,12 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
     async fn delete(
         &self,
         ctx: &LeaseStoreContext,
-        namespace: &str,
+        workload_key: &str,
         id: &str,
         expected_concurrency_token: &str,
     ) -> Result<ConditionalOutcome<()>, LeaseStoreError> {
         require_non_blank_token(expected_concurrency_token)?;
-        let physical_id = build_physical_id(namespace, id)?;
+        let physical_id = build_physical_id(workload_key, id)?;
         let op = CosmosOperation::delete_item(self.item_reference(physical_id))
             .with_precondition(Precondition::if_match(
                 expected_concurrency_token.to_owned(),
@@ -765,36 +766,36 @@ mod tests {
             build_physical_id("orders_acct_db-1_coll+2=", ".info").unwrap(),
             "cfp:orders_acct_db-1_coll+2=:.info"
         );
-        // Rejecting `:` ensures distinct (namespace, record_id) pairs never collide.
-        for (ns, id) in [
+        // Rejecting `:` ensures distinct (workload_key, record_id) pairs never collide.
+        for (wk, id) in [
             ("", "00-80"),
-            ("ns", ""),
-            (" ns", "00-80"),
-            ("ns ", "00-80"),
-            ("ns", " 00-80"),
-            ("ns/bad", "00-80"),
-            ("ns\\bad", "00-80"),
-            ("ns?bad", "00-80"),
-            ("ns#bad", "00-80"),
-            ("ns:bad", "00-80"),
-            ("ns\nbad", "00-80"),
-            ("ns", "00:80"),
-            ("ns", "00/80"),
+            ("wk", ""),
+            (" wk", "00-80"),
+            ("wk ", "00-80"),
+            ("wk", " 00-80"),
+            ("wk/bad", "00-80"),
+            ("wk\\bad", "00-80"),
+            ("wk?bad", "00-80"),
+            ("wk#bad", "00-80"),
+            ("wk:bad", "00-80"),
+            ("wk\nbad", "00-80"),
+            ("wk", "00:80"),
+            ("wk", "00/80"),
         ] {
             let err =
-                build_physical_id(ns, id).expect_err(&format!("must reject ({ns:?}, {id:?})"));
+                build_physical_id(wk, id).expect_err(&format!("must reject ({wk:?}, {id:?})"));
             assert!(!err.is_transient());
             assert!(err.is_write_not_applied());
         }
 
         // Exact 1,023-byte boundary succeeds; 1,024 bytes fails fast.
-        let exact_ns = "a".repeat(MAX_COSMOS_ITEM_ID_BYTES - "cfp::00-80".len());
+        let exact_wk = "a".repeat(MAX_COSMOS_ITEM_ID_BYTES - "cfp::00-80".len());
         assert_eq!(
-            build_physical_id(&exact_ns, "00-80").unwrap().len(),
+            build_physical_id(&exact_wk, "00-80").unwrap().len(),
             MAX_COSMOS_ITEM_ID_BYTES
         );
-        let too_long_ns = "a".repeat(MAX_COSMOS_ITEM_ID_BYTES - "cfp::00-80".len() + 1);
-        let err = build_physical_id(&too_long_ns, "00-80").unwrap_err();
+        let too_long_wk = "a".repeat(MAX_COSMOS_ITEM_ID_BYTES - "cfp::00-80".len() + 1);
+        let err = build_physical_id(&too_long_wk, "00-80").unwrap_err();
         assert!(!err.is_transient());
         assert!(err.is_write_not_applied());
     }
@@ -803,10 +804,10 @@ mod tests {
     fn payload_serializes_json_nested_and_binary_via_payload_b64() {
         let json_bytes = br#"{"record_type":"lease","owner":"w1"}"#;
         let doc_bytes =
-            serialize_lease_document("cfp:ns:00-FF", "ns", "00-FF", json_bytes).unwrap();
+            serialize_lease_document("cfp:wk:00-FF", "wk", "00-FF", json_bytes).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&doc_bytes).unwrap();
-        assert_eq!(value["id"], "cfp:ns:00-FF");
-        assert_eq!(value["namespace"], "ns");
+        assert_eq!(value["id"], "cfp:wk:00-FF");
+        assert_eq!(value["workloadKey"], "wk");
         assert_eq!(value["recordId"], "00-FF");
         assert_eq!(value["payload"]["owner"], "w1");
         assert!(value.get("payload_b64").is_none());
@@ -819,7 +820,7 @@ mod tests {
 
         // Binary, empty, and literal `null` payloads round-trip byte-for-byte via payload_b64.
         for raw in [&[0x00u8, 0xFF, 0x80, 0x01][..], &[][..], b"null"] {
-            let doc_bytes = serialize_lease_document("cfp.ns.bin", "ns", "bin", raw).unwrap();
+            let doc_bytes = serialize_lease_document("cfp:wk:bin", "wk", "bin", raw).unwrap();
             let value: serde_json::Value = serde_json::from_slice(&doc_bytes).unwrap();
             assert!(value.get("payload").is_none());
             assert!(value.get("payload_b64").is_some());

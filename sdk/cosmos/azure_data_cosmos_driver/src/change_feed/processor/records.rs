@@ -81,11 +81,11 @@ pub(crate) struct WorkloadIdentity {
 }
 
 impl WorkloadIdentity {
-    /// Builds the lease-store namespace for this workload.
+    /// Builds the lease-store `workload_key` shared by all workers of this workload.
     ///
     /// Neither lowercase `AccountProperties.id` nor canonical Cosmos RIDs
     /// contain `_`, `/`, `\`, `?`, `#`, or `:`.
-    pub(crate) fn namespace(&self) -> String {
+    pub(crate) fn workload_key(&self) -> String {
         format!(
             "{}_{}_{}_{}",
             self.workload_name, self.account_id, self.feed_database_rid, self.feed_container_rid
@@ -149,7 +149,7 @@ pub(crate) struct LeaseDocument {
     pub processed_at: Option<String>,
 }
 
-/// Tagged union of all coordination record types stored in a workload namespace.
+/// Tagged union of all coordination record types stored under one `workload_key`.
 ///
 /// Unknown JSON fields are ignored on read for rolling-upgrade compatibility,
 /// while unknown `record_type` tags fail closed with `400 BadRequest`.

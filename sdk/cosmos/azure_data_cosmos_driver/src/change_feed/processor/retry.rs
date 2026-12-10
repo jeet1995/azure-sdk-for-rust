@@ -697,7 +697,7 @@ mod tests {
         async fn read(
             &self,
             _ctx: &LeaseStoreContext,
-            _namespace: &str,
+            _workload_key: &str,
             _id: &str,
         ) -> Result<Option<LeaseStoreRecord>, LeaseStoreError> {
             if self.panic_sync {
@@ -710,7 +710,7 @@ mod tests {
         async fn list(
             &self,
             _ctx: &LeaseStoreContext,
-            _namespace: &str,
+            _workload_key: &str,
             _continuation: Option<&str>,
             _limit: Option<u32>,
         ) -> Result<LeaseStoreListPage, LeaseStoreError> {
@@ -720,7 +720,7 @@ mod tests {
         async fn create(
             &self,
             _ctx: &LeaseStoreContext,
-            _namespace: &str,
+            _workload_key: &str,
             _id: &str,
             _payload: &[u8],
         ) -> Result<CreateOutcome, LeaseStoreError> {
@@ -730,7 +730,7 @@ mod tests {
         async fn replace(
             &self,
             _ctx: &LeaseStoreContext,
-            _namespace: &str,
+            _workload_key: &str,
             _id: &str,
             _expected_concurrency_token: &str,
             _payload: &[u8],
@@ -741,7 +741,7 @@ mod tests {
         async fn delete(
             &self,
             _ctx: &LeaseStoreContext,
-            _namespace: &str,
+            _workload_key: &str,
             _id: &str,
             _expected_concurrency_token: &str,
         ) -> Result<ConditionalOutcome<()>, LeaseStoreError> {
@@ -765,7 +765,7 @@ mod tests {
 
         let read_err = execute_lease_store_read("read", &clock, None, |ctx| {
             let s = Arc::clone(&store);
-            async move { s.read(&ctx, "ns", "id").await }
+            async move { s.read(&ctx, "wk", "id").await }
         })
         .await
         .expect_err("read panic must be caught");
@@ -774,7 +774,7 @@ mod tests {
 
         let list_err = execute_lease_store_read("list", &clock, None, |ctx| {
             let s = Arc::clone(&store);
-            async move { s.list(&ctx, "ns", None, Some(10)).await }
+            async move { s.list(&ctx, "wk", None, Some(10)).await }
         })
         .await
         .expect_err("list panic must be caught");
@@ -783,7 +783,7 @@ mod tests {
 
         let create_err = execute_lease_store_mutation("create", &clock, None, None, |ctx| {
             let s = Arc::clone(&store);
-            async move { s.create(&ctx, "ns", "id", b"{}").await }
+            async move { s.create(&ctx, "wk", "id", b"{}").await }
         })
         .await
         .expect_err("create panic must be caught");
@@ -792,7 +792,7 @@ mod tests {
 
         let replace_err = execute_lease_store_mutation("replace", &clock, None, None, |ctx| {
             let s = Arc::clone(&store);
-            async move { s.replace(&ctx, "ns", "id", "tok", b"{}").await }
+            async move { s.replace(&ctx, "wk", "id", "tok", b"{}").await }
         })
         .await
         .expect_err("replace panic must be caught");
@@ -801,7 +801,7 @@ mod tests {
 
         let delete_err = execute_lease_store_mutation("delete", &clock, None, None, |ctx| {
             let s = Arc::clone(&store);
-            async move { s.delete(&ctx, "ns", "id", "tok").await }
+            async move { s.delete(&ctx, "wk", "id", "tok").await }
         })
         .await
         .expect_err("delete panic must be caught");
