@@ -1238,8 +1238,8 @@ mod tests {
             },
             records::{
                 canonical_lease_id, format_rfc3339_utc, ChangeFeedProcessorMode,
-                CoordinationRecord, InitializationClaimRecord, LeaseDocument, WorkloadIdentity,
-                INFO_RECORD_ID, LOCK_RECORD_ID,
+                CoordinationRecord, InfoRecord, InitializationClaimRecord, LeaseDocument,
+                WorkloadIdentity, INFO_RECORD_ID, LOCK_RECORD_ID,
             },
         },
         clock::Clock,
@@ -1846,6 +1846,131 @@ mod tests {
         let retained_parent = vec![lease_doc(&workload_identity, range("", "80"), None)];
         let missing = plan_missing_ranges(&discovered, &retained_parent, false).unwrap();
         assert_eq!(missing, vec![range("80", "FF")]);
+
+        // 7. Existing sub-leases completely tiling a merged discovered partition before `.info`
+        // are preserved unchanged; only uncovered `[80, FF)` is returned as missing.
+        let merged_discovered = vec![range("", "80"), range("80", "FF")];
+        let tiling_children = vec![
+            lease_doc(&workload_identity, range("", "40"), None),
+            lease_doc(&workload_identity, range("40", "80"), None),
+        ];
+        let missing = plan_missing_ranges(&merged_discovered, &tiling_children, false).unwrap();
+        assert_eq!(missing, vec![range("80", "FF")]);
+
+        // 8. Existing sub-lease covering only part of a discovered partition fails closed.
+        let partial_sub = vec![lease_doc(&workload_identity, range("", "40"), None)];
+        assert_eq!(
+            plan_missing_ranges(&merged_discovered, &partial_sub, false)
+                .unwrap_err()
+                .status()
+                .status_code(),
+            StatusCode::BadRequest
+        );
+
+        // 9. Existing lease straddling a discovered partition boundary fails closed.
+        let straddling_boundary = vec![lease_doc(&workload_identity, range("20", "A0"), None)];
+        assert_eq!(
+            plan_missing_ranges(&merged_discovered, &straddling_boundary, false)
+                .unwrap_err()
+                .status()
+                .status_code(),
+            StatusCode::BadRequest
+        );
+    }
+
+    #[tokio::test]
+    async fn reverify_on_restart_accepts_interrupted_split_without_mutating_leases() {
+        let clock = Clock::new_test();
+        let container = make_container_ref("collRid1==");
+        let workload_identity = sample_workload_identity(&container);
+        let workload_key = workload_identity.workload_key();
+        let store = Arc::new(InMemoryLeaseStore::new());
+
+        let info = CoordinationRecord::Info(InfoRecord {
+            id: INFO_RECORD_ID.to_owned(),
+            workload_identity: workload_identity.clone(),
+            feed_mode: ChangeFeedProcessorMode::LatestVersion,
+        });
+        let info_etag =
+            store.insert_raw(&workload_key, INFO_RECORD_ID, info.to_json_bytes().unwrap());
+
+        // Seed interrupted-split state: parent `["", "80")` + progressed child `["", "40")`
+        // + sibling `["80", "FF")`, while `[40, 80)` has not been created yet.
+        let parent = lease_doc(&workload_identity, range("", "80"), Some("parent-tok"));
+        let child = lease_doc(&workload_identity, range("", "40"), Some("child-tok"));
+        let sibling = lease_doc(&workload_identity, range("80", "FF"), Some("peer-tok"));
+
+        let parent_etag = store.insert_raw(
+            &workload_key,
+            &parent.id,
+            CoordinationRecord::Lease(parent.clone())
+                .to_json_bytes()
+                .unwrap(),
+        );
+        let child_etag = store.insert_raw(
+            &workload_key,
+            &child.id,
+            CoordinationRecord::Lease(child.clone())
+                .to_json_bytes()
+                .unwrap(),
+        );
+        let sibling_etag = store.insert_raw(
+            &workload_key,
+            &sibling.id,
+            CoordinationRecord::Lease(sibling.clone())
+                .to_json_bytes()
+                .unwrap(),
+        );
+
+        let topology = Arc::new(MockTopologySource {
+            account_id: "myaccount".to_owned(),
+            container: container.clone(),
+            ranges: vec![
+                pkr("1", "", "40"),
+                pkr("2", "40", "80"),
+                pkr("3", "80", "FF"),
+            ],
+        });
+        let bootstrapper = Bootstrapper::new(
+            Arc::clone(&store) as Arc<dyn ChangeFeedLeaseStore>,
+            topology,
+            clock,
+        );
+        let config = BootstrapConfig {
+            workload_name: "billing".to_owned(),
+            worker_name: "worker-restart".to_owned(),
+            feed_mode: ChangeFeedProcessorMode::LatestVersion,
+            container,
+            lease_verification_enabled_on_restart: true,
+        };
+
+        let outcome = bootstrapper
+            .bootstrap(&config, None)
+            .await
+            .expect("re-verify on restart must tolerate interrupted split overlap");
+        assert_eq!(outcome.workload_key, workload_key);
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.lease_creates.load(Ordering::SeqCst), 0);
+        assert_eq!(store.lock_deletes.load(Ordering::SeqCst), 1);
+        assert!(store.get_raw(&workload_key, LOCK_RECORD_ID).is_none());
+
+        // Existing `.info` and leases (including progressed child token) remain untouched.
+        assert_eq!(
+            store.get_raw(&workload_key, INFO_RECORD_ID).unwrap().0,
+            info_etag
+        );
+        assert_eq!(
+            store.get_raw(&workload_key, &parent.id).unwrap().0,
+            parent_etag
+        );
+        assert_eq!(
+            store.get_raw(&workload_key, &child.id).unwrap().0,
+            child_etag
+        );
+        assert_eq!(
+            store.get_raw(&workload_key, &sibling.id).unwrap().0,
+            sibling_etag
+        );
     }
 
     #[tokio::test]
