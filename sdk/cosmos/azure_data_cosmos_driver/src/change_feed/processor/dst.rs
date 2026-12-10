@@ -1141,7 +1141,7 @@ async fn run_simulation_seed(opts: SeedOptions) {
                 let _ =
                     drive_with_clock(runtime.stop(), &clock, Duration::from_millis(250), 200).await;
                 let retry =
-                    drive_with_clock(runtime.start(), &clock, Duration::from_millis(250), 200)
+                    drive_with_clock(runtime.start(), &clock, Duration::from_millis(250), 400)
                         .await;
                 match retry {
                     Some(Ok(())) => {
@@ -1348,7 +1348,7 @@ async fn run_simulation_seed(opts: SeedOptions) {
                             100,
                         )
                         .await;
-                        drive_with_clock(runtime.start(), &clock, Duration::from_millis(250), 160)
+                        drive_with_clock(runtime.start(), &clock, Duration::from_millis(250), 400)
                             .await
                             .expect("restart completed without faults")
                             .expect("restart succeeds without faults");
@@ -1575,6 +1575,9 @@ async fn dst_regression_corpus() {
         // Promoted regression seed: split child create panicked (zero children created)
         // followed by physical merge back into parent range under Deferred mode.
         seed_options_for_seed(10_004),
+        // Promoted regression seed: orphaned bootstrap .lock after Unknown delete
+        // requires clean 60s monotonic takeover on retry.
+        seed_options_for_seed(10_687),
     ];
     for opts in cases {
         run_simulation_seed(opts).await;
@@ -1592,7 +1595,8 @@ fn seed_options_for_seed(seed: u64) -> SeedOptions {
 }
 
 /// Deterministic batch of 100 simulation seeds asserting all 4 global invariants
-/// continuously. Set `CFP_SIM_SEED=<u64>` to replay a single seed instantly.
+/// continuously. Set `CFP_SIM_SEED=<u64>` to replay a single seed instantly, or
+/// `CFP_SIM_SEEDS=<count>` to run an extended soak batch (e.g. `1000`).
 #[tokio::test]
 async fn dst_seeded_100_runs() {
     if let Ok(raw) = std::env::var("CFP_SIM_SEED") {
@@ -1604,7 +1608,12 @@ async fn dst_seeded_100_runs() {
         return;
     }
 
-    for i in 0..100u64 {
+    let seed_count: u64 = std::env::var("CFP_SIM_SEEDS")
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(100);
+
+    for i in 0..seed_count {
         run_simulation_seed(seed_options_for_seed(10_000 + i)).await;
     }
 }

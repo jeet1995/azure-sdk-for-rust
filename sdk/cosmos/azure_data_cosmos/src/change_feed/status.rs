@@ -140,8 +140,8 @@ pub enum ChangeFeedProcessorState {
     Stopping,
 }
 
-impl From<DriverProcessorState> for ChangeFeedProcessorState {
-    fn from(state: DriverProcessorState) -> Self {
+impl ChangeFeedProcessorState {
+    pub(crate) fn from_driver(state: DriverProcessorState) -> Self {
         match state {
             DriverProcessorState::Stopped => Self::Stopped,
             DriverProcessorState::Starting => Self::Starting,
@@ -173,8 +173,8 @@ pub enum ChangeFeedLeaseActivity {
     Releasing,
 }
 
-impl From<DriverLeaseActivity> for ChangeFeedLeaseActivity {
-    fn from(activity: DriverLeaseActivity) -> Self {
+impl ChangeFeedLeaseActivity {
+    pub(crate) fn from_driver(activity: DriverLeaseActivity) -> Self {
         match activity {
             DriverLeaseActivity::Idle => Self::Idle,
             DriverLeaseActivity::PollingSource => Self::PollingSource,
@@ -199,8 +199,8 @@ pub enum ChangeFeedLeaseStoreKind {
     Custom,
 }
 
-impl From<DriverLeaseStoreKind> for ChangeFeedLeaseStoreKind {
-    fn from(kind: DriverLeaseStoreKind) -> Self {
+impl ChangeFeedLeaseStoreKind {
+    pub(crate) fn from_driver(kind: DriverLeaseStoreKind) -> Self {
         match kind {
             DriverLeaseStoreKind::CosmosDb => Self::CosmosDb,
             DriverLeaseStoreKind::Custom => Self::Custom,
@@ -258,10 +258,8 @@ impl ChangeFeedProcessorConfigSummary {
     pub fn lease_store_kind(&self) -> ChangeFeedLeaseStoreKind {
         self.lease_store_kind
     }
-}
 
-impl From<DriverConfigSummary> for ChangeFeedProcessorConfigSummary {
-    fn from(cfg: DriverConfigSummary) -> Self {
+    pub(crate) fn from_driver(cfg: DriverConfigSummary) -> Self {
         Self {
             feed_mode: mode_from_driver(cfg.feed_mode),
             checkpoint_policy: ChangeFeedCheckpointPolicy::from_driver(cfg.checkpoint_policy),
@@ -269,7 +267,7 @@ impl From<DriverConfigSummary> for ChangeFeedProcessorConfigSummary {
             lease_expiration_interval: cfg.lease_expiration_interval,
             feed_poll_delay: cfg.feed_poll_delay,
             max_item_count: cfg.max_item_count,
-            lease_store_kind: cfg.lease_store_kind.into(),
+            lease_store_kind: ChangeFeedLeaseStoreKind::from_driver(cfg.lease_store_kind),
         }
     }
 }
@@ -322,10 +320,8 @@ impl ChangeFeedLeaseFailureSummary {
     pub fn occurred_ago(&self) -> Duration {
         self.occurred_ago
     }
-}
 
-impl From<DriverLeaseFailureSummary> for ChangeFeedLeaseFailureSummary {
-    fn from(summary: DriverLeaseFailureSummary) -> Self {
+    pub(crate) fn from_driver(summary: DriverLeaseFailureSummary) -> Self {
         Self {
             phase: summary.phase,
             status_code: summary.status_code,
@@ -398,20 +394,20 @@ impl ChangeFeedLeaseStatus {
     pub fn last_error(&self) -> Option<&ChangeFeedLeaseFailureSummary> {
         self.last_error.as_ref()
     }
-}
 
-impl From<DriverLeaseStatusSnapshot> for ChangeFeedLeaseStatus {
-    fn from(snap: DriverLeaseStatusSnapshot) -> Self {
+    pub(crate) fn from_driver(snap: DriverLeaseStatusSnapshot) -> Self {
         Self {
             lease_token: snap.lease_token,
-            activity: snap.activity.into(),
+            activity: ChangeFeedLeaseActivity::from_driver(snap.activity),
             activity_duration: snap.activity_duration,
             time_since_last_poll: snap.time_since_last_poll,
             time_since_last_heartbeat: snap.time_since_last_heartbeat,
             time_since_last_checkpoint: snap.time_since_last_checkpoint,
             has_dirty_deferred: snap.has_dirty_deferred,
             consecutive_errors: snap.consecutive_errors,
-            last_error: snap.last_error.map(Into::into),
+            last_error: snap
+                .last_error
+                .map(ChangeFeedLeaseFailureSummary::from_driver),
         }
     }
 }
@@ -483,21 +479,23 @@ impl ChangeFeedProcessorStatus {
     pub fn leases(&self) -> &[ChangeFeedLeaseStatus] {
         &self.leases
     }
-}
 
-impl From<DriverStatusSnapshot> for ChangeFeedProcessorStatus {
-    fn from(snap: DriverStatusSnapshot) -> Self {
+    pub(crate) fn from_driver(snap: DriverStatusSnapshot) -> Self {
         Self {
             workload_name: snap.workload_name,
             worker_name: snap.worker_name,
             container_rid: snap.container_rid,
-            state: snap.state.into(),
-            config: snap.config.into(),
+            state: ChangeFeedProcessorState::from_driver(snap.state),
+            config: ChangeFeedProcessorConfigSummary::from_driver(snap.config),
             owned_lease_count: snap.owned_lease_count,
             total_leases_seen: snap.total_leases_seen,
             buffered_batches: snap.buffered_batches,
             dropped_notifications: snap.dropped_notifications,
-            leases: snap.leases.into_iter().map(Into::into).collect(),
+            leases: snap
+                .leases
+                .into_iter()
+                .map(ChangeFeedLeaseStatus::from_driver)
+                .collect(),
         }
     }
 }

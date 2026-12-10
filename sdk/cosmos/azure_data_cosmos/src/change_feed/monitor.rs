@@ -69,10 +69,8 @@ impl ChangeFeedLeaseState {
     pub fn has_checkpoint(&self) -> bool {
         self.has_checkpoint
     }
-}
 
-impl From<DriverLeaseState> for ChangeFeedLeaseState {
-    fn from(state: DriverLeaseState) -> Self {
+    pub(crate) fn from_driver(state: DriverLeaseState) -> Self {
         Self {
             lease_token: state.lease_token,
             owner: state.owner,
@@ -101,12 +99,10 @@ impl ChangeFeedPartitionLag {
     pub fn estimated_lag(&self) -> u64 {
         self.estimated_lag
     }
-}
 
-impl From<DriverPartitionLag> for ChangeFeedPartitionLag {
-    fn from(part: DriverPartitionLag) -> Self {
+    pub(crate) fn from_driver(part: DriverPartitionLag) -> Self {
         Self {
-            lease: part.lease.into(),
+            lease: ChangeFeedLeaseState::from_driver(part.lease),
             estimated_lag: part.estimated_lag,
         }
     }
@@ -130,13 +126,15 @@ impl ChangeFeedLagEstimate {
     pub fn partitions(&self) -> &[ChangeFeedPartitionLag] {
         &self.partitions
     }
-}
 
-impl From<DriverLagEstimate> for ChangeFeedLagEstimate {
-    fn from(est: DriverLagEstimate) -> Self {
+    pub(crate) fn from_driver(est: DriverLagEstimate) -> Self {
         Self {
             total_estimated_lag: est.total_estimated_lag,
-            partitions: est.partitions.into_iter().map(Into::into).collect(),
+            partitions: est
+                .partitions
+                .into_iter()
+                .map(ChangeFeedPartitionLag::from_driver)
+                .collect(),
         }
     }
 }
@@ -190,7 +188,10 @@ impl ChangeFeedProcessorMonitor {
     /// Safe to run even during a source-container `429` storm.
     pub async fn leases(&self) -> crate::Result<Vec<ChangeFeedLeaseState>> {
         let states = self.inner.leases().await?;
-        Ok(states.into_iter().map(Into::into).collect())
+        Ok(states
+            .into_iter()
+            .map(ChangeFeedLeaseState::from_driver)
+            .collect())
     }
 
     /// Estimates per-partition and saturating aggregate lag across the workload.
@@ -199,6 +200,6 @@ impl ChangeFeedProcessorMonitor {
     /// if the workload has not been initialized yet.
     pub async fn estimate_lag(&self) -> crate::Result<ChangeFeedLagEstimate> {
         let est = self.inner.estimate_lag().await?;
-        Ok(est.into())
+        Ok(ChangeFeedLagEstimate::from_driver(est))
     }
 }

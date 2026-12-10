@@ -346,7 +346,7 @@ where
     /// Captures a non-blocking, zero-I/O worker health snapshot safe to call
     /// from `/healthz` probes even when callbacks or lease storage are stalled.
     pub fn status(&self) -> ChangeFeedProcessorStatus {
-        self.runtime.status().into()
+        ChangeFeedProcessorStatus::from_driver(self.runtime.status())
     }
 }
 

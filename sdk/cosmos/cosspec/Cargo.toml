@@ -20,6 +20,7 @@ azure_data_cosmos = { path = "../azure_data_cosmos", features = [
   "__internal_in_memory_emulator",
   "__internal_testing",
   "__internal_transport_observer",
+  "unstable_change_feed_processor",
 ] }
 azure_data_cosmos_driver = { path = "../azure_data_cosmos_driver", features = [
   "__internal_in_memory_emulator",

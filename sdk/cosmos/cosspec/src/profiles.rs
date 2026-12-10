@@ -104,6 +104,17 @@ pub fn empty() -> ContainerProfile {
     }
 }
 
+/// An empty container partitioned on `/id` with one physical partition,
+/// suitable for Cosmos DB Change Feed Processor lease storage.
+pub fn leases() -> ContainerProfile {
+    ContainerProfile {
+        name: "leases",
+        partition_key_path: "/id",
+        physical_partitions: 1,
+        dataset: Dataset::empty,
+    }
+}
+
 /// [`testdata::items::basic_items`] in a container partitioned on `/pk` with one
 /// physical partition.
 pub fn basic_items() -> ContainerProfile {
