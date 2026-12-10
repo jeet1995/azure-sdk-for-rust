@@ -124,7 +124,7 @@ where
 /// Sleeps for `delay` on `clock`, aborting early if `cancellation` triggers.
 ///
 /// Returns `true` if the sleep completed normally, or `false` if cancelled.
-async fn sleep_or_cancel(
+pub(crate) async fn sleep_or_cancel(
     clock: &Clock,
     delay: Duration,
     cancellation: Option<&CancellationSignal>,
@@ -151,7 +151,6 @@ async fn sleep_or_cancel(
 
 /// Executes a read-only lease-store operation (`validate`, `read`, `list`)
 /// with the unified `30s` monotonic budget and up to 6 retry attempts.
-#[allow(dead_code)] // Used by bootstrapper, runtime actors, and monitor in Slices 2-4.
 pub(crate) async fn execute_lease_store_read<F, Fut, T>(
     operation: &str,
     clock: &Clock,
@@ -168,7 +167,6 @@ where
 /// Executes a mutating lease-store operation (`create`, `replace`, `delete`)
 /// with the unified `30s` monotonic budget (optionally capped by
 /// `authority_expiry`) and up to 6 attempts on proven `NotApplied` errors.
-#[allow(dead_code)] // Used by bootstrapper and runtime actors in Slices 2-3.
 pub(crate) async fn execute_lease_store_mutation<F, Fut, T>(
     operation: &str,
     clock: &Clock,

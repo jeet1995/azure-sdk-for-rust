@@ -4916,10 +4916,32 @@ impl CosmosDriver {
         Ok(Some(ranges.to_vec()))
     }
 
+    /// Resolves the lowercase database account ID from cached/fetched account metadata.
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) async fn resolve_account_id(&self) -> crate::error::Result<String> {
+        let account_endpoint = AccountEndpoint::from(self.options.account());
+        let props = self
+            .runtime
+            .account_metadata_cache()
+            .get_or_fetch(account_endpoint, || {
+                self.fetch_account_properties(self.options.account())
+            })
+            .await?;
+        let id = props.id.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            return Err(crate::error::CosmosError::builder()
+                .with_status(crate::error::CosmosStatus::new(
+                    azure_core::http::StatusCode::BadRequest,
+                ))
+                .with_message("database account properties returned an empty account id")
+                .build());
+        }
+        Ok(id)
+    }
+
     /// Resolves all partition key ranges for `container`, propagating topology
     /// fetch and refresh errors instead of falling back to a stale cached map.
     #[cfg(feature = "unstable_change_feed_processor")]
-    #[allow(dead_code)] // Consumed by CFP bootstrapper and split recovery in Slices 2-3.
     pub(crate) async fn resolve_all_partition_key_ranges_or_err(
         &self,
         container: &ContainerReference,

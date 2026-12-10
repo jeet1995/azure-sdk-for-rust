@@ -88,7 +88,6 @@ pub enum ConditionalOutcome<T> {
 }
 
 /// Cooperative cancellation trigger paired with one or more [`LeaseStoreContext`] instances.
-#[allow(dead_code)] // Consumed by bootstrapper and runtime actors in Slices 2-3.
 #[derive(Clone, Debug)]
 pub(crate) struct CancellationSource {
     cancelled: Arc<AtomicBool>,
@@ -96,7 +95,6 @@ pub(crate) struct CancellationSource {
     signal: CancellationSignal,
 }
 
-#[allow(dead_code)] // Consumed by bootstrapper and runtime actors in Slices 2-3.
 impl CancellationSource {
     pub(crate) fn new() -> Self {
         let cancelled = Arc::new(AtomicBool::new(false));
