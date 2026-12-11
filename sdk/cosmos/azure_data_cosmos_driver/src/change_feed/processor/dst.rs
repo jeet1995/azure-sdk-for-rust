@@ -167,10 +167,30 @@ struct PhysicalPartition {
     generation: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimulatedOp {
+    Create,
+    Replace,
+    Delete,
+}
+
+impl SimulatedOp {
+    fn as_wire_str(self) -> &'static str {
+        match self {
+            SimulatedOp::Create => "create",
+            SimulatedOp::Replace => "replace",
+            SimulatedOp::Delete => "delete",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CommittedItem {
     lsn: u64,
     epk: u16,
+    op: SimulatedOp,
+    doc_id: String,
+    value: u64,
 }
 
 struct SourceInner {
@@ -178,6 +198,8 @@ struct SourceInner {
     faults_enabled: bool,
     next_generation: u64,
     next_lsn: u64,
+    next_doc_id: u64,
+    live_docs: Vec<(String, u16, u64)>,
     partitions: Vec<PhysicalPartition>,
     /// Last physical generation observed per logical lease range (used to fire
     /// `410/1007` once after a physical merge so `LeaseActor` runs merge recovery).
@@ -229,6 +251,8 @@ impl SimulatedPartitionedSource {
                 faults_enabled: true,
                 next_generation,
                 next_lsn: 1,
+                next_doc_id: 1,
+                live_docs: Vec::new(),
                 partitions,
                 seen_generation: HashMap::new(),
                 quiesced_304_lsn: HashMap::new(),
@@ -265,7 +289,7 @@ impl SimulatedPartitionedSource {
         })
     }
 
-    /// Appends `count` committed items across random EPKs (`0..254`).
+    /// Appends `count` committed LatestVersion items across random EPKs (`0..254`).
     fn write_items(&self, count: usize, rng: &mut SplitMix64) -> Vec<u64> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut written = Vec::with_capacity(count);
@@ -274,7 +298,78 @@ impl SimulatedPartitionedSource {
             guard.next_lsn += 1;
             // Pick an EPK strictly inside valid grid points (0..=253).
             let epk = (rng.gen_range(254)) as u16;
-            guard.items.push(CommittedItem { lsn, epk });
+            guard.items.push(CommittedItem {
+                lsn,
+                epk,
+                op: SimulatedOp::Create,
+                doc_id: format!("lv-{lsn}"),
+                value: lsn,
+            });
+            written.push(lsn);
+        }
+        written
+    }
+
+    /// Appends `count` committed full-fidelity (`Create`/`Replace`/`Delete`)
+    /// events across random EPKs (`0..254`).
+    fn write_avad_events(&self, count: usize, rng: &mut SplitMix64) -> Vec<u64> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut written = Vec::with_capacity(count);
+        for _ in 0..count {
+            let lsn = guard.next_lsn;
+            guard.next_lsn += 1;
+            let (doc_id, epk, op, value) = if guard.live_docs.is_empty() || rng.chance(1, 2) {
+                let id_num = guard.next_doc_id;
+                guard.next_doc_id += 1;
+                let doc_id = format!("avad-{id_num}");
+                let epk = (rng.gen_range(254)) as u16;
+                guard.live_docs.push((doc_id.clone(), epk, 1));
+                (doc_id, epk, SimulatedOp::Create, 1)
+            } else if rng.chance(2, 3) {
+                let idx = rng.gen_range(guard.live_docs.len());
+                let entry = &mut guard.live_docs[idx];
+                entry.2 += 1;
+                (entry.0.clone(), entry.1, SimulatedOp::Replace, entry.2)
+            } else {
+                let idx = rng.gen_range(guard.live_docs.len());
+                let (doc_id, epk, val) = guard.live_docs.swap_remove(idx);
+                (doc_id, epk, SimulatedOp::Delete, val)
+            };
+            guard.items.push(CommittedItem {
+                lsn,
+                epk,
+                op,
+                doc_id,
+                value,
+            });
+            written.push(lsn);
+        }
+        written
+    }
+
+    /// Appends one guaranteed `Create -> Replace -> Delete` lifecycle trio on
+    /// a fresh document so every AVAD seed exercises all three operation types.
+    fn write_avad_lifecycle_trio(&self, rng: &mut SplitMix64) -> Vec<u64> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let id_num = guard.next_doc_id;
+        guard.next_doc_id += 1;
+        let doc_id = format!("avad-trio-{id_num}");
+        let epk = (rng.gen_range(254)) as u16;
+        let mut written = Vec::with_capacity(3);
+        for (op, value) in [
+            (SimulatedOp::Create, 1),
+            (SimulatedOp::Replace, 2),
+            (SimulatedOp::Delete, 2),
+        ] {
+            let lsn = guard.next_lsn;
+            guard.next_lsn += 1;
+            guard.items.push(CommittedItem {
+                lsn,
+                epk,
+                op,
+                doc_id: doc_id.clone(),
+                value,
+            });
             written.push(lsn);
         }
         written
@@ -416,21 +511,30 @@ impl ChangeFeedSource for SimulatedPartitionedSource {
         &self,
         _container: &ContainerReference,
         feed_range: &FeedRange,
-        _mode: ChangeFeedProcessorMode,
-        _start_from: &ChangeFeedStartFrom,
+        mode: ChangeFeedProcessorMode,
+        start_from: &ChangeFeedStartFrom,
         continuation: Option<&str>,
         max_item_count: MaxItemCountHint,
     ) -> crate::error::Result<ChangeFeedPage> {
         let (min, max) = range_to_grid(feed_range);
-        let cursor_lsn: u64 = continuation
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
         let limit = match max_item_count {
             MaxItemCountHint::Limit(n) => n.get() as usize,
             MaxItemCountHint::ServerDecides => 4,
         };
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Enforce Cosmos DB's AVAD start-position rule: without a continuation,
+        // AllVersionsAndDeletes only accepts `ChangeFeedStartFrom::Now`.
+        if mode == ChangeFeedProcessorMode::AllVersionsAndDeletes
+            && continuation.is_none()
+            && !matches!(start_from, ChangeFeedStartFrom::Now)
+        {
+            return Err(CosmosError::builder()
+                .with_status(CosmosStatus::new(StatusCode::BadRequest))
+                .with_message("AllVersionsAndDeletes only supports StartFrom::Now")
+                .build());
+        }
 
         // Inject occasional transient source read errors while faults are active.
         if guard.faults_enabled && guard.rng.chance(1, 16) {
@@ -478,6 +582,29 @@ impl ChangeFeedSource for SimulatedPartitionedSource {
                 .insert((min, max), physical.generation);
         }
 
+        // Initial `StartFrom::Now` poll without continuation captures the
+        // current high-water LSN and returns 304 so pre-start items are skipped.
+        if continuation.is_none() && matches!(start_from, ChangeFeedStartFrom::Now) {
+            let now_lsn = guard.next_lsn - 1;
+            if !guard.faults_enabled {
+                let entry = guard.quiesced_304_lsn.entry((min, max)).or_insert(0);
+                if now_lsn > *entry || *entry == 0 {
+                    *entry = now_lsn;
+                }
+            }
+            return Ok(ChangeFeedPage {
+                status: StatusCode::NotModified,
+                items: Vec::new(),
+                continuation_token: Some(now_lsn.to_string()),
+                diagnostics: Arc::new(DiagnosticsContext::for_testing(ActivityId::new_uuid())),
+                session_token: None,
+            });
+        }
+
+        let cursor_lsn: u64 = continuation
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+
         // Occasionally return an empty 200 OK page (advancing nothing or current cursor)
         // when faults are enabled to exercise empty-200 handling.
         if guard.faults_enabled && guard.rng.chance(1, 20) {
@@ -517,7 +644,26 @@ impl ChangeFeedSource for SimulatedPartitionedSource {
         let next_lsn = matched.last().expect("non-empty").lsn;
         let items: Vec<Bytes> = matched
             .into_iter()
-            .map(|item| Bytes::from(format!(r#"{{"lsn":{},"epk":{}}}"#, item.lsn, item.epk)))
+            .map(|item| match mode {
+                ChangeFeedProcessorMode::LatestVersion => {
+                    Bytes::from(format!(r#"{{"lsn":{},"epk":{}}}"#, item.lsn, item.epk))
+                }
+                ChangeFeedProcessorMode::AllVersionsAndDeletes => match item.op {
+                    SimulatedOp::Create | SimulatedOp::Replace => Bytes::from(format!(
+                        r#"{{"current":{{"id":"{}","lsn":{},"epk":{},"value":{}}},"metadata":{{"operationType":"{}","lsn":{}}}}}"#,
+                        item.doc_id,
+                        item.lsn,
+                        item.epk,
+                        item.value,
+                        item.op.as_wire_str(),
+                        item.lsn,
+                    )),
+                    SimulatedOp::Delete => Bytes::from(format!(
+                        r#"{{"current":{{}},"metadata":{{"operationType":"delete","lsn":{},"id":"{}","epk":{}}}}}"#,
+                        item.lsn, item.doc_id, item.epk,
+                    )),
+                },
+            })
             .collect();
 
         Ok(ChangeFeedPage {
@@ -1459,6 +1605,7 @@ const DST_LEASE_EXPIRATION_INTERVAL: Duration = Duration::from_secs(14);
 #[derive(Clone, Debug)]
 struct SeedOptions {
     seed: u64,
+    feed_mode: ChangeFeedProcessorMode,
     deferred: bool,
     force_restart: bool,
     force_split_and_merge: bool,
@@ -1477,6 +1624,9 @@ struct SimulationStats {
     peer_404_injected: usize,
     decode_failures_injected: usize,
     checkpoints_committed: usize,
+    avad_creates: usize,
+    avad_replaces: usize,
+    avad_deletes: usize,
 }
 
 impl SimulationStats {
@@ -1490,6 +1640,9 @@ impl SimulationStats {
         self.peer_404_injected += other.peer_404_injected;
         self.decode_failures_injected += other.decode_failures_injected;
         self.checkpoints_committed += other.checkpoints_committed;
+        self.avad_creates += other.avad_creates;
+        self.avad_replaces += other.avad_replaces;
+        self.avad_deletes += other.avad_deletes;
     }
 }
 
@@ -1511,12 +1664,11 @@ fn build_dst_config_for_worker(
     opts: &SeedOptions,
     reverify_on_restart: bool,
 ) -> ChangeFeedProcessorConfig {
-    let mut cfg = ChangeFeedProcessorConfig::new(
-        "dst-workload",
-        worker_name,
-        ChangeFeedProcessorMode::LatestVersion,
-    );
-    cfg.start_from = ChangeFeedStartFrom::Beginning;
+    let mut cfg = ChangeFeedProcessorConfig::new("dst-workload", worker_name, opts.feed_mode);
+    cfg.start_from = match opts.feed_mode {
+        ChangeFeedProcessorMode::LatestVersion => ChangeFeedStartFrom::Beginning,
+        ChangeFeedProcessorMode::AllVersionsAndDeletes => ChangeFeedStartFrom::Now,
+    };
     cfg.checkpoint_policy = if opts.deferred {
         // Short Deferred max_interval (3..=5s) so periodic Deferred flushes
         // execute repeatedly during active Phase 1 chaos faults.
@@ -1631,6 +1783,8 @@ async fn start_runtime_with_clock(
 
 struct HostConsumerParams {
     runtime: Arc<DriverProcessorRuntime>,
+    feed_mode: ChangeFeedProcessorMode,
+    pre_start_max_lsn: u64,
     delivered: Arc<Mutex<BTreeSet<u64>>>,
     acked_set: Arc<Mutex<BTreeSet<u64>>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
@@ -1643,6 +1797,9 @@ struct HostConsumerParams {
     slow_completed: Arc<AtomicBool>,
     batches_acked: Arc<AtomicU64>,
     decode_failures_injected: Arc<AtomicUsize>,
+    avad_creates: Arc<AtomicUsize>,
+    avad_replaces: Arc<AtomicUsize>,
+    avad_deletes: Arc<AtomicUsize>,
     faults_active: Arc<AtomicBool>,
 }
 
@@ -1664,6 +1821,8 @@ fn spawn_host_consumer(params: HostConsumerParams) -> tokio::task::JoinHandle<()
             let do_decode_fail = !do_slow && chaos_on && host_rng.chance(1, 14);
             let do_handler_err = !do_slow && !do_decode_fail && chaos_on && host_rng.chance(1, 10);
 
+            let feed_mode = params.feed_mode;
+            let pre_start_max_lsn = params.pre_start_max_lsn;
             let delivered = Arc::clone(&params.delivered);
             let acked_set = Arc::clone(&params.acked_set);
             let in_flight = Arc::clone(&params.in_flight);
@@ -1673,6 +1832,9 @@ fn spawn_host_consumer(params: HostConsumerParams) -> tokio::task::JoinHandle<()
             let slow_completed = Arc::clone(&params.slow_completed);
             let acked = Arc::clone(&params.batches_acked);
             let decode_failures = Arc::clone(&params.decode_failures_injected);
+            let avad_creates = Arc::clone(&params.avad_creates);
+            let avad_replaces = Arc::clone(&params.avad_replaces);
+            let avad_deletes = Arc::clone(&params.avad_deletes);
             let faults_active = Arc::clone(&params.faults_active);
             let host_seed = params.seed;
 
@@ -1719,10 +1881,60 @@ fn spawn_host_consumer(params: HostConsumerParams) -> tokio::task::JoinHandle<()
                 }
 
                 let mut parsed_lsn_values = Vec::with_capacity(batch.items.len());
+                let mut batch_creates = 0usize;
+                let mut batch_replaces = 0usize;
+                let mut batch_deletes = 0usize;
                 for raw in &batch.items {
                     let v: serde_json::Value =
                         serde_json::from_slice(raw).expect("valid simulated item json");
-                    parsed_lsn_values.push(v["lsn"].as_u64().expect("item lsn"));
+                    match feed_mode {
+                        ChangeFeedProcessorMode::LatestVersion => {
+                            parsed_lsn_values.push(v["lsn"].as_u64().expect("item lsn"));
+                        }
+                        ChangeFeedProcessorMode::AllVersionsAndDeletes => {
+                            let metadata = v["metadata"]
+                                .as_object()
+                                .expect("AVAD envelope must carry metadata object");
+                            let op = metadata
+                                .get("operationType")
+                                .and_then(|o| o.as_str())
+                                .expect("AVAD metadata must carry operationType");
+                            let lsn = metadata
+                                .get("lsn")
+                                .and_then(|n| n.as_u64())
+                                .expect("AVAD metadata must carry lsn");
+                            if lsn <= pre_start_max_lsn {
+                                let mut viol =
+                                    host_violation.lock().unwrap_or_else(|e| e.into_inner());
+                                if viol.is_none() {
+                                    *viol = Some(format!(
+                                        "AVAD StartFrom::Now VIOLATION: pre-start LSN {lsn} <= {pre_start_max_lsn} delivered on lease '{lease_id}'!"
+                                    ));
+                                }
+                            }
+                            match op {
+                                "create" => {
+                                    assert!(v["current"]["id"].as_str().is_some());
+                                    assert_eq!(v["current"]["lsn"].as_u64(), Some(lsn));
+                                    batch_creates += 1;
+                                }
+                                "replace" => {
+                                    assert!(v["current"]["id"].as_str().is_some());
+                                    assert_eq!(v["current"]["lsn"].as_u64(), Some(lsn));
+                                    batch_replaces += 1;
+                                }
+                                "delete" => {
+                                    assert_eq!(v["current"], serde_json::json!({}));
+                                    assert!(metadata.get("id").and_then(|s| s.as_str()).is_some());
+                                    batch_deletes += 1;
+                                }
+                                other => panic!(
+                                    "DST seed {host_seed}: unexpected AVAD operationType '{other}'"
+                                ),
+                            }
+                            parsed_lsn_values.push(lsn);
+                        }
+                    }
                 }
 
                 // Exercise slow callback exceeding lease_renew_interval (4s -> 6s sleep)
@@ -1757,6 +1969,9 @@ fn spawn_host_consumer(params: HostConsumerParams) -> tokio::task::JoinHandle<()
                             set.insert(lsn);
                         }
                     }
+                    avad_creates.fetch_add(batch_creates, Ordering::SeqCst);
+                    avad_replaces.fetch_add(batch_replaces, Ordering::SeqCst);
+                    avad_deletes.fetch_add(batch_deletes, Ordering::SeqCst);
                     batch.ack_handle.ack(Duration::from_millis(5)).await;
                     if !faults_active.load(Ordering::SeqCst) {
                         let mut set = acked_set.lock().unwrap_or_else(|e| e.into_inner());
@@ -1814,7 +2029,7 @@ async fn run_simulation_seed(opts: SeedOptions) -> SimulationStats {
         seed,
         clock.clone(),
         identity.clone(),
-        ChangeFeedProcessorMode::LatestVersion,
+        opts.feed_mode,
         DST_LEASE_EXPIRATION_INTERVAL,
         trace.clone(),
     ));
@@ -1826,8 +2041,18 @@ async fn run_simulation_seed(opts: SeedOptions) -> SimulationStats {
         store: Arc::clone(&store),
     });
 
-    // Seed initial committed writes.
-    source.write_items(4 + rng.gen_range(6), &mut rng);
+    // Seed initial committed writes. For AVAD (`StartFrom::Now`), these are
+    // pre-start items that MUST be skipped once the initial Now baseline settles.
+    let pre_start_max_lsn = match opts.feed_mode {
+        ChangeFeedProcessorMode::LatestVersion => {
+            source.write_items(4 + rng.gen_range(6), &mut rng);
+            0
+        }
+        ChangeFeedProcessorMode::AllVersionsAndDeletes => {
+            source.write_avad_events(4 + rng.gen_range(4), &mut rng);
+            source.total_committed_items()
+        }
+    };
 
     let cfg = build_dst_config_for_worker("dst-worker-1", &mut rng, &opts, false);
     let mut runtime = Arc::new(
@@ -1851,6 +2076,9 @@ async fn run_simulation_seed(opts: SeedOptions) -> SimulationStats {
     let slow_callback_completed = Arc::new(AtomicBool::new(false));
     let batches_acked = Arc::new(AtomicU64::new(0));
     let decode_failures_injected = Arc::new(AtomicUsize::new(0));
+    let avad_creates = Arc::new(AtomicUsize::new(0));
+    let avad_replaces = Arc::new(AtomicUsize::new(0));
+    let avad_deletes = Arc::new(AtomicUsize::new(0));
 
     // Exercise intentional mid-bootstrap stop/drop + clean recovery on selected seeds.
     if opts.force_mid_bootstrap_cancel {
@@ -1893,6 +2121,8 @@ async fn run_simulation_seed(opts: SeedOptions) -> SimulationStats {
     let faults_active = Arc::new(AtomicBool::new(true));
     let mut host_handle = spawn_host_consumer(HostConsumerParams {
         runtime: Arc::clone(&runtime),
+        feed_mode: opts.feed_mode,
+        pre_start_max_lsn,
         delivered: Arc::clone(&delivered_lsn_set),
         acked_set: Arc::clone(&acked_lsn_set),
         in_flight: Arc::clone(&in_flight_callbacks),
@@ -1905,8 +2135,42 @@ async fn run_simulation_seed(opts: SeedOptions) -> SimulationStats {
         slow_completed: Arc::clone(&slow_callback_completed),
         batches_acked: Arc::clone(&batches_acked),
         decode_failures_injected: Arc::clone(&decode_failures_injected),
+        avad_creates: Arc::clone(&avad_creates),
+        avad_replaces: Arc::clone(&avad_replaces),
+        avad_deletes: Arc::clone(&avad_deletes),
         faults_active: Arc::clone(&faults_active),
     });
+
+    // For AVAD (`StartFrom::Now`), allow initial leases to establish their
+    // persisted baseline `Now` continuation at `pre_start_max_lsn` before
+    // emitting post-start events so every post-start Create/Replace/Delete is
+    // deterministically expected and every pre-start item is strictly skipped.
+    if opts.feed_mode == ChangeFeedProcessorMode::AllVersionsAndDeletes {
+        let mut baseline_settled = false;
+        for _ in 0..200 {
+            let (_, leases) = store.snapshot_leases(&workload_key);
+            if !leases.is_empty() && leases.iter().all(|l| l.continuation_token.is_some()) {
+                baseline_settled = true;
+                break;
+            }
+            clock.advance(Duration::from_millis(500));
+            yield_sim_step().await;
+            assert_continuous_invariants(
+                seed,
+                &workload_key,
+                &store,
+                &in_flight_callbacks,
+                &host_violation,
+                &trace,
+            );
+        }
+        assert!(
+            baseline_settled,
+            "DST seed {seed}: AVAD StartFrom::Now baseline did not settle!\nReplay with: CFP_SIM_SEED={seed}\nTrace:\n  {}",
+            trace.dump()
+        );
+        source.write_avad_lifecycle_trio(&mut rng);
+    }
 
     // Phase 1: Extended chaos window (~28s virtual time > Deferred max_interval &
     // lease_expiration_interval) so periodic Deferred flushes, peer 412/404s,
@@ -1933,7 +2197,15 @@ async fn run_simulation_seed(opts: SeedOptions) -> SimulationStats {
 
         // Continuous writes.
         if rng.chance(2, 3) {
-            source.write_items(1 + rng.gen_range(4), &mut rng);
+            let count = 1 + rng.gen_range(4);
+            match opts.feed_mode {
+                ChangeFeedProcessorMode::LatestVersion => {
+                    source.write_items(count, &mut rng);
+                }
+                ChangeFeedProcessorMode::AllVersionsAndDeletes => {
+                    source.write_avad_events(count, &mut rng);
+                }
+            }
         }
 
         // Inject peer 412 takeover / renewal mutations.
@@ -2008,6 +2280,8 @@ async fn run_simulation_seed(opts: SeedOptions) -> SimulationStats {
 
             host_handle = spawn_host_consumer(HostConsumerParams {
                 runtime: Arc::clone(&runtime),
+                feed_mode: opts.feed_mode,
+                pre_start_max_lsn,
                 delivered: Arc::clone(&delivered_lsn_set),
                 acked_set: Arc::clone(&acked_lsn_set),
                 in_flight: Arc::clone(&in_flight_callbacks),
@@ -2020,6 +2294,9 @@ async fn run_simulation_seed(opts: SeedOptions) -> SimulationStats {
                 slow_completed: Arc::clone(&slow_callback_completed),
                 batches_acked: Arc::clone(&batches_acked),
                 decode_failures_injected: Arc::clone(&decode_failures_injected),
+                avad_creates: Arc::clone(&avad_creates),
+                avad_replaces: Arc::clone(&avad_replaces),
+                avad_deletes: Arc::clone(&avad_deletes),
                 faults_active: Arc::clone(&faults_active),
             });
         }
@@ -2039,7 +2316,14 @@ async fn run_simulation_seed(opts: SeedOptions) -> SimulationStats {
     // faults are still active (important on multi-thread runtimes where the
     // driver loop can outrun spawned consumer tasks).
     if opts.force_slow_callback && !slow_callback_completed.load(Ordering::SeqCst) {
-        source.write_items(2, &mut rng);
+        match opts.feed_mode {
+            ChangeFeedProcessorMode::LatestVersion => {
+                source.write_items(2, &mut rng);
+            }
+            ChangeFeedProcessorMode::AllVersionsAndDeletes => {
+                source.write_avad_events(2, &mut rng);
+            }
+        }
         for _ in 0..80 {
             if slow_callback_completed.load(Ordering::SeqCst) {
                 break;
@@ -2067,10 +2351,18 @@ async fn run_simulation_seed(opts: SeedOptions) -> SimulationStats {
     faults_active.store(false, Ordering::SeqCst);
     store.set_faults_enabled(false);
     source.set_faults_enabled(false);
-    source.write_items(3, &mut rng);
+    match opts.feed_mode {
+        ChangeFeedProcessorMode::LatestVersion => {
+            source.write_items(3, &mut rng);
+        }
+        ChangeFeedProcessorMode::AllVersionsAndDeletes => {
+            source.write_avad_events(3, &mut rng);
+        }
+    }
     trace.record("quiescence: faults paused, waiting for convergence");
 
     let expected_total = source.total_committed_items();
+    let expected_delivered_count = expected_total.saturating_sub(pre_start_max_lsn);
     let mut converged = false;
 
     for _ in 0..400 {
@@ -2115,12 +2407,13 @@ async fn run_simulation_seed(opts: SeedOptions) -> SimulationStats {
                     crate::change_feed::processor::config::LeaseActivity::Idle
                 )
             });
-        let all_delivered = delivered_lsn_set.lock().unwrap().len() as u64 == expected_total;
+        let all_delivered =
+            delivered_lsn_set.lock().unwrap().len() as u64 == expected_delivered_count;
         let all_caught_up = source.every_lease_caught_up_at_304(&leases);
         let final_wave_acked = {
             let set = acked_lsn_set.lock().unwrap();
             (expected_total.saturating_sub(2)..=expected_total)
-                .all(|lsn| lsn == 0 || set.contains(&lsn))
+                .all(|lsn| lsn <= pre_start_max_lsn || set.contains(&lsn))
         };
 
         if no_unsplit_parents
@@ -2216,9 +2509,16 @@ async fn run_simulation_seed(opts: SeedOptions) -> SimulationStats {
         );
     }
 
-    // Verify every single committed item 1..=expected_total was delivered at least once.
+    // Verify every post-start committed item (pre_start_max_lsn+1)..=expected_total
+    // was delivered at least once and zero pre-start items leaked past StartFrom::Now.
     let delivered = delivered_lsn_set.lock().unwrap();
-    for lsn in 1..=expected_total {
+    for pre_lsn in 1..=pre_start_max_lsn {
+        assert!(
+            !delivered.contains(&pre_lsn),
+            "DST seed {seed}: pre-start item LSN {pre_lsn} leaked past AVAD StartFrom::Now!"
+        );
+    }
+    for lsn in (pre_start_max_lsn + 1)..=expected_total {
         assert!(
             delivered.contains(&lsn),
             "DST seed {seed}: committed item LSN {lsn} was NEVER delivered!"
@@ -2235,12 +2535,21 @@ async fn run_simulation_seed(opts: SeedOptions) -> SimulationStats {
         peer_404_injected: store.peer_404_injected.load(Ordering::SeqCst),
         decode_failures_injected: decode_failures_injected.load(Ordering::SeqCst),
         checkpoints_committed: store.checkpoints_committed.load(Ordering::SeqCst),
+        avad_creates: avad_creates.load(Ordering::SeqCst),
+        avad_replaces: avad_replaces.load(Ordering::SeqCst),
+        avad_deletes: avad_deletes.load(Ordering::SeqCst),
     };
 
     assert!(
         stats.batches_acked > 0,
         "DST seed {seed}: expected at least 1 acknowledged batch"
     );
+    if opts.feed_mode == ChangeFeedProcessorMode::AllVersionsAndDeletes {
+        assert!(
+            stats.avad_creates > 0 && stats.avad_replaces > 0 && stats.avad_deletes > 0,
+            "DST seed {seed}: AVAD seed must observe create/replace/delete events, got {stats:?}"
+        );
+    }
     if opts.force_slow_callback {
         assert!(
             stats.slow_callback_completed,
@@ -2284,6 +2593,7 @@ async fn run_two_worker_contention_seed(seed: u64, deferred: bool) {
 
     let opts = SeedOptions {
         seed,
+        feed_mode: ChangeFeedProcessorMode::LatestVersion,
         deferred,
         force_restart: false,
         force_split_and_merge: true,
@@ -2347,6 +2657,8 @@ async fn run_two_worker_contention_seed(seed: u64, deferred: bool) {
 
     let h1 = spawn_host_consumer(HostConsumerParams {
         runtime: Arc::clone(&rt1),
+        feed_mode: ChangeFeedProcessorMode::LatestVersion,
+        pre_start_max_lsn: 0,
         delivered: Arc::clone(&delivered_lsn_set),
         acked_set: Arc::clone(&acked_lsn_set),
         in_flight: Arc::clone(&in_flight_callbacks),
@@ -2359,10 +2671,15 @@ async fn run_two_worker_contention_seed(seed: u64, deferred: bool) {
         slow_completed: Arc::new(AtomicBool::new(false)),
         batches_acked: Arc::new(AtomicU64::new(0)),
         decode_failures_injected: Arc::new(AtomicUsize::new(0)),
+        avad_creates: Arc::new(AtomicUsize::new(0)),
+        avad_replaces: Arc::new(AtomicUsize::new(0)),
+        avad_deletes: Arc::new(AtomicUsize::new(0)),
         faults_active: Arc::clone(&faults_active),
     });
     let h2 = spawn_host_consumer(HostConsumerParams {
         runtime: Arc::clone(&rt2),
+        feed_mode: ChangeFeedProcessorMode::LatestVersion,
+        pre_start_max_lsn: 0,
         delivered: Arc::clone(&delivered_lsn_set),
         acked_set: Arc::clone(&acked_lsn_set),
         in_flight: Arc::clone(&in_flight_callbacks),
@@ -2375,6 +2692,9 @@ async fn run_two_worker_contention_seed(seed: u64, deferred: bool) {
         slow_completed: Arc::new(AtomicBool::new(false)),
         batches_acked: Arc::new(AtomicU64::new(0)),
         decode_failures_injected: Arc::new(AtomicUsize::new(0)),
+        avad_creates: Arc::new(AtomicUsize::new(0)),
+        avad_replaces: Arc::new(AtomicUsize::new(0)),
+        avad_deletes: Arc::new(AtomicUsize::new(0)),
         faults_active: Arc::clone(&faults_active),
     });
 
@@ -2496,6 +2816,7 @@ fn seed_options_for_seed(seed: u64) -> SeedOptions {
     match seed {
         0xCF90_0001 => SeedOptions {
             seed,
+            feed_mode: ChangeFeedProcessorMode::LatestVersion,
             deferred: true,
             force_restart: true,
             force_split_and_merge: true,
@@ -2504,6 +2825,7 @@ fn seed_options_for_seed(seed: u64) -> SeedOptions {
         },
         0xCF90_0002 => SeedOptions {
             seed,
+            feed_mode: ChangeFeedProcessorMode::LatestVersion,
             deferred: false,
             force_restart: true,
             force_split_and_merge: true,
@@ -2512,6 +2834,7 @@ fn seed_options_for_seed(seed: u64) -> SeedOptions {
         },
         0xCF90_0003 => SeedOptions {
             seed,
+            feed_mode: ChangeFeedProcessorMode::LatestVersion,
             deferred: true,
             force_restart: false,
             force_split_and_merge: true,
@@ -2520,16 +2843,47 @@ fn seed_options_for_seed(seed: u64) -> SeedOptions {
         },
         0xCF90_0004 => SeedOptions {
             seed,
+            feed_mode: ChangeFeedProcessorMode::LatestVersion,
             deferred: false,
             force_restart: false,
             force_split_and_merge: true,
             force_slow_callback: true,
             force_mid_bootstrap_cancel: false,
         },
+        // Permanent AVAD regression corpus seeds (Deferred & Eager, StartFrom::Now,
+        // create/replace/delete events, splits/merges, restarts, slow callbacks).
+        0xCF90_A001 => SeedOptions {
+            seed,
+            feed_mode: ChangeFeedProcessorMode::AllVersionsAndDeletes,
+            deferred: true,
+            force_restart: true,
+            force_split_and_merge: true,
+            force_slow_callback: true,
+            force_mid_bootstrap_cancel: true,
+        },
+        0xCF90_A002 => SeedOptions {
+            seed,
+            feed_mode: ChangeFeedProcessorMode::AllVersionsAndDeletes,
+            deferred: false,
+            force_restart: true,
+            force_split_and_merge: true,
+            force_slow_callback: true,
+            force_mid_bootstrap_cancel: false,
+        },
+        0xCF90_A003 => SeedOptions {
+            seed,
+            feed_mode: ChangeFeedProcessorMode::AllVersionsAndDeletes,
+            deferred: true,
+            force_restart: false,
+            force_split_and_merge: true,
+            force_slow_callback: false,
+            force_mid_bootstrap_cancel: false,
+        },
         // Promoted regression seed: 4-way split with Unknown parent delete followed
         // by child progress + adjacent physical merge of children.
         10_027 => SeedOptions {
             seed,
+            feed_mode: ChangeFeedProcessorMode::LatestVersion,
             deferred: false,
             force_restart: false,
             force_split_and_merge: true,
@@ -2540,6 +2894,7 @@ fn seed_options_for_seed(seed: u64) -> SeedOptions {
         // followed by physical merge of partial child + missing sibling before retry.
         10_040 => SeedOptions {
             seed,
+            feed_mode: ChangeFeedProcessorMode::LatestVersion,
             deferred: true,
             force_restart: true,
             force_split_and_merge: true,
@@ -2548,6 +2903,11 @@ fn seed_options_for_seed(seed: u64) -> SeedOptions {
         },
         _ => SeedOptions {
             seed,
+            feed_mode: if seed.is_multiple_of(5) {
+                ChangeFeedProcessorMode::AllVersionsAndDeletes
+            } else {
+                ChangeFeedProcessorMode::LatestVersion
+            },
             deferred: seed.is_multiple_of(2),
             force_restart: seed.is_multiple_of(4),
             force_split_and_merge: seed.is_multiple_of(3),
@@ -2558,9 +2918,10 @@ fn seed_options_for_seed(seed: u64) -> SeedOptions {
 }
 
 /// Permanent fixed regression corpus exercising every high-risk interaction:
-/// Eager & Deferred, splits & merges, slow callbacks exceeding renew interval,
-/// committed-but-dropped Unknown writes, provider panics, peer 412/404s,
-/// pkranges 429s, decode failures, mid-bootstrap cancellation, UTC jumps, and restarts.
+/// LatestVersion & AllVersionsAndDeletes, Eager & Deferred, splits & merges,
+/// slow callbacks exceeding renew interval, committed-but-dropped Unknown writes,
+/// provider panics, peer 412/404s, pkranges 429s, decode failures, mid-bootstrap
+/// cancellation, UTC jumps, and restarts.
 #[tokio::test]
 async fn dst_regression_corpus() {
     let corpus_seeds = [
@@ -2568,6 +2929,9 @@ async fn dst_regression_corpus() {
         0xCF90_0002,
         0xCF90_0003,
         0xCF90_0004,
+        0xCF90_A001,
+        0xCF90_A002,
+        0xCF90_A003,
         10_027,
         10_040,
         // Promoted regression seed: split child create panicked (zero children created)
@@ -2618,6 +2982,10 @@ async fn dst_regression_corpus() {
         totals.checkpoints_committed > 0,
         "corpus must commit checkpoints"
     );
+    assert!(
+        totals.avad_creates > 0 && totals.avad_replaces > 0 && totals.avad_deletes > 0,
+        "corpus must exercise AVAD create, replace, and delete events"
+    );
 }
 
 /// Deterministic batch of 100 simulation seeds asserting all 4 global invariants
@@ -2649,6 +3017,9 @@ async fn dst_seeded_100_runs() {
     assert!(totals.peer_404_injected > 0);
     assert!(totals.decode_failures_injected > 0);
     assert!(totals.checkpoints_committed > 0);
+    assert!(totals.avad_creates > 0);
+    assert!(totals.avad_replaces > 0);
+    assert!(totals.avad_deletes > 0);
 }
 
 /// Exercises 2-worker contention (`.lock` contention, concurrent OCC lease
@@ -2665,7 +3036,14 @@ async fn dst_two_worker_contention() {
 /// work-stealing execution.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dst_multi_thread_chaos_stress() {
-    for seed in [0xCF90_0001, 0xCF90_0002, 10_027, 10_040] {
+    for seed in [
+        0xCF90_0001,
+        0xCF90_0002,
+        0xCF90_A001,
+        0xCF90_A002,
+        10_027,
+        10_040,
+    ] {
         let _ = run_simulation_seed(seed_options_for_seed(seed)).await;
     }
     run_two_worker_contention_seed(0xCF90_2003, true).await;
