@@ -712,7 +712,7 @@ async fn custom_sdk_lease_store_and_ttl_validation_on_both_paths() {
             .await
             .expect_err("non-/id lease container must be rejected");
         assert!(
-            err.to_string().contains("/id") || err.status().status_code() == StatusCode::BadRequest,
+            err.to_string().contains("/id") && err.status().status_code() == StatusCode::BadRequest,
             "unexpected error: {err}"
         );
     }
@@ -740,7 +740,7 @@ async fn custom_sdk_lease_store_and_ttl_validation_on_both_paths() {
             .expect_err("positive defaultTtl lease container must be rejected");
         assert!(
             err.to_string().contains("defaultTtl")
-                || err.status().status_code() == StatusCode::BadRequest,
+                && err.status().status_code() == StatusCode::BadRequest,
             "unexpected error: {err}"
         );
     }

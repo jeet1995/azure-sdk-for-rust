@@ -139,110 +139,79 @@ impl LeaseStoreContext {
 /// [`Self::with_write_not_applied`].
 #[derive(Clone)]
 pub struct LeaseStoreError {
-    transient: bool,
-    write_not_applied: bool,
-    retry_after: Option<Duration>,
-    source: Arc<dyn StdError + Send + Sync + 'static>,
+    inner: DriverLeaseStoreError,
 }
 
 impl LeaseStoreError {
     /// Creates a transient error with an unknown write outcome.
     pub fn transient(source: impl Into<Box<dyn StdError + Send + Sync + 'static>>) -> Self {
         Self {
-            transient: true,
-            write_not_applied: false,
-            retry_after: None,
-            source: Arc::from(source.into()),
+            inner: DriverLeaseStoreError::transient(source),
         }
     }
 
     /// Creates a permanent (non-retryable) error with an unknown write outcome.
     pub fn permanent(source: impl Into<Box<dyn StdError + Send + Sync + 'static>>) -> Self {
         Self {
-            transient: false,
-            write_not_applied: false,
-            retry_after: None,
-            source: Arc::from(source.into()),
+            inner: DriverLeaseStoreError::permanent(source),
         }
     }
 
     /// Marks this error as proven not to have mutated storage.
     pub fn with_write_not_applied(mut self) -> Self {
-        self.write_not_applied = true;
+        self.inner = self.inner.with_write_not_applied();
         self
     }
 
     /// Attaches a server-supplied retry delay hint (for example from `Retry-After`).
     pub fn with_retry_after(mut self, retry_after: Duration) -> Self {
-        self.retry_after = Some(retry_after);
+        self.inner = self.inner.with_retry_after(retry_after);
         self
     }
 
     /// Returns `true` if this error is transient and eligible for retry.
     pub fn is_transient(&self) -> bool {
-        self.transient
+        self.inner.is_transient()
     }
 
     /// Returns `true` if the backing store proved this call did not mutate storage.
     pub fn is_write_not_applied(&self) -> bool {
-        self.write_not_applied
+        self.inner.is_write_not_applied()
     }
 
     /// Returns the retry delay hint attached to this error, if any.
     pub fn retry_after(&self) -> Option<Duration> {
-        self.retry_after
+        self.inner.retry_after()
     }
 
-    fn from_driver(err: DriverLeaseStoreError) -> Self {
-        let mut out = if err.is_transient() {
-            Self::transient(err.clone())
-        } else {
-            Self::permanent(err.clone())
-        };
-        if err.is_write_not_applied() {
-            out = out.with_write_not_applied();
-        }
-        if let Some(delay) = err.retry_after() {
-            out = out.with_retry_after(delay);
-        }
-        out
+    fn from_driver(inner: DriverLeaseStoreError) -> Self {
+        Self { inner }
     }
 
     fn into_driver(self) -> DriverLeaseStoreError {
-        let mut out = if self.transient {
-            DriverLeaseStoreError::transient(self.clone())
-        } else {
-            DriverLeaseStoreError::permanent(self.clone())
-        };
-        if self.write_not_applied {
-            out = out.with_write_not_applied();
-        }
-        if let Some(delay) = self.retry_after {
-            out = out.with_retry_after(delay);
-        }
-        out
+        self.inner
     }
 }
 
 impl fmt::Display for LeaseStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.source)
+        fmt::Display::fmt(&self.inner, f)
     }
 }
 
 impl fmt::Debug for LeaseStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LeaseStoreError")
-            .field("transient", &self.transient)
-            .field("write_not_applied", &self.write_not_applied)
-            .field("retry_after", &self.retry_after)
+            .field("transient", &self.inner.is_transient())
+            .field("write_not_applied", &self.inner.is_write_not_applied())
+            .field("retry_after", &self.inner.retry_after())
             .finish()
     }
 }
 
 impl StdError for LeaseStoreError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        Some(self.source.as_ref())
+        self.inner.source()
     }
 }
 

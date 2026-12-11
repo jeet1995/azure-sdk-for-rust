@@ -383,7 +383,6 @@ pub trait ChangeFeedLeaseStore: Send + Sync + 'static {
     ) -> Result<ConditionalOutcome<()>, LeaseStoreError>;
 }
 
-// Keep unused helper removed if never constructed; verify `CancellationSignal::never` is omitted.
 #[cfg(test)]
 mod tests {
     use super::{

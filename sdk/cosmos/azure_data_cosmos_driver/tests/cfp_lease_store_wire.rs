@@ -249,6 +249,14 @@ async fn e_wire_01_single_page_list_emits_one_query_and_returns_none_continuatio
         4,
         "4-partition drain must issue exactly 4 Query requests with no wasted 5th call"
     );
+
+    // 4. limit == Some(0) is rejected with permanent NotApplied 400 BadRequest.
+    let zero_err = multi_store
+        .list(&ctx, "ns_multi", None, Some(0))
+        .await
+        .expect_err("limit == Some(0) must be rejected");
+    assert!(!zero_err.is_transient());
+    assert!(zero_err.is_write_not_applied());
 }
 
 // E-WIRE-02: Post-send committed-but-dropped write, 408, and 500 on create/replace/delete

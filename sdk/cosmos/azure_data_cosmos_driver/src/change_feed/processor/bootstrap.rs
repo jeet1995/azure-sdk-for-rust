@@ -20,12 +20,13 @@
 
 use crate::{
     change_feed::processor::{
+        config::find_cosmos_error_in_chain,
         lease_store::{
             CancellationSignal, CancellationSource, ChangeFeedLeaseStore, ConditionalOutcome,
             CreateOutcome, LeaseStoreError,
         },
         records::{
-            canonical_lease_id, format_rfc3339_utc, parse_coordination_record,
+            bad_request, canonical_lease_id, format_rfc3339_utc, parse_coordination_record,
             validate_worker_name, validate_workload_name, ChangeFeedProcessorMode,
             CoordinationRecord, InfoRecord, InitializationClaimRecord, LeaseDocument,
             WorkloadIdentity, INFO_RECORD_ID, LOCK_RECORD_ID,
@@ -46,8 +47,10 @@ use futures::{
     stream::{self, StreamExt},
 };
 use std::{
-    error::Error as StdError,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -162,13 +165,14 @@ impl Bootstrapper {
             worker_name: &config.worker_name,
         };
 
-        // Step 2: Fast path — if `.info` exists and re-verification is disabled,
-        // finish in one point read without acquiring `.lock`.
-        if self
-            .read_and_validate_info(&session, cancellation)
-            .await?
-            .is_some()
-            && !config.lease_verification_enabled_on_restart
+        // Step 2: Fast path — skip the `.info` point read altogether when
+        // restart re-verification is enabled; otherwise finish in one read if
+        // `.info` already exists.
+        if !config.lease_verification_enabled_on_restart
+            && self
+                .read_and_validate_info(&session, cancellation)
+                .await?
+                .is_some()
         {
             tracing::info!(
                 target: "cfp",
@@ -186,8 +190,10 @@ impl Bootstrapper {
             });
         }
 
-        // Step 3: Acquire `.lock` with monotonic 60s expiry observation.
-        let initial_lock_token = self.acquire_lock(&session, cancellation).await?;
+        // Step 3: Acquire `.lock` with monotonic 60s expiry observation and
+        // Gray & Cheriton pre-RPC monotonic anchor.
+        let (initial_lock_token, lock_acquired_monotonic) =
+            self.acquire_lock(&session, cancellation).await?;
 
         // Run the 15s `.lock` renewal loop concurrently with Steps 4-6 using
         // structured concurrency (zero detached tasks, zero per-create `.lock` reads).
@@ -217,6 +223,7 @@ impl Bootstrapper {
         let renewal_loop = self.run_lock_renewal_loop(
             &session,
             initial_lock_token,
+            lock_acquired_monotonic,
             stop_renewal.signal(),
             &lock_lost,
             &body_cancel,
@@ -332,10 +339,15 @@ impl Bootstrapper {
         }
 
         // Step 4e: Create only missing leases with bounded concurrency.
+        let stop_admitting = AtomicBool::new(false);
         let mut confirmed_new_ranges = Vec::with_capacity(missing_ranges.len());
-        let mut create_stream =
-            stream::iter(missing_ranges.into_iter().map(|feed_range| async move {
-                if lock_lost.is_cancelled() || cancellation.is_cancelled() {
+        let mut create_stream = stream::iter(missing_ranges.into_iter().map(|feed_range| {
+            let stop_admitting = &stop_admitting;
+            async move {
+                if stop_admitting.load(Ordering::Acquire)
+                    || lock_lost.is_cancelled()
+                    || cancellation.is_cancelled()
+                {
                     return Err(cancelled_error(
                         "bootstrap aborted before admitting new lease create",
                     ));
@@ -343,20 +355,22 @@ impl Bootstrapper {
                 self.create_or_validate_lease(session, &feed_range, cancellation)
                     .await?;
                 Ok(feed_range)
-            }))
-            .buffer_unordered(BOOTSTRAP_CREATE_CONCURRENCY);
+            }
+        }))
+        .buffer_unordered(BOOTSTRAP_CREATE_CONCURRENCY);
 
         let mut first_create_error: Option<CosmosError> = None;
         while let Some(result) = create_stream.next().await {
             match result {
                 Ok(range) => confirmed_new_ranges.push(range),
                 Err(err) => {
+                    stop_admitting.store(true, Ordering::Release);
                     if first_create_error.is_none() {
                         first_create_error = Some(err);
                     }
                     // Continue draining already-admitted in-flight creates so all issued
-                    // creates settle before `.lock` release, while stopping further work
-                    // if lock was lost.
+                    // creates settle before `.lock` release, while stopping further
+                    // admission via `stop_admitting`.
                     if lock_lost.is_cancelled() {
                         break;
                     }
@@ -487,7 +501,7 @@ impl Bootstrapper {
         &self,
         session: &BootstrapSession<'_>,
         cancellation: Option<&CancellationSignal>,
-    ) -> crate::error::Result<String> {
+    ) -> crate::error::Result<(String, Instant)> {
         let mut observed_lock: Option<(String, Instant)> = None;
         let mut wait_delay = BOOTSTRAP_LOCK_WAIT_INITIAL;
 
@@ -496,48 +510,76 @@ impl Bootstrapper {
                 return Err(cancelled_error("bootstrap cancelled while acquiring .lock"));
             }
 
-            let claim = CoordinationRecord::InitializationClaim(InitializationClaimRecord {
-                id: LOCK_RECORD_ID.to_owned(),
-                workload_identity: session.workload_identity.clone(),
-                feed_mode: session.feed_mode,
-                worker_name: session.worker_name.to_owned(),
-                last_heartbeat_at: format_rfc3339_utc(self.clock.utc_now()),
-            });
-            let payload = claim.to_json_bytes()?;
+            let mut pre_read_lock: Option<(String, String)> = None;
 
-            let create_result = execute_lease_store_mutation(
-                "create_lock",
-                &self.clock,
-                None,
-                cancellation,
-                |ctx| {
-                    let store = Arc::clone(&self.store);
-                    let key = session.workload_key.clone();
-                    let body = payload.clone();
-                    async move { store.create(&ctx, &key, LOCK_RECORD_ID, &body).await }
-                },
-            )
-            .await;
+            // Skip guaranteed-409 `create(".lock")` when we already observe an
+            // active peer `.lock`; only try `create` when no lock is observed.
+            if observed_lock.is_none() {
+                let claim = CoordinationRecord::InitializationClaim(InitializationClaimRecord {
+                    id: LOCK_RECORD_ID.to_owned(),
+                    workload_identity: session.workload_identity.clone(),
+                    feed_mode: session.feed_mode,
+                    worker_name: session.worker_name.to_owned(),
+                    last_heartbeat_at: format_rfc3339_utc(self.clock.utc_now()),
+                });
+                let payload = claim.to_json_bytes()?;
+                let attempt_started = Arc::new(Mutex::new(self.clock.now()));
+                let attempt_started_capture = Arc::clone(&attempt_started);
+                let clock = self.clock.clone();
 
-            match create_result {
-                Ok(CreateOutcome::Applied(token)) => return Ok(token),
-                Ok(CreateOutcome::AlreadyExists) => {}
-                Err(err) if err.is_transient() && !err.is_write_not_applied() => {
-                    // Unknown write outcome: read back `.lock` to see if our create committed.
-                    if let Some((token, owner)) =
-                        self.read_and_validate_lock(session, cancellation).await?
-                    {
-                        if owner == session.worker_name {
-                            return Ok(token);
+                let create_result = execute_lease_store_mutation(
+                    "create_lock",
+                    &self.clock,
+                    None,
+                    cancellation,
+                    move |ctx| {
+                        let store = Arc::clone(&self.store);
+                        let key = session.workload_key.clone();
+                        let body = payload.clone();
+                        let clock = clock.clone();
+                        let attempt_started_capture = Arc::clone(&attempt_started_capture);
+                        async move {
+                            *attempt_started_capture
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = clock.now();
+                            store.create(&ctx, &key, LOCK_RECORD_ID, &body).await
+                        }
+                    },
+                )
+                .await;
+
+                match create_result {
+                    Ok(CreateOutcome::Applied(token)) => {
+                        let anchor = *attempt_started.lock().unwrap_or_else(|e| e.into_inner());
+                        return Ok((token, anchor));
+                    }
+                    Ok(CreateOutcome::AlreadyExists) => {}
+                    Err(err) if err.is_transient() && !err.is_write_not_applied() => {
+                        // Unknown write outcome: read back `.lock` once. If our
+                        // create committed, take it; if a peer holds it, reuse
+                        // that read; if absent (`None`), surface the error
+                        // instead of tight-looping.
+                        match self.read_and_validate_lock(session, cancellation).await? {
+                            Some((token, owner)) if owner == session.worker_name => {
+                                let anchor =
+                                    *attempt_started.lock().unwrap_or_else(|e| e.into_inner());
+                                return Ok((token, anchor));
+                            }
+                            Some(peer_lock) => {
+                                pre_read_lock = Some(peer_lock);
+                            }
+                            None => return Err(map_store_error("create_lock", err)),
                         }
                     }
+                    Err(err) => return Err(map_store_error("create_lock", err)),
                 }
-                Err(err) => return Err(map_store_error("create_lock", err)),
             }
 
-            let Some((lock_token, _holder_name)) =
-                self.read_and_validate_lock(session, cancellation).await?
-            else {
+            let lock_state = match pre_read_lock {
+                Some(pair) => Some(pair),
+                None => self.read_and_validate_lock(session, cancellation).await?,
+            };
+            let Some((lock_token, _holder_name)) = lock_state else {
                 // Holder released `.lock` right before our read; retry create immediately.
                 observed_lock = None;
                 wait_delay = BOOTSTRAP_LOCK_WAIT_INITIAL;
@@ -557,17 +599,27 @@ impl Bootstrapper {
                                 last_heartbeat_at: format_rfc3339_utc(self.clock.utc_now()),
                             });
                         let steal_payload = steal_claim.to_json_bytes()?;
+                        let attempt_started = Arc::new(Mutex::new(self.clock.now()));
+                        let attempt_started_capture = Arc::clone(&attempt_started);
+                        let clock = self.clock.clone();
+
+                        let expected_lock_token = lock_token.clone();
                         let replace_result = execute_lease_store_mutation(
                             "takeover_lock",
                             &self.clock,
                             None,
                             cancellation,
-                            |ctx| {
+                            move |ctx| {
                                 let store = Arc::clone(&self.store);
                                 let key = session.workload_key.clone();
-                                let expected = lock_token.clone();
+                                let expected = expected_lock_token.clone();
                                 let body = steal_payload.clone();
+                                let clock = clock.clone();
+                                let attempt_started_capture = Arc::clone(&attempt_started_capture);
                                 async move {
+                                    *attempt_started_capture
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) = clock.now();
                                     store
                                         .replace(&ctx, &key, LOCK_RECORD_ID, &expected, &body)
                                         .await
@@ -577,7 +629,11 @@ impl Bootstrapper {
                         .await;
 
                         match replace_result {
-                            Ok(ConditionalOutcome::Applied(new_token)) => return Ok(new_token),
+                            Ok(ConditionalOutcome::Applied(new_token)) => {
+                                let anchor =
+                                    *attempt_started.lock().unwrap_or_else(|e| e.into_inner());
+                                return Ok((new_token, anchor));
+                            }
                             Ok(
                                 ConditionalOutcome::ConcurrencyMismatch
                                 | ConditionalOutcome::NotFound,
@@ -591,10 +647,13 @@ impl Bootstrapper {
                                     self.read_and_validate_lock(session, cancellation).await?
                                 {
                                     if owner == session.worker_name && current_token != lock_token {
-                                        return Ok(current_token);
+                                        let anchor = *attempt_started
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        return Ok((current_token, anchor));
                                     }
                                 }
-                                observed_lock = None;
+                                return Err(map_store_error("takeover_lock", err));
                             }
                             Err(err) => return Err(map_store_error("takeover_lock", err)),
                         }
@@ -644,19 +703,40 @@ impl Bootstrapper {
         &self,
         session: &BootstrapSession<'_>,
         mut current_token: String,
+        mut last_lock_monotonic: Instant,
         stop_signal: CancellationSignal,
         lock_lost: &CancellationSource,
         body_cancel: &CancellationSource,
     ) -> (String, Option<CosmosError>) {
         loop {
-            if !sleep_or_cancel(
-                &self.clock,
-                BOOTSTRAP_LOCK_RENEW_INTERVAL,
-                Some(&stop_signal),
-            )
-            .await
-            {
+            let lock_deadline = last_lock_monotonic + BOOTSTRAP_LOCK_EXPIRATION;
+            let now = self.clock.now();
+            if now >= lock_deadline {
+                lock_lost.cancel();
+                body_cancel.cancel();
+                return (
+                    current_token,
+                    Some(cancelled_error(
+                        "bootstrap .lock authority expired monotonically",
+                    )),
+                );
+            }
+
+            let next_wake = (now + BOOTSTRAP_LOCK_RENEW_INTERVAL).min(lock_deadline);
+            let wait = next_wake.saturating_duration_since(now);
+            if !sleep_or_cancel(&self.clock, wait, Some(&stop_signal)).await {
                 return (current_token, None);
+            }
+
+            if self.clock.now() >= lock_deadline {
+                lock_lost.cancel();
+                body_cancel.cancel();
+                return (
+                    current_token,
+                    Some(cancelled_error(
+                        "bootstrap .lock authority expired before renewal",
+                    )),
+                );
             }
 
             let claim = CoordinationRecord::InitializationClaim(InitializationClaimRecord {
@@ -675,24 +755,42 @@ impl Bootstrapper {
                 }
             };
 
+            let attempt_started = Arc::new(Mutex::new(self.clock.now()));
+            let attempt_started_capture = Arc::clone(&attempt_started);
+            let clock = self.clock.clone();
+
             // Do not cancel an in-flight renewal so `current_token` always reflects
-            // the latest committed ETag before Step 7 releases `.lock`.
-            let outcome =
-                execute_lease_store_mutation("renew_lock", &self.clock, None, None, |ctx| {
+            // the latest committed ETag before Step 7 releases `.lock`, while capping
+            // retry budget monotonically at `lock_deadline`.
+            let expected_token = current_token.clone();
+            let outcome = execute_lease_store_mutation(
+                "renew_lock",
+                &self.clock,
+                Some(lock_deadline),
+                None,
+                move |ctx| {
                     let store = Arc::clone(&self.store);
                     let key = session.workload_key.clone();
-                    let expected = current_token.clone();
+                    let expected = expected_token.clone();
                     let body = payload.clone();
+                    let clock = clock.clone();
+                    let attempt_started_capture = Arc::clone(&attempt_started_capture);
                     async move {
+                        *attempt_started_capture
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = clock.now();
                         store
                             .replace(&ctx, &key, LOCK_RECORD_ID, &expected, &body)
                             .await
                     }
-                })
-                .await;
+                },
+            )
+            .await;
 
             match outcome {
                 Ok(ConditionalOutcome::Applied(new_token)) => {
+                    let pre_rpc_anchor = *attempt_started.lock().unwrap_or_else(|e| e.into_inner());
+                    last_lock_monotonic = pre_rpc_anchor;
                     current_token = new_token;
                 }
                 Ok(ConditionalOutcome::ConcurrencyMismatch) => {
@@ -724,6 +822,11 @@ impl Bootstrapper {
                     );
                 }
                 Err(err) if err.is_transient() && err.is_write_not_applied() => {
+                    if self.clock.now() >= lock_deadline {
+                        lock_lost.cancel();
+                        body_cancel.cancel();
+                        return (current_token, Some(map_store_error("renew_lock", err)));
+                    }
                     tracing::warn!(
                         target: "cfp",
                         event = "cfp.failure",
@@ -1194,13 +1297,6 @@ impl BootstrapTopologySource for CosmosDriver {
     }
 }
 
-fn bad_request(message: impl Into<String>) -> CosmosError {
-    CosmosError::builder()
-        .with_status(CosmosStatus::new(StatusCode::BadRequest))
-        .with_message(message.into())
-        .build()
-}
-
 fn cancelled_error(message: &'static str) -> CosmosError {
     CosmosError::builder()
         .with_status(CosmosStatus::from_parts(
@@ -1212,7 +1308,7 @@ fn cancelled_error(message: &'static str) -> CosmosError {
 }
 
 fn map_store_error(operation: &str, err: LeaseStoreError) -> CosmosError {
-    if let Some(cosmos_err) = err.source().and_then(|s| s.downcast_ref::<CosmosError>()) {
+    if let Some(cosmos_err) = find_cosmos_error_in_chain(&err) {
         return cosmos_err.clone();
     }
     let status = if err.is_transient() {

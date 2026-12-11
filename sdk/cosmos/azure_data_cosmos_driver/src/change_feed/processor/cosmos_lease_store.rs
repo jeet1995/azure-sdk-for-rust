@@ -553,10 +553,13 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
         limit: Option<u32>,
     ) -> Result<LeaseStoreListPage, LeaseStoreError> {
         if limit == Some(0) {
-            return Ok(LeaseStoreListPage::new(
-                Vec::new(),
-                continuation.map(str::to_owned),
-            ));
+            return Err(LeaseStoreError::permanent(
+                CosmosError::builder()
+                    .with_status(CosmosStatus::new(StatusCode::BadRequest))
+                    .with_message("lease store list limit must be greater than zero")
+                    .build(),
+            )
+            .with_write_not_applied());
         }
 
         let query_body = serde_json::to_vec(&ListQueryBody {

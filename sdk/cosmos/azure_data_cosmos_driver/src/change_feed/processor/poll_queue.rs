@@ -481,6 +481,7 @@ impl BatchAckHandle {
 
         match outcome {
             AckOutcome::Accepted { cursor } => {
+                self.status.record_batch_acked(&self.lease_id);
                 self.status
                     .set_lease_activity(&self.lease_id, LeaseActivity::Idle);
                 self.poll_queue
@@ -498,6 +499,31 @@ impl BatchAckHandle {
             }
             AckOutcome::LeaseEnded => {}
         }
+    }
+
+    /// Abandons the batch after a host decode or handler error/panic without
+    /// advancing progress, recording the failure summary in `StatusRegistry`
+    /// and re-enqueueing the lease after `feed_poll_delay` for at-least-once replay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn abandon_with_failure(
+        self,
+        phase: &'static str,
+        status_code: Option<u16>,
+        sub_status: Option<u32>,
+        activity_id: Option<String>,
+        is_transient: bool,
+        message: String,
+    ) {
+        self.status.record_host_failure(
+            &self.lease_id,
+            phase,
+            status_code,
+            sub_status,
+            activity_id,
+            is_transient,
+            message,
+        );
+        self.abandon(phase);
     }
 
     /// Abandons the batch after a host decode or handler error/panic without
@@ -621,7 +647,11 @@ pub(crate) async fn run_poller_worker(ctx: PollerContext) {
                         "change feed poll returned empty page"
                     );
 
-                    let outcome = if advanced {
+                    // Send Ack to LeaseActor when continuation advanced OR when
+                    // dirty Deferred progress is waiting to flush after max_interval.
+                    let needs_actor_turn =
+                        advanced || ctx.status.has_dirty_deferred(&lease.lease_id);
+                    let outcome = if needs_actor_turn {
                         let (reply_tx, reply_rx) = oneshot::channel();
                         if lease
                             .actor_tx

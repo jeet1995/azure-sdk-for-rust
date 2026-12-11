@@ -463,7 +463,14 @@ impl SupervisorActor {
             .await;
 
             match create_res {
-                Ok(CreateOutcome::Applied(_) | CreateOutcome::AlreadyExists) => {}
+                Ok(CreateOutcome::Applied(_)) => {}
+                Ok(CreateOutcome::AlreadyExists) => {
+                    // Read back and validate the existing child record before
+                    // deleting the parent (matching `lease_actor::verify_existing_split_child`).
+                    if !self.verify_existing_gap_child(&child_id, gap_range).await {
+                        return AcquireOutcome::Error { unknown: false };
+                    }
+                }
                 Err(err) => {
                     log_store_failure(
                         &self.ctx.config.workload_name,
@@ -474,9 +481,15 @@ impl SupervisorActor {
                         &err,
                         false,
                     );
-                    return AcquireOutcome::Error {
-                        unknown: !err.is_write_not_applied(),
-                    };
+                    if !err.is_write_not_applied()
+                        && self.verify_existing_gap_child(&child_id, gap_range).await
+                    {
+                        // Uncertain create actually committed and validated cleanly.
+                    } else {
+                        return AcquireOutcome::Error {
+                            unknown: !err.is_write_not_applied(),
+                        };
+                    }
                 }
             }
         }
@@ -534,6 +547,43 @@ impl SupervisorActor {
                 }
             }
         }
+    }
+
+    async fn verify_existing_gap_child(
+        &self,
+        child_id: &str,
+        expected_range: &crate::models::FeedRange,
+    ) -> bool {
+        let store = Arc::clone(&self.ctx.store);
+        let workload_key = self.ctx.workload_key.clone();
+        let read_id = child_id.to_owned();
+
+        let read_res = execute_lease_store_read(
+            "cleanup_verify_gap_child",
+            &self.ctx.clock,
+            Some(&self.ctx.stop_signal),
+            move |ctx| {
+                let store = Arc::clone(&store);
+                let workload_key = workload_key.clone();
+                let read_id = read_id.clone();
+                async move { store.read(&ctx, &workload_key, &read_id).await }
+            },
+        )
+        .await;
+
+        let Ok(Some(record)) = read_res else {
+            return false;
+        };
+
+        matches!(
+            parse_coordination_record(
+                &record,
+                &self.ctx.workload_identity,
+                self.ctx.config.feed_mode,
+            ),
+            Ok(CoordinationRecord::Lease(existing))
+                if existing.id == child_id && &existing.feed_range == expected_range
+        )
     }
 
     async fn try_acquire_lease(
@@ -1090,20 +1140,36 @@ impl DriverProcessorRuntime {
                                 );
 
                                 let mut stop_raced = None;
+                                let mut dropped_start_raced = false;
                                 {
                                     let mut lc =
                                         lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-                                    if matches!(*lc, RuntimeLifecycle::Starting { .. }) {
+                                    if matches!(*lc, RuntimeLifecycle::Starting { .. })
+                                        && !cancel_sig.is_cancelled()
+                                    {
                                         *lc = RuntimeLifecycle::Running(running);
                                         status.set_state(ProcessorState::Running);
                                     } else {
-                                        // `stop()` transitioned us to `Stopping` just as bootstrap finished.
+                                        // Either `stop()` transitioned us to `Stopping`, or
+                                        // `start().await` was dropped and fired `cancel_sig`
+                                        // after bootstrap returned `Ok` — shut down `running`
+                                        // before settling back to `Stopped`.
+                                        dropped_start_raced =
+                                            matches!(*lc, RuntimeLifecycle::Starting { .. });
                                         stop_raced = Some(running);
                                     }
                                 }
 
                                 if let Some(running) = stop_raced {
                                     let stop_res = execute_running_shutdown(running).await;
+                                    if dropped_start_raced {
+                                        let mut lc =
+                                            lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                                        if matches!(*lc, RuntimeLifecycle::Starting { .. }) {
+                                            *lc = RuntimeLifecycle::Stopped;
+                                            status.set_state(ProcessorState::Stopped);
+                                        }
+                                    }
                                     let _ = done_tx.send(
                                         stop_res
                                             .map_err(|e| SharedStopError::from_cosmos_error(&e)),
@@ -1287,12 +1353,9 @@ impl DriverProcessorRuntime {
         batch.mark_picked_up_by_host();
         Some(batch)
     }
-}
-
-impl Drop for DriverProcessorRuntime {
-    fn drop(&mut self) {
-        // Non-blocking best-effort cancellation; never performs blocking I/O
-        // and never panics even if a prior lock or store panicked (Spec 0034 §3).
+    /// Requests best-effort non-blocking cancellation of startup or active
+    /// polling without performing blocking I/O or panicking.
+    pub fn request_cancel(&self) {
         if let Ok(guard) = self.lifecycle.lock() {
             match &*guard {
                 RuntimeLifecycle::Starting { cancel, .. } => cancel.cancel(),
@@ -1303,6 +1366,12 @@ impl Drop for DriverProcessorRuntime {
                 RuntimeLifecycle::Stopped | RuntimeLifecycle::Stopping { .. } => {}
             }
         }
+    }
+}
+
+impl Drop for DriverProcessorRuntime {
+    fn drop(&mut self) {
+        self.request_cancel();
     }
 }
 

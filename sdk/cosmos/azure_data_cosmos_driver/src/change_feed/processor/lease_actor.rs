@@ -532,8 +532,23 @@ impl LeaseActor {
         // `processed_at` single source of truth (Spec 0034 §4):
         // - Non-empty batch: always update `processed_at` to callback completion UTC.
         // - Empty page (`304` / empty `200`): update ONLY when continuation advances;
-        //   skip checkpoint completely when continuation is unchanged.
+        //   when continuation is unchanged, never modify `processed_at`, but if
+        //   dirty Deferred progress is due after `max_interval` (and `!is_splitting`),
+        //   flush that previously accepted Deferred snapshot now.
         if !is_non_empty && next_continuation.as_ref() == current_continuation {
+            if let ChangeFeedCheckpointPolicy::Deferred { max_interval } =
+                self.ctx.config.checkpoint_policy
+            {
+                let now = self.ctx.clock.now();
+                let flush_due = self.deferred.is_dirty()
+                    && !self.is_splitting
+                    && (self.doc.processed_at.is_none()
+                        || now.saturating_duration_since(self.last_checkpoint_monotonic)
+                            >= max_interval);
+                if flush_due {
+                    return self.flush_dirty_deferred().await;
+                }
+            }
             tracing::trace!(
                 target: "cfp",
                 event = "cfp.checkpoint_skipped",
@@ -618,51 +633,53 @@ impl LeaseActor {
                     );
                 }
 
+                self.flush_dirty_deferred().await
+            }
+        }
+    }
+
+    async fn flush_dirty_deferred(&mut self) -> (AckOutcome, ActorLoopState) {
+        self.ctx
+            .status
+            .set_lease_activity(&self.doc.id, LeaseActivity::Checkpointing);
+        let mut candidate = self.doc.clone();
+        candidate.continuation_token = self.deferred.pending_continuation.clone();
+        candidate.processed_at = self.deferred.pending_processed_at.clone();
+        candidate.last_heartbeat_at = Some(format_rfc3339_utc(self.ctx.clock.utc_now()));
+
+        match self.commit_mutation("checkpoint", candidate).await {
+            CommitOutcome::Applied => {
+                let confirmed_at = self.ctx.clock.now();
+                self.last_checkpoint_monotonic = confirmed_at;
+                self.deferred.durable_sequence = self.deferred.sequence;
                 self.ctx
                     .status
-                    .set_lease_activity(&self.doc.id, LeaseActivity::Checkpointing);
-                let mut candidate = self.doc.clone();
-                candidate.continuation_token = self.deferred.pending_continuation.clone();
-                candidate.processed_at = self.deferred.pending_processed_at.clone();
-                candidate.last_heartbeat_at = Some(format_rfc3339_utc(self.ctx.clock.utc_now()));
-
-                match self.commit_mutation("checkpoint", candidate).await {
-                    CommitOutcome::Applied => {
-                        let confirmed_at = self.ctx.clock.now();
-                        self.last_checkpoint_monotonic = confirmed_at;
-                        self.deferred.durable_sequence = self.deferred.sequence;
-                        self.ctx.status.record_checkpoint_confirmed(
-                            &self.doc.id,
-                            confirmed_at,
-                            false,
-                        );
-                        (
-                            AckOutcome::Accepted {
-                                cursor: self.deferred.pending_continuation.clone(),
-                            },
-                            ActorLoopState::Continue,
-                        )
-                    }
-                    CommitOutcome::NotApplied => {
-                        // Spec 0034 §7 & E-REC-02: preserve dirty Deferred progress,
-                        // keep lease active (never wedge), and retry persistence on
-                        // the next eligible turn and on stop().
-                        self.ctx.status.set_dirty_deferred(&self.doc.id, true);
-                        (
-                            AckOutcome::Accepted {
-                                cursor: self.deferred.pending_continuation.clone(),
-                            },
-                            ActorLoopState::Continue,
-                        )
-                    }
-                    CommitOutcome::Lost(reason) => {
-                        self.terminate_as_lost(&reason);
-                        (
-                            AckOutcome::LeaseEnded,
-                            ActorLoopState::Exit(LeaseExitReason::Lost),
-                        )
-                    }
-                }
+                    .record_checkpoint_confirmed(&self.doc.id, confirmed_at, false);
+                (
+                    AckOutcome::Accepted {
+                        cursor: self.deferred.pending_continuation.clone(),
+                    },
+                    ActorLoopState::Continue,
+                )
+            }
+            CommitOutcome::NotApplied => {
+                // Spec 0034 §7 & E-REC-02: preserve dirty Deferred progress,
+                // keep lease active (never wedge), and retry persistence on
+                // the next eligible turn and on stop().
+                self.ctx.status.set_dirty_deferred(&self.doc.id, true);
+                (
+                    AckOutcome::Accepted {
+                        cursor: self.deferred.pending_continuation.clone(),
+                    },
+                    ActorLoopState::Continue,
+                )
+            }
+            CommitOutcome::Lost(reason) => {
+                self.terminate_as_lost(&reason);
+                (
+                    AckOutcome::LeaseEnded,
+                    ActorLoopState::Exit(LeaseExitReason::Lost),
+                )
             }
         }
     }
@@ -2226,5 +2243,93 @@ mod tests {
         assert!(store.read_doc("-FF").is_none());
         assert!(store.read_doc("-80").is_some());
         assert!(store.read_doc("80-FF").is_some());
+    }
+
+    /// Idle 304 after Deferred `max_interval` elapses flushes dirty Deferred
+    /// progress without modifying `processed_at` for the unchanged empty poll.
+    #[tokio::test]
+    async fn deferred_dirty_progress_flushes_on_idle_304_preserving_processed_at() {
+        let clock = Clock::new_test();
+        let mut cfg = ChangeFeedProcessorConfig::new(
+            "orders",
+            "worker-1",
+            ChangeFeedProcessorMode::LatestVersion,
+        );
+        cfg.checkpoint_policy = ChangeFeedCheckpointPolicy::Deferred {
+            max_interval: Duration::from_secs(30),
+        };
+        cfg.lease_renew_interval = Duration::from_secs(60);
+        cfg.lease_expiration_interval = Duration::from_secs(180);
+
+        let store = Arc::new(ScriptedLeaseStore::new(clock.clone()));
+        let source = Arc::new(ScriptedSource {
+            overlapping: Mutex::new(vec![range("", "FF")]),
+        });
+        let doc = test_doc(
+            "-FF",
+            range("", "FF"),
+            Some("worker-1"),
+            Some("\"t0\""),
+            Some(format_rfc3339_utc(clock.utc_now())),
+            Some(format_rfc3339_utc(clock.utc_now())),
+        );
+
+        let (cmd_tx, _exit_rx, _stop, handle) =
+            spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
+        tokio::task::yield_now().await;
+
+        // Accept a non-empty batch inside the 30s Deferred window (stays dirty in RAM).
+        clock.advance(Duration::from_secs(5));
+        clock.advance_utc(time::Duration::seconds(5));
+        let batch_completed_utc = clock.utc_now();
+        let expected_processed_at = format_rfc3339_utc(batch_completed_utc);
+
+        let (ack_tx, ack_rx) = oneshot::channel();
+        cmd_tx
+            .unbounded_send(LeaseCommand::Ack {
+                next_continuation: Some("\"t1\"".to_owned()),
+                is_non_empty: true,
+                callback_completed_utc: batch_completed_utc,
+                reply: ack_tx,
+            })
+            .unwrap();
+        ack_rx.await.unwrap();
+        assert_eq!(store.replace_count.load(Ordering::SeqCst), 0);
+
+        // Advance past 30s max_interval AND advance UTC further, then send an idle unchanged 304 Ack.
+        clock.advance(Duration::from_secs(30));
+        clock.advance_utc(time::Duration::seconds(30));
+        let (idle_tx, idle_rx) = oneshot::channel();
+        cmd_tx
+            .unbounded_send(LeaseCommand::Ack {
+                next_continuation: Some("\"t1\"".to_owned()),
+                is_non_empty: false,
+                callback_completed_utc: clock.utc_now(),
+                reply: idle_tx,
+            })
+            .unwrap();
+        assert_eq!(
+            idle_rx.await.unwrap(),
+            AckOutcome::Accepted {
+                cursor: Some("\"t1\"".to_owned())
+            }
+        );
+
+        // Dirty Deferred progress flushed to storage while preserving the original
+        // batch's `processed_at` (NOT overwritten with the later idle 304 timestamp!).
+        assert_eq!(store.replace_count.load(Ordering::SeqCst), 1);
+        let persisted = store.read_doc("-FF").unwrap();
+        assert_eq!(persisted.continuation_token.as_deref(), Some("\"t1\""));
+        assert_eq!(
+            persisted.processed_at.as_deref(),
+            Some(expected_processed_at.as_str())
+        );
+
+        let (stop_tx, stop_rx) = oneshot::channel();
+        cmd_tx
+            .unbounded_send(LeaseCommand::Stop { reply: stop_tx })
+            .unwrap();
+        stop_rx.await.unwrap().unwrap();
+        handle.await.unwrap();
     }
 }

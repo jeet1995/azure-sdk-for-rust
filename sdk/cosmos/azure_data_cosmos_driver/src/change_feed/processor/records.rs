@@ -6,7 +6,7 @@
 use crate::{
     change_feed::processor::lease_store::LeaseStoreRecord,
     error::{CosmosError, CosmosStatus},
-    models::FeedRange,
+    models::{effective_partition_key::EffectivePartitionKey, FeedRange},
 };
 use azure_core::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -41,7 +41,7 @@ impl ChangeFeedProcessorMode {
     }
 }
 
-fn bad_request(message: impl Into<String>) -> CosmosError {
+pub(crate) fn bad_request(message: impl Into<String>) -> CosmosError {
     CosmosError::builder()
         .with_status(CosmosStatus::new(StatusCode::BadRequest))
         .with_message(message.into())
@@ -236,6 +236,12 @@ pub(crate) fn parse_coordination_record(
             if lease.feed_range.min_inclusive() >= lease.feed_range.max_exclusive() {
                 return Err(bad_request(format!(
                     "lease '{}' has empty or inverted feed_range",
+                    lease.id
+                )));
+            }
+            if lease.feed_range.max_exclusive() > &EffectivePartitionKey::MAX {
+                return Err(bad_request(format!(
+                    "lease '{}' has feed_range max_exclusive exceeding EffectivePartitionKey::MAX",
                     lease.id
                 )));
             }
@@ -509,6 +515,32 @@ mod tests {
             &info_rec,
             &id,
             ChangeFeedProcessorMode::AllVersionsAndDeletes,
+        )
+        .unwrap_err();
+        assert_eq!(err.status().status_code(), StatusCode::BadRequest);
+
+        // 7. Persisted feed_range exceeding EffectivePartitionKey::MAX fails closed with 400.
+        let oversized_range = FeedRange::new(
+            EffectivePartitionKey::try_from("00").unwrap(),
+            EffectivePartitionKey::try_from("FFFF").unwrap(),
+        )
+        .unwrap();
+        let oversized_id = canonical_lease_id(&oversized_range);
+        let oversized_lease = serde_json::json!({
+            "id": &oversized_id,
+            "record_type": "lease",
+            "workload_identity": &id,
+            "feed_mode": "latest_version",
+            "feed_range": &oversized_range,
+            "owner": null,
+            "continuation_token": null,
+            "last_heartbeat_at": null,
+            "processed_at": null
+        });
+        let err = parse_coordination_record(
+            &LeaseStoreRecord::new(&oversized_id, "etag-6", oversized_lease.to_string()),
+            &id,
+            mode,
         )
         .unwrap_err();
         assert_eq!(err.status().status_code(), StatusCode::BadRequest);

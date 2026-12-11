@@ -1,5 +1,11 @@
 # Release History
 
+## 1.1.2 (Unreleased)
+
+### Features Added
+
+- Added the `change_feed::processor` single-worker Change Feed Processor runtime (`DriverProcessorRuntime`, `DriverProcessorMonitor`, `ChangeFeedLeaseStore`, `CosmosDbLeaseStore`, `ChangeFeedSource`, and status/config types) behind the off-by-default `unstable_change_feed_processor` feature.
+
 ## 1.1.1 (2026-12-07)
 
 ### Bugs Fixed

@@ -182,6 +182,8 @@ pub mod change_feed {
         }
         impl BatchAckHandle {
             pub fn abandon(self, reason: &str);
+            #[allow(clippy::too_many_arguments)]
+            pub fn abandon_with_failure(self, phase: &'static str, status_code: Option<u16>, sub_status: Option<u32>, activity_id: Option<String>, is_transient: bool, message: String);
             pub async fn ack(self, callback_duration: Duration);
         }
         impl Drop for BatchAckHandle {
@@ -270,6 +272,7 @@ pub mod change_feed {
             pub fn for_cosmos_driver_with_source(config: ChangeFeedProcessorConfig, monitored_container: ContainerReference, store: Arc<dyn ChangeFeedLeaseStore>, driver: Arc<crate::driver::CosmosDriver>, source: Arc<dyn ChangeFeedSource>) -> crate::error::Result<Self>;
             pub fn is_started(&self) -> bool;
             pub async fn next_batch(&self) -> Option<ReadyBatch>;
+            pub fn request_cancel(&self);
             pub async fn start(&self) -> crate::error::Result<()>;
             pub fn status(&self) -> ProcessorStatusSnapshot;
             pub async fn stop(&self) -> crate::error::Result<()>;

@@ -24,8 +24,9 @@ use crate::{
     models::ChangeFeedItem,
     options::{ChangeFeedMode, ChangeFeedStartFrom, MaxItemCountHint},
 };
+use azure_core::fmt::SafeDebug;
 use azure_data_cosmos_driver::change_feed::processor::{
-    ChangeFeedProcessorConfig as DriverConfig, DriverProcessorRuntime,
+    ChangeFeedProcessorConfig as DriverConfig, DriverProcessorRuntime, ReadyBatch,
 };
 use futures::{
     channel::oneshot,
@@ -35,6 +36,8 @@ use futures::{
 use serde::de::DeserializeOwned;
 use std::{
     any::Any,
+    backtrace::Backtrace,
+    error::Error as StdError,
     future::Future,
     marker::PhantomData,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -62,6 +65,7 @@ type ErasedBatchHandler<T> = Arc<
 ///
 /// [`build`](Self::build) validates all options locally and returns `400 BadRequest`
 /// on invalid configuration without performing any network I/O or panicking.
+#[derive(SafeDebug)]
 pub struct ChangeFeedProcessorBuilder<T>
 where
     T: DeserializeOwned + Send + 'static,
@@ -203,7 +207,7 @@ where
             worker_name,
             runtime: Arc::new(runtime),
             handler: self.handler,
-            host_loop: Arc::new(Mutex::new(None)),
+            host_loop: Arc::new(Mutex::new(HostLoopState::default())),
         })
     }
 }
@@ -212,9 +216,39 @@ where
 // 2. ChangeFeedProcessor<T>
 // =============================================================================
 
-struct HostLoopHandle {
+#[derive(Clone)]
+struct SharedStopError {
+    status: crate::CosmosStatus,
+    message: String,
+}
+
+impl SharedStopError {
+    fn from_cosmos_error(err: &crate::CosmosError) -> Self {
+        Self {
+            status: err.status(),
+            message: err.to_string(),
+        }
+    }
+
+    fn into_cosmos_error(self) -> crate::CosmosError {
+        crate::CosmosError::builder()
+            .with_status(self.status)
+            .with_message(self.message)
+            .build()
+    }
+}
+
+struct ActiveHostLoop {
+    generation: u64,
     cancel_tx: Option<oneshot::Sender<()>>,
     join: Shared<BoxFuture<'static, ()>>,
+}
+
+#[derive(Default)]
+struct HostLoopState {
+    generation: u64,
+    active: Option<ActiveHostLoop>,
+    stopping: Option<Shared<BoxFuture<'static, Result<(), SharedStopError>>>>,
 }
 
 /// Single-worker Azure Cosmos DB Change Feed Processor.
@@ -222,6 +256,7 @@ struct HostLoopHandle {
 /// Manages lease bootstrap, ownership acquisition, monotonic heartbeats,
 /// partition split/merge recovery, checkpointing, and serial host callback
 /// dispatch for one monitored container.
+#[derive(SafeDebug)]
 pub struct ChangeFeedProcessor<T>
 where
     T: DeserializeOwned + Send + 'static,
@@ -230,7 +265,7 @@ where
     worker_name: String,
     runtime: Arc<DriverProcessorRuntime>,
     handler: ErasedBatchHandler<T>,
-    host_loop: Arc<Mutex<Option<HostLoopHandle>>>,
+    host_loop: Arc<Mutex<HostLoopState>>,
 }
 
 impl<T> ChangeFeedProcessor<T>
@@ -269,10 +304,26 @@ where
     /// - Settles back to `Stopped` before returning `Err` so an immediate retry
     ///   can start cleanly.
     pub async fn start(&self) -> crate::Result<()> {
+        {
+            let guard = self.host_loop.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.stopping.is_some() {
+                return Err(crate::CosmosError::builder()
+                    .with_status(crate::CosmosStatus::new(
+                        azure_core::http::StatusCode::InternalServerError,
+                    ))
+                    .with_message(
+                        "cannot start change feed processor while a stop transition is in progress",
+                    )
+                    .build());
+            }
+        }
+
         self.runtime.start().await?;
 
         let mut guard = self.host_loop.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() && self.runtime.is_started() {
+        if guard.active.is_none() && guard.stopping.is_none() && self.runtime.is_started() {
+            guard.generation = guard.generation.wrapping_add(1);
+            let generation = guard.generation;
             let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
             let (join_tx, join_rx) = oneshot::channel::<()>();
             let runtime = Arc::clone(&self.runtime);
@@ -298,7 +349,8 @@ where
             .boxed()
             .shared();
 
-            *guard = Some(HostLoopHandle {
+            guard.active = Some(ActiveHostLoop {
+                generation,
                 cancel_tx: Some(cancel_tx),
                 join,
             });
@@ -310,32 +362,74 @@ where
     /// pending callbacks without advancing progress, atomically flushes dirty
     /// Deferred progress + releases every owned lease, and awaits full task join.
     ///
-    /// Concurrent and repeated `stop()` calls share one completion future.
+    /// Concurrent and repeated `stop()` calls share one completion future, and
+    /// dropping the returned future leaves background cleanup running to completion.
     pub async fn stop(&self) -> crate::Result<()> {
-        let host_join = {
+        let stop_shared = {
             let mut guard = self.host_loop.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(handle) = guard.as_mut() {
-                if let Some(tx) = handle.cancel_tx.take() {
-                    let _ = tx.send(());
-                }
-                Some(handle.join.clone())
+            if let Some(existing) = &guard.stopping {
+                existing.clone()
             } else {
-                None
+                let active = guard.active.take();
+                let (stop_gen, host_join) = match active {
+                    Some(mut handle) => {
+                        if let Some(tx) = handle.cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        (Some(handle.generation), Some(handle.join))
+                    }
+                    None => (None, None),
+                };
+
+                let runtime = Arc::clone(&self.runtime);
+                let host_loop = Arc::clone(&self.host_loop);
+                let (done_tx, done_rx) = oneshot::channel::<Result<(), SharedStopError>>();
+                let dispatch = tracing::dispatcher::get_default(Clone::clone);
+
+                // Spawn teardown BEFORE awaiting so dropping `stop().await`
+                // still completes driver shutdown, joins the host loop, and
+                // clears `stopping` without touching any newer generation.
+                drop(
+                    azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
+                        async move {
+                            let stop_result = runtime
+                                .stop()
+                                .await
+                                .map_err(|e| SharedStopError::from_cosmos_error(&e));
+                            if let Some(join) = host_join {
+                                join.await;
+                            }
+                            {
+                                let mut state = host_loop.lock().unwrap_or_else(|e| e.into_inner());
+                                state.stopping = None;
+                                if let Some(target_gen) = stop_gen {
+                                    if state
+                                        .active
+                                        .as_ref()
+                                        .is_some_and(|a| a.generation == target_gen)
+                                    {
+                                        state.active = None;
+                                    }
+                                }
+                            }
+                            let _ = done_tx.send(stop_result);
+                        }
+                        .with_subscriber(dispatch),
+                    )),
+                );
+
+                let shared: Shared<BoxFuture<'static, Result<(), SharedStopError>>> =
+                    async move { done_rx.await.unwrap_or(Ok(())) }
+                        .boxed()
+                        .shared();
+                guard.stopping = Some(shared.clone());
+                shared
             }
         };
 
-        let stop_result = self.runtime.stop().await;
-
-        if let Some(join) = host_join {
-            join.await;
-        }
-
-        if !self.runtime.is_started() {
-            let mut guard = self.host_loop.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = None;
-        }
-
-        stop_result
+        stop_shared
+            .await
+            .map_err(SharedStopError::into_cosmos_error)
     }
 
     /// Returns `true` when the processor is currently running.
@@ -355,8 +449,9 @@ where
     T: DeserializeOwned + Send + 'static,
 {
     fn drop(&mut self) {
+        self.runtime.request_cancel();
         if let Ok(mut guard) = self.host_loop.lock() {
-            if let Some(handle) = guard.as_mut() {
+            if let Some(handle) = guard.active.as_mut() {
                 if let Some(tx) = handle.cancel_tx.take() {
                     let _ = tx.send(());
                 }
@@ -396,30 +491,55 @@ async fn run_host_loop<T>(
             return;
         };
 
-        let lease_token = batch.lease_token;
-        let diagnostics = batch.diagnostics;
-        let ack_handle = batch.ack_handle;
+        let ReadyBatch {
+            lease_token,
+            items,
+            diagnostics,
+            ack_handle,
+            ..
+        } = batch;
+        let container_rid = runtime.status().container_rid.unwrap_or_default();
+        let source_activity_id = diagnostics.activity_id().to_string();
 
-        // Decode raw JSON slices into `Vec<ChangeFeedItem<T>>`.
-        let decoded: Result<Vec<ChangeFeedItem<T>>, _> = batch
-            .items
-            .iter()
-            .map(|raw_item| serde_json::from_slice::<ChangeFeedItem<T>>(raw_item))
+        // Decode raw JSON slices and drop the raw `Vec<Bytes>` buffer BEFORE
+        // invoking the user callback so HTTP response bytes aren't pinned in RAM
+        // while a slow handler runs.
+        let decoded: Result<Vec<ChangeFeedItem<T>>, _> = items
+            .into_iter()
+            .map(|raw_item| serde_json::from_slice::<ChangeFeedItem<T>>(&raw_item))
             .collect();
         let decoded = match decoded {
             Ok(items) => items,
             Err(err) => {
+                // Redact raw JSON token fragments from decode errors (privacy boundary):
+                // log error classification and line/column only.
+                let safe_msg = format!(
+                    "JSON {:?} error at line {}, column {}",
+                    err.classify(),
+                    err.line(),
+                    err.column()
+                );
                 tracing::warn!(
                     target: "cfp",
                     event = "cfp.failure",
                     workload_name = %workload_name,
                     worker_name = %worker_name,
+                    container_rid = %container_rid,
                     lease_token = %lease_token,
                     phase = "decode",
-                    error = %sanitize_single_line(&err.to_string()),
+                    activity_id = %source_activity_id,
+                    is_transient = false,
+                    error = %safe_msg,
                     "failed to deserialize change feed item; abandoning batch for replay"
                 );
-                ack_handle.abandon("decode_error");
+                ack_handle.abandon_with_failure(
+                    "decode",
+                    None,
+                    None,
+                    Some(source_activity_id),
+                    false,
+                    safe_msg,
+                );
                 continue;
             }
         };
@@ -431,18 +551,30 @@ async fn run_host_loop<T>(
         let callback_fut = match fut_result {
             Ok(fut) => fut,
             Err(payload) => {
-                let detail = panic_payload_message(payload);
+                let detail = sanitize_single_line(&panic_payload_message(payload));
+                let backtrace = Backtrace::capture();
                 tracing::error!(
                     target: "cfp",
                     event = "cfp.failure",
                     workload_name = %workload_name,
                     worker_name = %worker_name,
+                    container_rid = %container_rid,
                     lease_token = %lease_token,
                     phase = "handler_panic",
-                    error = %sanitize_single_line(&detail),
+                    activity_id = %source_activity_id,
+                    is_transient = false,
+                    error = %detail,
+                    backtrace = %backtrace,
                     "change feed handler panicked synchronously; abandoning batch for replay"
                 );
-                ack_handle.abandon("handler_panic");
+                ack_handle.abandon_with_failure(
+                    "handler_panic",
+                    None,
+                    None,
+                    Some(source_activity_id),
+                    false,
+                    detail,
+                );
                 continue;
             }
         };
@@ -473,36 +605,91 @@ async fn run_host_loop<T>(
                 ack_handle.ack(elapsed).await;
             }
             Some(Ok(Err(err))) => {
+                let status = err.status();
+                let status_code = u16::from(status.status_code());
+                let sub_status = status.sub_status().map(|s| u32::from(s.value()));
+                let activity_id = err
+                    .diagnostics()
+                    .map(|d| d.activity_id().to_string())
+                    .unwrap_or(source_activity_id);
+                let is_transient = status.is_transient();
+                let chain = format_error_chain(&err);
                 tracing::warn!(
                     target: "cfp",
                     event = "cfp.failure",
                     workload_name = %workload_name,
                     worker_name = %worker_name,
+                    container_rid = %container_rid,
                     lease_token = %lease_token,
                     phase = "handler",
                     duration_ms = elapsed.as_millis() as u64,
-                    error = %sanitize_single_line(&err.to_string()),
+                    status_code,
+                    sub_status = sub_status.unwrap_or(0),
+                    activity_id = %activity_id,
+                    is_transient,
+                    error = %chain,
                     "change feed handler returned error; abandoning batch for replay"
                 );
-                ack_handle.abandon("handler_error");
+                ack_handle.abandon_with_failure(
+                    "handler",
+                    Some(status_code),
+                    sub_status,
+                    Some(activity_id),
+                    is_transient,
+                    chain,
+                );
             }
             Some(Err(payload)) => {
-                let detail = panic_payload_message(payload);
+                let detail = sanitize_single_line(&panic_payload_message(payload));
+                let backtrace = Backtrace::capture();
                 tracing::error!(
                     target: "cfp",
                     event = "cfp.failure",
                     workload_name = %workload_name,
                     worker_name = %worker_name,
+                    container_rid = %container_rid,
                     lease_token = %lease_token,
                     phase = "handler_panic",
                     duration_ms = elapsed.as_millis() as u64,
-                    error = %sanitize_single_line(&detail),
+                    activity_id = %source_activity_id,
+                    is_transient = false,
+                    error = %detail,
+                    backtrace = %backtrace,
                     "change feed handler panicked asynchronously; abandoning batch for replay"
                 );
-                ack_handle.abandon("handler_panic");
+                ack_handle.abandon_with_failure(
+                    "handler_panic",
+                    None,
+                    None,
+                    Some(source_activity_id),
+                    false,
+                    detail,
+                );
             }
         }
     }
+}
+
+fn format_error_chain(err: &dyn StdError) -> String {
+    let mut out = sanitize_single_line(&err.to_string());
+    let mut last = out.clone();
+    let mut current = err.source();
+    let mut depth = 0usize;
+    while let Some(source) = current {
+        depth += 1;
+        if depth > 6 {
+            out.push_str(": ...");
+            break;
+        }
+        let seg = sanitize_single_line(&source.to_string());
+        if !seg.is_empty() && seg != last {
+            out.push_str(": ");
+            out.push_str(&seg);
+            last = seg;
+        }
+        current = source.source();
+    }
+    out
 }
 
 fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {

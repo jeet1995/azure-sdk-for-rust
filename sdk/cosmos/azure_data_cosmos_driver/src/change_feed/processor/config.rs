@@ -17,13 +17,14 @@
 use crate::{
     change_feed::processor::{
         lease_store::LeaseStoreError,
-        records::{validate_worker_name, validate_workload_name, ChangeFeedProcessorMode},
+        records::{
+            bad_request, validate_worker_name, validate_workload_name, ChangeFeedProcessorMode,
+        },
     },
     clock::Clock,
-    error::{CosmosError, CosmosStatus},
+    error::CosmosError,
     models::{ChangeFeedStartFrom, MaxItemCountHint},
 };
-use azure_core::http::StatusCode;
 use std::{
     collections::{HashMap, VecDeque},
     error::Error as StdError,
@@ -242,13 +243,6 @@ fn validate_monotonic_duration(field: &str, value: Duration) -> crate::error::Re
     Ok(())
 }
 
-pub(crate) fn bad_request(message: impl Into<String>) -> CosmosError {
-    CosmosError::builder()
-        .with_status(CosmosStatus::new(StatusCode::BadRequest))
-        .with_message(message.into())
-        .build()
-}
-
 // =============================================================================
 // 2. Lifecycle, Activity, & Failure Summary Snapshots
 // =============================================================================
@@ -354,9 +348,7 @@ impl StoredFailureSummary {
     }
 
     fn from_store_error(phase: &'static str, error: &LeaseStoreError, now: Instant) -> Self {
-        let (status_code, sub_status, activity_id) = error
-            .source()
-            .and_then(|src| src.downcast_ref::<CosmosError>())
+        let (status_code, sub_status, activity_id) = find_cosmos_error_in_chain(error)
             .map(|ce| {
                 (
                     Some(u16::from(ce.status().status_code())),
@@ -566,7 +558,7 @@ impl StatusRegistry {
 
     pub(crate) fn set_dropped_notifications(&self, dropped: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dropped_notifications = dropped;
+        guard.dropped_notifications = guard.dropped_notifications.max(dropped);
     }
 
     pub(crate) fn register_lease(&self, lease_token: &str, last_heartbeat: Instant) {
@@ -608,7 +600,49 @@ impl StatusRegistry {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.leases.get_mut(lease_token) {
             entry.last_poll = Some(now);
+        }
+    }
+
+    pub(crate) fn record_batch_acked(&self, lease_token: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.leases.get_mut(lease_token) {
             entry.consecutive_errors = 0;
+        }
+    }
+
+    pub(crate) fn has_dirty_deferred(&self, lease_token: &str) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .leases
+            .get(lease_token)
+            .is_some_and(|entry| entry.has_dirty_deferred)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_host_failure(
+        &self,
+        lease_token: &str,
+        phase: &'static str,
+        status_code: Option<u16>,
+        sub_status: Option<u32>,
+        activity_id: Option<String>,
+        is_transient: bool,
+        message: String,
+    ) {
+        let now = self.clock.now();
+        let summary = StoredFailureSummary {
+            phase,
+            status_code,
+            sub_status,
+            activity_id,
+            is_transient,
+            message: truncate_utf8(&sanitize_single_line(&message), MAX_FAILURE_MESSAGE_BYTES),
+            occurred_at: now,
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.leases.get_mut(lease_token) {
+            entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
+            entry.last_error = Some(summary);
         }
     }
 
@@ -779,10 +813,26 @@ impl NotificationRingBuffer {
 // 5. Privacy-Safe Structured Tracing Helpers
 // =============================================================================
 
+/// Walks an `Error::source()` chain to locate an underlying [`CosmosError`].
+pub(crate) fn find_cosmos_error_in_chain<'a>(
+    err: &'a (dyn StdError + 'static),
+) -> Option<&'a CosmosError> {
+    let mut current: Option<&'a (dyn StdError + 'static)> = Some(err);
+    while let Some(node) = current {
+        if let Some(ce) = node.downcast_ref::<CosmosError>() {
+            return Some(ce);
+        }
+        current = node.source();
+    }
+    None
+}
+
 /// Formats an error and its `Error::source()` chain into a compact single-line
-/// string safe for `WARN` logs and bounded `status().last_error` summaries.
+/// string safe for `WARN` logs and bounded `status().last_error` summaries,
+/// deduplicating identical adjacent wrapper messages.
 pub(crate) fn format_error_chain(err: &dyn StdError) -> String {
     let mut out = sanitize_single_line(&err.to_string());
+    let mut last_segment = out.clone();
     let mut current = err.source();
     let mut depth = 0usize;
     while let Some(source) = current {
@@ -791,8 +841,12 @@ pub(crate) fn format_error_chain(err: &dyn StdError) -> String {
             out.push_str(": ...");
             break;
         }
-        out.push_str(": ");
-        out.push_str(&sanitize_single_line(&source.to_string()));
+        let segment = sanitize_single_line(&source.to_string());
+        if !segment.is_empty() && segment != last_segment {
+            out.push_str(": ");
+            out.push_str(&segment);
+            last_segment = segment;
+        }
         current = source.source();
     }
     out
@@ -810,9 +864,7 @@ pub(crate) fn log_store_failure(
     terminal: bool,
 ) {
     let summary = format_error_chain(error);
-    let (status_code, sub_status, activity_id) = error
-        .source()
-        .and_then(|src| src.downcast_ref::<CosmosError>())
+    let (status_code, sub_status, activity_id) = find_cosmos_error_in_chain(error)
         .map(|ce| {
             (
                 Some(u16::from(ce.status().status_code())),
@@ -937,7 +989,8 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::change_feed::processor::records::MAX_WORKLOAD_NAME_BYTES;
+    use crate::{change_feed::processor::records::MAX_WORKLOAD_NAME_BYTES, error::CosmosStatus};
+    use azure_core::http::StatusCode;
 
     fn valid_config() -> ChangeFeedProcessorConfig {
         ChangeFeedProcessorConfig::new(
@@ -1169,5 +1222,39 @@ mod tests {
         assert!(failure.is_transient);
         assert!(!failure.message.contains('\n'));
         assert_eq!(failure.occurred_ago, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn format_error_chain_deduplicates_adjacent_identical_wrapper_messages() {
+        #[derive(Debug)]
+        struct Wrapper {
+            msg: &'static str,
+            source: Option<Box<dyn StdError + Send + Sync>>,
+        }
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.msg)
+            }
+        }
+        impl StdError for Wrapper {
+            fn source(&self) -> Option<&(dyn StdError + 'static)> {
+                self.source
+                    .as_deref()
+                    .map(|s| s as &(dyn StdError + 'static))
+            }
+        }
+
+        let inner = Wrapper {
+            msg: "same message",
+            source: Some(Box::new(Wrapper {
+                msg: "root cause",
+                source: None,
+            })),
+        };
+        let outer = Wrapper {
+            msg: "same message",
+            source: Some(Box::new(inner)),
+        };
+        assert_eq!(format_error_chain(&outer), "same message: root cause");
     }
 }

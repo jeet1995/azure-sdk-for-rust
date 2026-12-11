@@ -317,7 +317,7 @@ pub mod change_feed {
         pub fn is_transient(&self) -> bool;
         pub fn message(&self) -> &str;
         pub fn occurred_ago(&self) -> Duration;
-        pub fn phase(&self) -> &'static str;
+        pub fn phase(&self) -> &str;
         pub fn status_code(&self) -> Option<u16>;
         pub fn sub_status(&self) -> Option<u32>;
     }
@@ -355,6 +355,7 @@ pub mod change_feed {
         pub fn estimated_lag(&self) -> u64;
         pub fn lease(&self) -> &ChangeFeedLeaseState;
     }
+    #[derive(Debug)]
     pub struct ChangeFeedProcessor<T> where T: DeserializeOwned + Send + 'static {
     }
     impl<T> ChangeFeedProcessor<T> where T: DeserializeOwned + Send + 'static {
@@ -367,6 +368,7 @@ pub mod change_feed {
     impl<T> Drop for ChangeFeedProcessor<T> where T: DeserializeOwned + Send + 'static {
         fn drop(&mut self);
     }
+    #[derive(Debug)]
     pub struct ChangeFeedProcessorBuilder<T> where T: DeserializeOwned + Send + 'static {
     }
     impl<T> ChangeFeedProcessorBuilder<T> where T: DeserializeOwned + Send + 'static {
@@ -403,7 +405,7 @@ pub mod change_feed {
         pub fn diagnostics(&self) -> &DiagnosticsContext;
         pub fn lease_token(&self) -> &str;
     }
-    #[derive(Clone)]
+    #[derive(Clone, Debug)]
     pub struct ChangeFeedProcessorMonitor {
     }
     impl ChangeFeedProcessorMonitor {

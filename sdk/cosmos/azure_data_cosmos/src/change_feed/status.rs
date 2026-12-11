@@ -287,7 +287,7 @@ pub struct ChangeFeedLeaseFailureSummary {
 
 impl ChangeFeedLeaseFailureSummary {
     /// Execution phase where the error occurred.
-    pub fn phase(&self) -> &'static str {
+    pub fn phase(&self) -> &str {
         self.phase
     }
 

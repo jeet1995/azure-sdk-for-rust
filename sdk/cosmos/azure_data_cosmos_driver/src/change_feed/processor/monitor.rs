@@ -16,6 +16,7 @@
 use crate::{
     change_feed::processor::{
         bootstrap::{union_covers_full_keyspace, BootstrapTopologySource},
+        config::find_cosmos_error_in_chain,
         lease_store::{ChangeFeedLeaseStore, LeaseStoreError},
         records::{
             parse_coordination_record, parse_rfc3339_utc, validate_workload_name,
@@ -35,7 +36,7 @@ use crate::{
     timeout::with_timeout,
 };
 use azure_core::http::StatusCode;
-use futures::stream::{self, StreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use std::{num::NonZeroU32, sync::Arc};
 use time::OffsetDateTime;
 
@@ -183,10 +184,8 @@ impl DriverProcessorMonitor {
                 })
             })
             .buffer_unordered(LAG_ESTIMATION_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<crate::error::Result<Vec<_>>>()?;
+            .try_collect()
+            .await?;
 
         partitions.sort_by(|a, b| a.lease.lease_token.cmp(&b.lease.lease_token));
         let total_estimated_lag = partitions
@@ -304,8 +303,9 @@ impl DriverProcessorMonitor {
     ) -> crate::error::Result<u64> {
         let max_one = MaxItemCountHint::Limit(NonZeroU32::new(1).expect("1 is non-zero"));
         let mut topology_retried = false;
+        let mut empty_pages = 0usize;
 
-        for _empty_attempt in 0..=MAX_EMPTY_200_PAGES {
+        loop {
             let poll_res = execute_source_read(&self.clock, None, || {
                 let source = Arc::clone(&self.source);
                 let container = self.monitored_container.clone();
@@ -333,8 +333,12 @@ impl DriverProcessorMonitor {
                         return Ok(0);
                     }
                     if page.items.is_empty() {
-                        // Empty 200 OK: advance continuation and re-poll up to cap,
-                        // never prematurely reporting 0.
+                        // Empty 200 OK: advance continuation and re-poll up to
+                        // `MAX_EMPTY_200_PAGES`, never prematurely reporting 0.
+                        empty_pages += 1;
+                        if empty_pages > MAX_EMPTY_200_PAGES {
+                            return Ok(1);
+                        }
                         match page.continuation_token {
                             Some(next) if next != current_continuation => {
                                 current_continuation = next;
@@ -352,6 +356,8 @@ impl DriverProcessorMonitor {
                     return Ok(compute_glsn_lag(latest_glsn, first_item_glsn));
                 }
                 Err(err) if is_topology_change_error(&err) => {
+                    // Decoupled from `empty_pages`: 410 refresh-once does not
+                    // consume an empty-200 page slot.
                     if topology_retried {
                         return Ok(1);
                     }
@@ -375,9 +381,6 @@ impl DriverProcessorMonitor {
                 Err(err) => return Err(err),
             }
         }
-
-        // Hit bounded empty-200 cap without reaching 304 or an item -> sentinel 1.
-        Ok(1)
     }
 }
 
@@ -493,6 +496,9 @@ pub(crate) fn compute_glsn_lag(latest_glsn: Option<u64>, first_item_glsn: Option
 }
 
 fn map_monitor_store_error(operation: &str, err: LeaseStoreError) -> CosmosError {
+    if let Some(cosmos_err) = find_cosmos_error_in_chain(&err) {
+        return cosmos_err.clone();
+    }
     let status = if err.is_transient() {
         CosmosStatus::new(StatusCode::ServiceUnavailable)
     } else {
@@ -501,6 +507,7 @@ fn map_monitor_store_error(operation: &str, err: LeaseStoreError) -> CosmosError
     CosmosError::builder()
         .with_status(status)
         .with_message(format!("change feed monitor '{operation}' failed: {err}"))
+        .with_source(err)
         .build()
 }
 
@@ -968,5 +975,17 @@ mod tests {
         assert_eq!(parse_item_lsn(br#"{"id":"1","_lsn":99}"#), Some(99));
         assert_eq!(parse_item_lsn(br#"{"id":"1","_lsn":"123"}"#), Some(123));
         assert_eq!(parse_item_lsn(br#"{"id":"1"}"#), None);
+    }
+
+    #[test]
+    fn map_monitor_store_error_preserves_underlying_cosmos_error() {
+        let forbidden = CosmosError::builder()
+            .with_status(CosmosStatus::new(StatusCode::Forbidden))
+            .with_message("rbac denied")
+            .build();
+        let wrapped = LeaseStoreError::permanent(forbidden).with_write_not_applied();
+        let mapped = map_monitor_store_error("list", wrapped);
+        assert_eq!(mapped.status().status_code(), StatusCode::Forbidden);
+        assert!(mapped.to_string().contains("rbac denied"));
     }
 }

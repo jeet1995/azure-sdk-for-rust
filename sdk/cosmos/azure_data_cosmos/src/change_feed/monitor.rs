@@ -147,7 +147,7 @@ impl ChangeFeedLagEstimate {
 ///
 /// Only invokes read-only lease store operations (`validate`, `read`, `list`),
 /// allowing monitoring and autoscaler pods to run with read-only RBAC.
-#[derive(Clone)]
+#[derive(Clone, SafeDebug)]
 pub struct ChangeFeedProcessorMonitor {
     inner: DriverProcessorMonitor,
 }

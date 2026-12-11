@@ -210,6 +210,13 @@ where
     Fut: Future<Output = Result<T, LeaseStoreError>>,
 {
     let remaining = deadline.saturating_duration_since(clock.now());
+    if remaining.is_zero() {
+        return Err(LeaseStoreError::transient(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("lease store '{operation}' monotonic budget elapsed before dispatch"),
+        ))
+        .with_write_not_applied());
+    }
     let ctx =
         LeaseStoreContext::with_deadline(clock.clone(), Some(deadline), cancellation.cloned());
     if ctx.is_cancelled() {
@@ -421,7 +428,7 @@ pub(crate) async fn sleep_or_cancel(
 mod tests {
     use super::{
         execute_lease_store_mutation, execute_lease_store_read, execute_source_read,
-        LEASE_OPERATION_TIMEOUT, SOURCE_IO_TIMEOUT,
+        invoke_store_once, LEASE_OPERATION_TIMEOUT, SOURCE_IO_TIMEOUT,
     };
     use crate::{
         change_feed::processor::lease_store::{
@@ -880,5 +887,24 @@ mod tests {
             .expect_err("sync panic must be caught");
         assert!(!sync_panic_err.is_transient());
         assert!(!sync_panic_err.is_write_not_applied());
+    }
+
+    #[tokio::test]
+    async fn invoke_store_once_short_circuits_zero_remaining_budget_before_dispatch() {
+        let clock = Clock::new_test();
+        let expired_deadline = clock.now();
+        let dispatched = Arc::new(AtomicU32::new(0));
+        let dispatched_cb = Arc::clone(&dispatched);
+
+        let err = invoke_store_once("expired_replace", &clock, expired_deadline, None, |_| {
+            dispatched_cb.fetch_add(1, Ordering::SeqCst);
+            async { Ok::<(), LeaseStoreError>(()) }
+        })
+        .await
+        .expect_err("zero remaining budget must fail without dispatching");
+
+        assert_eq!(dispatched.load(Ordering::SeqCst), 0);
+        assert!(err.is_transient());
+        assert!(err.is_write_not_applied());
     }
 }
