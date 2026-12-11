@@ -20,6 +20,8 @@ use std::ffi::{c_char, CStr};
 pub mod string;
 pub mod account_ref;
 pub mod bytes;
+#[cfg(feature = "unstable_change_feed_processor")]
+pub mod cfp;
 pub mod completion;
 pub mod container_ref;
 pub mod credential;
