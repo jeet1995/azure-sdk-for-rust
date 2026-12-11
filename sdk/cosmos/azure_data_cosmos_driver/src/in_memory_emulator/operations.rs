@@ -31,8 +31,8 @@ use super::response::{
 use super::ru_model::RequestUnitChargingModel;
 use super::session::SessionToken;
 use super::store::{
-    current_timestamp, new_etag, ContainerMetadata, EmulatorStore, PhysicalPartition,
-    StoredDocument,
+    current_timestamp, new_etag, ChangeLogEntry, ChangeLogOp, ContainerMetadata, EmulatorStore,
+    PhysicalPartition, StoredDocument,
 };
 use super::system_properties::{
     account_properties_to_json, container_to_json, database_to_json, feed_to_json,
@@ -963,6 +963,7 @@ pub(crate) async fn handle_operation(
                     source_region: region_name.to_string(),
                 };
                 logical.insert(operation.id.clone(), new_doc.clone());
+                partition.record_change_from_doc(&new_doc, ChangeLogOp::Replace, None);
                 new_doc
             };
 
@@ -1252,6 +1253,11 @@ pub(crate) async fn handle_operation(
                 // the abort leaves no LSN progress behind. Rollback runs in
                 // reverse order, so the earliest pre-image restores the final
                 // pre-transaction value.
+                partition
+                    .change_log
+                    .write()
+                    .unwrap()
+                    .retain(|entry| entry.lsn <= preimage.lsn);
                 partition.restore_counters(
                     preimage.lsn,
                     preimage.local_lsn,
@@ -3745,6 +3751,25 @@ fn collect_item_documents(
     ),
     AsyncRawResponse,
 > {
+    collect_item_documents_inner(store, region_name, parsed, false, start)
+}
+
+fn collect_item_documents_inner(
+    store: &Arc<EmulatorStore>,
+    region_name: &str,
+    parsed: &ParsedRequest,
+    full_fidelity: bool,
+    start: Instant,
+) -> Result<
+    (
+        String,
+        Vec<DocumentFeedItem>,
+        String,
+        FeedResponseHeaders,
+        bool,
+    ),
+    AsyncRawResponse,
+> {
     let db_id = parsed.db_id.as_deref().unwrap_or("");
     let coll_id = parsed.coll_id.as_deref().unwrap_or("");
     let region_ref = match store.region(region_name) {
@@ -3933,34 +3958,66 @@ fn collect_item_documents(
                 region_id,
                 incoming_session.as_ref(),
             ));
-            let stored = partition.documents.read().unwrap();
-            for (epk, logical) in stored.iter() {
-                if effective_scope.as_ref().is_some_and(|scope| !scope.contains(epk)) {
-                    continue;
+            if full_fidelity {
+                let log = partition.change_log.read().unwrap();
+                for entry in log.iter() {
+                    if effective_scope
+                        .as_ref()
+                        .is_some_and(|scope| !scope.contains(&entry.epk))
+                    {
+                        continue;
+                    }
+                    if requested_epk
+                        .as_ref()
+                        .is_some_and(|requested| requested != &entry.epk)
+                    {
+                        continue;
+                    }
+                    if start_epk.as_ref().is_some_and(|min| &entry.epk < min) {
+                        continue;
+                    }
+                    if end_epk.as_ref().is_some_and(|max| &entry.epk >= max) {
+                        continue;
+                    }
+                    docs.push(full_fidelity_envelope(entry));
                 }
-                if requested_epk
-                    .as_ref()
-                    .is_some_and(|requested| requested != epk)
-                {
-                    continue;
+            } else {
+                let stored = partition.documents.read().unwrap();
+                for (epk, logical) in stored.iter() {
+                    if effective_scope
+                        .as_ref()
+                        .is_some_and(|scope| !scope.contains(epk))
+                    {
+                        continue;
+                    }
+                    if requested_epk
+                        .as_ref()
+                        .is_some_and(|requested| requested != epk)
+                    {
+                        continue;
+                    }
+                    if start_epk.as_ref().is_some_and(|min| epk < min) {
+                        continue;
+                    }
+                    if end_epk.as_ref().is_some_and(|max| epk >= max) {
+                        continue;
+                    }
+                    docs.extend(logical.iter().map(|(id, doc)| DocumentFeedItem {
+                        body: doc.body.clone(),
+                        cursor: DocumentFeedCursor {
+                            epk: epk.clone(),
+                            id: id.clone(),
+                        },
+                        lsn: doc.lsn,
+                    }));
                 }
-                if start_epk.as_ref().is_some_and(|min| epk < min) {
-                    continue;
-                }
-                if end_epk.as_ref().is_some_and(|max| epk >= max) {
-                    continue;
-                }
-                docs.extend(logical.iter().map(|(id, doc)| DocumentFeedItem {
-                    body: doc.body.clone(),
-                    cursor: DocumentFeedCursor {
-                        epk: epk.clone(),
-                        id: id.clone(),
-                    },
-                    lsn: doc.lsn,
-                }));
             }
         }
-        docs.sort_by(|left, right| left.cursor.cmp(&right.cursor));
+        if full_fidelity {
+            docs.sort_by(|left, right| (left.lsn, &left.cursor).cmp(&(right.lsn, &right.cursor)));
+        } else {
+            docs.sort_by(|left, right| left.cursor.cmp(&right.cursor));
+        }
         let (partition_key_range_id, internal_partition_id) = if multiple_partitions {
             (None, None)
         } else {
@@ -4001,27 +4058,23 @@ fn handle_read_feed_items(
     // start (no `If-None-Match`) or a `PointInTime` start (`If-Modified-Since`)
     // is rejected with 400. The SDK relies on the service to gate these, so
     // mirror that here.
-    if is_full_fidelity_feed(parsed.a_im.as_deref()) {
+    let full_fidelity = is_full_fidelity_feed(parsed.a_im.as_deref());
+    if full_fidelity {
         if let Some(response) = reject_unsupported_full_fidelity_start(parsed, start) {
             return response;
         }
     }
-    match collect_item_documents(store, region_name, parsed, start) {
+    match collect_item_documents_inner(store, region_name, parsed, full_fidelity, start) {
         Ok((rid, docs, token, mut headers, _)) => {
-            // Both public change-feed modes deserialize `ChangeFeedItem<T>`
-            // envelopes. The in-memory store currently retains only the latest
-            // document state, so it synthesizes one minimal `create` envelope
-            // per current document. This exercises LatestVersion pagination and
-            // continuation end-to-end while full version/delete history remains
-            // an explicit emulator limitation. Plain read-feed requests omit
+            // Full-fidelity reads already return enveloped entries from the
+            // per-partition append-only change log (`create`, `replace`,
+            // `delete`). LatestVersion structured change-feed reads wrap the
+            // latest stored document state; plain read-feed requests omit
             // `A-IM` and continue to return flat documents.
-            let full_fidelity = is_full_fidelity_feed(parsed.a_im.as_deref());
-            let structured_change_feed =
-                full_fidelity || parsed.change_feed_wire_format_version.is_some();
-            let docs = if parsed.a_im.is_some() && structured_change_feed {
-                docs.into_iter()
-                    .map(|doc| change_feed_envelope(doc, full_fidelity))
-                    .collect()
+            let docs = if full_fidelity {
+                docs
+            } else if parsed.a_im.is_some() && parsed.change_feed_wire_format_version.is_some() {
+                docs.into_iter().map(change_feed_envelope).collect()
             } else {
                 docs
             };
@@ -4095,31 +4148,53 @@ fn reject_unsupported_full_fidelity_start(
     )
 }
 
-/// Wraps a current document body in the public change-feed envelope.
+/// Wraps one full-fidelity change log entry in the Cosmos DB wire envelope
+/// (`create`, `replace`, or `delete`).
+fn full_fidelity_envelope(entry: &ChangeLogEntry) -> DocumentFeedItem {
+    let body = match (&entry.current, entry.operation) {
+        (Some(current), ChangeLogOp::Create | ChangeLogOp::Replace) => serde_json::json!({
+            "current": current,
+            "metadata": {
+                "operationType": entry.operation.as_wire_str(),
+                "lsn": entry.lsn,
+                "crts": entry.ts,
+            },
+        }),
+        (_, ChangeLogOp::Delete) | (None, _) => serde_json::json!({
+            "current": {},
+            "metadata": {
+                "operationType": ChangeLogOp::Delete.as_wire_str(),
+                "lsn": entry.lsn,
+                "crts": entry.ts,
+                "id": entry.id,
+                "partitionKey": entry.partition_key,
+            },
+        }),
+    };
+    DocumentFeedItem {
+        body,
+        cursor: DocumentFeedCursor {
+            epk: entry.epk.clone(),
+            id: entry.id.clone(),
+        },
+        lsn: entry.seq,
+    }
+}
+
+/// Wraps a current document body in the public LatestVersion change-feed envelope.
 ///
-/// `crts` is taken from the document's `_ts` when available; `lsn` and
-/// `previous` are omitted because the store does not track them. LatestVersion
-/// metadata omits `operationType`, matching the service contract. The limited
-/// full-fidelity simulation labels each retained document as a creation because
-/// the emulator does not retain historical operations.
-fn change_feed_envelope(doc: DocumentFeedItem, full_fidelity: bool) -> DocumentFeedItem {
+/// `crts` is taken from the document's `_ts` when available; LatestVersion
+/// metadata omits `operationType`, matching the service contract.
+fn change_feed_envelope(doc: DocumentFeedItem) -> DocumentFeedItem {
     let crts = doc
         .body
         .get("_ts")
         .cloned()
         .unwrap_or(serde_json::Value::Null);
-    let metadata = if full_fidelity {
-        serde_json::json!({
-            "operationType": "create",
-            "crts": crts,
-        })
-    } else {
-        serde_json::json!({ "crts": crts })
-    };
     DocumentFeedItem {
         body: serde_json::json!({
             "current": doc.body,
-            "metadata": metadata,
+            "metadata": { "crts": crts },
         }),
         cursor: doc.cursor,
         lsn: doc.lsn,
@@ -4538,6 +4613,11 @@ async fn handle_batch(
         };
         let mut results = Vec::with_capacity(operations.len());
         let mut changes: Vec<(StoredDocument, bool)> = Vec::new();
+        let mut batch_change_records: Vec<(
+            StoredDocument,
+            ChangeLogOp,
+            Option<serde_json::Value>,
+        )> = Vec::new();
 
         for (index, operation) in operations.iter().enumerate() {
             let logical = working_docs.entry(epk.clone()).or_default();
@@ -4582,6 +4662,7 @@ async fn handle_batch(
                     };
                     logical.insert(doc_id, stored.clone());
                     changes.push((stored.clone(), false));
+                    batch_change_records.push((stored, ChangeLogOp::Create, None));
                     results.push(batch_result(
                         201,
                         parsed.content_response_on_write.then_some(body),
@@ -4648,6 +4729,15 @@ async fn handle_batch(
                     };
                     logical.insert(doc_id, stored.clone());
                     changes.push((stored.clone(), false));
+                    batch_change_records.push((
+                        stored,
+                        if status == 201 {
+                            ChangeLogOp::Create
+                        } else {
+                            ChangeLogOp::Replace
+                        },
+                        None,
+                    ));
                     results.push(batch_result(
                         status,
                         parsed.content_response_on_write.then_some(body),
@@ -4703,6 +4793,7 @@ async fn handle_batch(
                     };
                     logical.insert(doc_id, stored.clone());
                     changes.push((stored.clone(), false));
+                    batch_change_records.push((stored, ChangeLogOp::Replace, None));
                     results.push(batch_result(
                         200,
                         parsed.content_response_on_write.then_some(body),
@@ -4745,6 +4836,7 @@ async fn handle_batch(
                         return Ok((results, Vec::new(), String::new(), 1.0, None, None));
                     }
                     logical.remove(id);
+                    let existing_body = existing.body;
                     let tombstone = StoredDocument {
                         body: serde_json::Value::Null,
                         id: id.clone(),
@@ -4757,6 +4849,11 @@ async fn handle_batch(
                         body_size_bytes: 0,
                         source_region: region_name.to_string(),
                     };
+                    batch_change_records.push((
+                        tombstone.clone(),
+                        ChangeLogOp::Delete,
+                        Some(existing_body),
+                    ));
                     changes.push((tombstone, true));
                     results.push(batch_result(204, None, Some(&existing.etag)));
                 }
@@ -4767,6 +4864,9 @@ async fn handle_batch(
             *docs_guard = working_docs;
             partition.advance_lsn();
             partition.advance_local_lsn();
+            for (doc, op, deleted_body) in batch_change_records {
+                partition.record_change_from_doc(&doc, op, deleted_body.as_ref());
+            }
         }
         let documents_in_partition = docs_guard
             .values()
@@ -5391,6 +5491,7 @@ async fn handle_create_locked(
                 source_region: region_name.to_string(),
             };
             logical.insert(doc_id.clone(), stored_doc.clone());
+            partition.record_change_from_doc(&stored_doc, ChangeLogOp::Create, None);
             stored_doc
         };
 
@@ -5958,6 +6059,7 @@ async fn handle_patch_locked(
                 source_region: region_name.to_string(),
             };
             logical_partition.insert(doc_id.to_string(), new_document.clone());
+            partition.record_change_from_doc(&new_document, ChangeLogOp::Replace, None);
             (new_document, charge)
         };
 
@@ -6286,6 +6388,7 @@ async fn handle_replace_locked(
                 tombstone.lsn = lsn;
                 tombstone.ts = ts;
                 tombstone.source_region = region_name.to_owned();
+                partition.record_change_from_doc(&tombstone, ChangeLogOp::Delete, Some(&current.body));
                 renamed_from = Some(tombstone);
                 logical.remove(doc_id);
             }
@@ -6302,6 +6405,15 @@ async fn handle_replace_locked(
                 source_region: region_name.to_string(),
             };
             logical.insert(body_id.clone(), new_doc.clone());
+            partition.record_change_from_doc(
+                &new_doc,
+                if renamed_from.is_some() {
+                    ChangeLogOp::Create
+                } else {
+                    ChangeLogOp::Replace
+                },
+                None,
+            );
             (new_doc, renamed_from)
         };
 
@@ -6554,6 +6666,15 @@ async fn handle_upsert_locked(
                 source_region: region_name.to_string(),
             };
             logical.insert(doc_id.clone(), new_doc.clone());
+            partition.record_change_from_doc(
+                &new_doc,
+                if status == StatusCode::Created {
+                    ChangeLogOp::Create
+                } else {
+                    ChangeLogOp::Replace
+                },
+                None,
+            );
             (new_doc, status, charge)
         };
 
@@ -6674,12 +6795,17 @@ async fn handle_delete_by_partition_key(
                 .unwrap_or_default()
                 .into_values()
                 .map(|mut document| {
-                    document.body = serde_json::Value::Null;
+                    let prev_body = std::mem::replace(&mut document.body, serde_json::Value::Null);
                     document.body_size_bytes = 0;
                     document.lsn = partition.advance_lsn();
                     partition.advance_local_lsn();
                     document.ts = current_timestamp();
                     document.source_region = region_name.to_owned();
+                    partition.record_change_from_doc(
+                        &document,
+                        ChangeLogOp::Delete,
+                        Some(&prev_body),
+                    );
                     document
                 })
                 .collect::<Vec<_>>();
@@ -6908,7 +7034,7 @@ async fn handle_delete_locked(
             partition.advance_local_lsn();
             logical.remove(doc_id);
 
-            StoredDocument {
+            let tombstone = StoredDocument {
                 body: serde_json::Value::Null,
                 id: doc_id.to_string(),
                 rid: current.rid,
@@ -6919,7 +7045,9 @@ async fn handle_delete_locked(
                 epk: current.epk,
                 body_size_bytes: 0,
                 source_region: region_name.to_string(),
-            }
+            };
+            partition.record_change_from_doc(&tombstone, ChangeLogOp::Delete, Some(&current.body));
+            tombstone
         };
 
         // Recompute the session token after the delete committed so the success

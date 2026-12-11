@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-use azure_core::http::StatusCode;
+use azure_core::http::{headers::HeaderName, StatusCode};
 use azure_data_cosmos::{
     change_feed::{
         ChangeFeedCheckpointPolicy, ChangeFeedLeaseActivity, ChangeFeedProcessor,
@@ -9,8 +9,8 @@ use azure_data_cosmos::{
         ChangeFeedProcessorState, LeaseStoreOptions,
     },
     fault_injection::FaultInjectionErrorType,
-    models::{ChangeFeedItem, ContainerProperties, TimeToLive},
-    options::ChangeFeedMode,
+    models::{ChangeFeedItem, ChangeFeedOperationType, ContainerProperties, TimeToLive},
+    options::{ChangeFeedMode, MaxItemCountHint},
     ContainerClient, CosmosError, CosmosStatus,
 };
 use cosspec::{
@@ -21,8 +21,10 @@ use cosspec::{
     ExclusiveContainer, ExclusiveDatabase, HttpTap, SpecResult,
 };
 use futures::{future, Future};
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -74,7 +76,9 @@ fn collect_ids(
     }
 }
 
-fn all_leases_idle(processor: &ChangeFeedProcessor<Item>) -> bool {
+fn all_leases_idle<T: serde::de::DeserializeOwned + Send + 'static>(
+    processor: &ChangeFeedProcessor<T>,
+) -> bool {
     let status = processor.status();
     status.owned_lease_count() > 0
         && status.buffered_batches() == 0
@@ -318,9 +322,11 @@ pub async fn recreated_source_container_before_start_uses_refreshed_rid(
     db.client()
         .create_container(ContainerProperties::new(source_name, "/pk".into()), None)
         .await?;
+    db.wait_for_container_ready(source_name).await?;
     db.client()
         .create_container(ContainerProperties::new(lease_name, "/id".into()), None)
         .await?;
+    db.wait_for_container_ready(lease_name).await?;
 
     // Obtain a ContainerClient bound to the original container RID, then recreate it.
     let stale_source_client = db.client().container_client(source_name, None).await?;
@@ -335,6 +341,7 @@ pub async fn recreated_source_container_before_start_uses_refreshed_rid(
     db.client()
         .create_container(ContainerProperties::new(source_name, "/pk".into()), None)
         .await?;
+    db.wait_for_container_ready(source_name).await?;
 
     let fresh_source_client = db.client().container_client(source_name, None).await?;
     write_items(&fresh_source_client, "fresh-p1", 3).await?;
@@ -392,9 +399,11 @@ pub async fn recreated_source_container_while_running_fails_closed(
     db.client()
         .create_container(ContainerProperties::new(source_name, "/pk".into()), None)
         .await?;
+    db.wait_for_container_ready(source_name).await?;
     db.client()
         .create_container(ContainerProperties::new(lease_name, "/id".into()), None)
         .await?;
+    db.wait_for_container_ready(lease_name).await?;
 
     let source_client = db.client().container_client(source_name, None).await?;
     let lease_client = db.client().container_client(lease_name, None).await?;
@@ -427,6 +436,7 @@ pub async fn recreated_source_container_while_running_fails_closed(
     db.client()
         .create_container(ContainerProperties::new(source_name, "/pk".into()), None)
         .await?;
+    db.wait_for_container_ready(source_name).await?;
     let recreated_client = db.client().container_client(source_name, None).await?;
     write_items(&recreated_client, "gen2", 3).await?;
 
@@ -1293,15 +1303,18 @@ pub async fn lease_container_validation_rejects_positive_ttl_and_non_id_pk(
     db.client()
         .create_container(ContainerProperties::new("cfp-val-src", "/pk".into()), None)
         .await?;
+    db.wait_for_container_ready("cfp-val-src").await?;
     db.client()
         .create_container(
             ContainerProperties::new("cfp-bad-pk-leases", "/pk".into()),
             None,
         )
         .await?;
+    db.wait_for_container_ready("cfp-bad-pk-leases").await?;
     let mut ttl_props = ContainerProperties::new("cfp-bad-ttl-leases", "/id".into());
     ttl_props.default_ttl = TimeToLive::Seconds(60);
     db.client().create_container(ttl_props, None).await?;
+    db.wait_for_container_ready("cfp-bad-ttl-leases").await?;
 
     let src = db.client().container_client("cfp-val-src", None).await?;
     let bad_pk = db
@@ -1705,6 +1718,572 @@ pub async fn status_and_monitor_stay_non_blocking_during_blocked_callback(
     assert_eq!(
         processor.status().state(),
         ChangeFeedProcessorState::Stopped
+    );
+    Ok(())
+}
+
+fn collect_latest_values(
+    latest: Arc<Mutex<BTreeMap<String, i64>>>,
+) -> impl Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<Item>>) -> HandlerFuture
+       + Send
+       + Sync
+       + 'static {
+    move |_ctx, items: Vec<ChangeFeedItem<Item>>| {
+        let latest = Arc::clone(&latest);
+        Box::pin(async move {
+            let mut guard = latest.lock().unwrap();
+            for item in items {
+                if let Some(doc) = item.current() {
+                    guard.insert(doc.id.clone(), doc.value);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Under `LatestVersion` mode, multi-PK creates and `replace_item` updates
+/// paginate cleanly across small `max_item_count` pages and deliver every
+/// item's final version with zero missing changes and zero replay of untouched
+/// Wave 1 items after a stop/restart.
+#[spec_test]
+pub async fn latest_version_delivers_all_creates_and_updates_across_pagination_and_restart(
+    #[profile(empty)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+) -> SpecResult {
+    let page_limit = MaxItemCountHint::Limit(NonZeroU32::new(2).unwrap());
+
+    // Wave 1: 6 creates across 6 distinct PKs, then 3 replace_item updates.
+    for i in 0..6 {
+        let id = format!("lv-{i}");
+        let pk = format!("pk-{i}");
+        monitored
+            .client()
+            .create_item(&pk, &id, &Item::new(&id, &pk, 1), None)
+            .await?;
+    }
+    for i in [0usize, 2, 4] {
+        let id = format!("lv-{i}");
+        let pk = format!("pk-{i}");
+        monitored
+            .client()
+            .replace_item(&pk, &id, &Item::new(&id, &pk, 2), None)
+            .await?;
+    }
+
+    let expected_wave1 = BTreeMap::from([
+        ("lv-0".to_owned(), 2),
+        ("lv-1".to_owned(), 1),
+        ("lv-2".to_owned(), 2),
+        ("lv-3".to_owned(), 1),
+        ("lv-4".to_owned(), 2),
+        ("lv-5".to_owned(), 1),
+    ]);
+
+    let wave1_seen = Arc::new(Mutex::new(BTreeMap::<String, i64>::new()));
+    let processor1 = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-lv-complete-wl",
+        "worker-lv-1",
+        ChangeFeedMode::LatestVersion,
+        collect_latest_values(Arc::clone(&wave1_seen)),
+    )
+    .with_start_from_beginning()
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_max_item_count(page_limit)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .build()?;
+
+    processor1.start().await?;
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            *wave1_seen.lock().unwrap() == expected_wave1 && all_leases_idle(&processor1)
+        })
+        .await,
+        "Wave 1 must deliver every create and update at its final version, got {:?}",
+        *wave1_seen.lock().unwrap()
+    );
+    processor1.stop().await?;
+
+    // Wave 2 (while stopped): 2 new items + replace_item updates to 2 Wave 1 items.
+    for i in [6usize, 7] {
+        let id = format!("lv-{i}");
+        let pk = format!("pk-{i}");
+        monitored
+            .client()
+            .create_item(&pk, &id, &Item::new(&id, &pk, 10), None)
+            .await?;
+    }
+    for i in [1usize, 4] {
+        let id = format!("lv-{i}");
+        let pk = format!("pk-{i}");
+        monitored
+            .client()
+            .replace_item(&pk, &id, &Item::new(&id, &pk, 3), None)
+            .await?;
+    }
+
+    let expected_wave2 = BTreeMap::from([
+        ("lv-1".to_owned(), 3),
+        ("lv-4".to_owned(), 3),
+        ("lv-6".to_owned(), 10),
+        ("lv-7".to_owned(), 10),
+    ]);
+
+    let wave2_seen = Arc::new(Mutex::new(BTreeMap::<String, i64>::new()));
+    let processor2 = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-lv-complete-wl",
+        "worker-lv-2",
+        ChangeFeedMode::LatestVersion,
+        collect_latest_values(Arc::clone(&wave2_seen)),
+    )
+    .with_start_from_beginning()
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_max_item_count(page_limit)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .build()?;
+
+    processor2.start().await?;
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            *wave2_seen.lock().unwrap() == expected_wave2 && all_leases_idle(&processor2)
+        })
+        .await,
+        "Wave 2 must deliver only new/updated items with zero replay of untouched Wave 1 items, got {:?}",
+        *wave2_seen.lock().unwrap()
+    );
+    processor2.stop().await?;
+
+    assert_eq!(*wave2_seen.lock().unwrap(), expected_wave2);
+    Ok(())
+}
+
+/// Under `LatestVersion` mode, creates and `replace_item` updates across a
+/// mid-stream physical partition split with small `max_item_count` pagination
+/// deliver every final version with zero missing changes across both children.
+#[spec_test]
+#[requires(SimpleSplitMerge)]
+pub async fn latest_version_delivers_all_creates_and_updates_across_partition_split(
+    #[profile(empty)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+) -> SpecResult {
+    assert_feed_ranges!(monitored, 1);
+    let page_limit = MaxItemCountHint::Limit(NonZeroU32::new(2).unwrap());
+
+    // Pre-split wave: 4 creates + 2 updates.
+    for i in 0..4 {
+        let id = format!("lvsp-pre-{i}");
+        let pk = format!("pk-pre-{i}");
+        monitored
+            .client()
+            .create_item(&pk, &id, &Item::new(&id, &pk, 1), None)
+            .await?;
+    }
+    for i in [0usize, 2] {
+        let id = format!("lvsp-pre-{i}");
+        let pk = format!("pk-pre-{i}");
+        monitored
+            .client()
+            .replace_item(&pk, &id, &Item::new(&id, &pk, 2), None)
+            .await?;
+    }
+
+    let expected_pre = BTreeMap::from([
+        ("lvsp-pre-0".to_owned(), 2),
+        ("lvsp-pre-1".to_owned(), 1),
+        ("lvsp-pre-2".to_owned(), 2),
+        ("lvsp-pre-3".to_owned(), 1),
+    ]);
+
+    let seen = Arc::new(Mutex::new(BTreeMap::<String, i64>::new()));
+    let processor = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-lv-split-complete-wl",
+        "worker-lv-split",
+        ChangeFeedMode::LatestVersion,
+        collect_latest_values(Arc::clone(&seen)),
+    )
+    .with_start_from_beginning()
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_max_item_count(page_limit)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .build()?;
+
+    processor.start().await?;
+    assert!(
+        wait_for(Duration::from_secs(20), || {
+            *seen.lock().unwrap() == expected_pre && all_leases_idle(&processor)
+        })
+        .await,
+        "pre-split creates and updates must all be delivered"
+    );
+
+    // Split into 2 physical partitions and write post-split creates + updates.
+    monitored.simple_partition_split().await?;
+    assert_feed_ranges!(monitored, 2);
+
+    for i in 0..8 {
+        let id = format!("lvsp-post-{i}");
+        let pk = format!("pk-post-{i}");
+        monitored
+            .client()
+            .create_item(&pk, &id, &Item::new(&id, &pk, 10), None)
+            .await?;
+    }
+    for i in [0usize, 2, 4, 6] {
+        let id = format!("lvsp-post-{i}");
+        let pk = format!("pk-post-{i}");
+        monitored
+            .client()
+            .replace_item(&pk, &id, &Item::new(&id, &pk, 20), None)
+            .await?;
+    }
+    for i in [1usize, 3] {
+        let id = format!("lvsp-pre-{i}");
+        let pk = format!("pk-pre-{i}");
+        monitored
+            .client()
+            .replace_item(&pk, &id, &Item::new(&id, &pk, 3), None)
+            .await?;
+    }
+
+    let expected_final = BTreeMap::from([
+        ("lvsp-pre-0".to_owned(), 2),
+        ("lvsp-pre-1".to_owned(), 3),
+        ("lvsp-pre-2".to_owned(), 2),
+        ("lvsp-pre-3".to_owned(), 3),
+        ("lvsp-post-0".to_owned(), 20),
+        ("lvsp-post-1".to_owned(), 10),
+        ("lvsp-post-2".to_owned(), 20),
+        ("lvsp-post-3".to_owned(), 10),
+        ("lvsp-post-4".to_owned(), 20),
+        ("lvsp-post-5".to_owned(), 10),
+        ("lvsp-post-6".to_owned(), 20),
+        ("lvsp-post-7".to_owned(), 10),
+    ]);
+
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            processor.status().owned_lease_count() == 2
+                && *seen.lock().unwrap() == expected_final
+                && all_leases_idle(&processor)
+        })
+        .await,
+        "all post-split creates and updates must reach final versions across both child leases, got {:?}",
+        *seen.lock().unwrap()
+    );
+    processor.stop().await?;
+    Ok(())
+}
+
+/// Document model tolerant of empty or minimal `current` payloads on full-fidelity
+/// delete envelopes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct AvadItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value: Option<i64>,
+}
+
+impl AvadItem {
+    fn new(id: &str, pk: &str, value: i64) -> Self {
+        Self {
+            id: Some(id.to_owned()),
+            pk: Some(pk.to_owned()),
+            value: Some(value),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AvadEvent {
+    id: String,
+    pk: String,
+    op: ChangeFeedOperationType,
+    value: Option<i64>,
+}
+
+type AvadGroupedEvents = BTreeMap<String, Vec<(ChangeFeedOperationType, String, Option<i64>)>>;
+
+fn extract_metadata_pk_string(value: &serde_json::Value) -> Option<String> {
+    if let Some(arr) = value.as_array() {
+        return arr.first().and_then(|v| v.as_str()).map(str::to_owned);
+    }
+    if let Some(obj) = value.as_object() {
+        return obj.get("pk").and_then(|v| v.as_str()).map(str::to_owned);
+    }
+    value.as_str().map(str::to_owned)
+}
+
+fn collect_avad_events(
+    events: Arc<Mutex<Vec<AvadEvent>>>,
+) -> impl Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<AvadItem>>) -> HandlerFuture
+       + Send
+       + Sync
+       + 'static {
+    move |_ctx, items: Vec<ChangeFeedItem<AvadItem>>| {
+        let events = Arc::clone(&events);
+        Box::pin(async move {
+            let mut guard = events.lock().unwrap();
+            for item in items {
+                let op = item
+                    .operation_type()
+                    .expect("AllVersionsAndDeletes item must include metadata.operationType");
+                let id = item
+                    .current()
+                    .and_then(|d| d.id.clone())
+                    .or_else(|| item.metadata().and_then(|m| m.id().map(str::to_owned)))
+                    .or_else(|| item.previous().and_then(|d| d.id.clone()))
+                    .expect("AllVersionsAndDeletes item must carry item id");
+                let pk = item
+                    .current()
+                    .and_then(|d| d.pk.clone())
+                    .or_else(|| {
+                        item.metadata()
+                            .and_then(|m| m.partition_key())
+                            .and_then(extract_metadata_pk_string)
+                    })
+                    .or_else(|| item.previous().and_then(|d| d.pk.clone()))
+                    .expect("AllVersionsAndDeletes item must carry partition key");
+                let value = if op == ChangeFeedOperationType::Delete {
+                    None
+                } else {
+                    item.current().and_then(|d| d.value)
+                };
+                guard.push(AvadEvent { id, pk, op, value });
+            }
+            Ok(())
+        })
+    }
+}
+
+fn group_avad_events(events: &[AvadEvent]) -> AvadGroupedEvents {
+    let mut grouped = AvadGroupedEvents::new();
+    for event in events {
+        grouped.entry(event.id.clone()).or_default().push((
+            event.op,
+            event.pk.clone(),
+            event.value,
+        ));
+    }
+    grouped
+}
+
+/// Under `AllVersionsAndDeletes` mode starting from `Now`, the processor emits
+/// `A-IM: Full-Fidelity Feed`, skips pre-start documents, and delivers every
+/// intermediate `Create`, `Replace` (`v1 -> v2 -> v3`), and `Delete` event in
+/// monotonic per-item order across small `max_item_count` pagination and a
+/// stop/restart with zero missing changes and zero replays.
+#[spec_test]
+#[requires(FullFidelityChangeFeed)]
+pub async fn all_versions_and_deletes_delivers_every_create_replace_and_delete_across_restart(
+    #[profile(empty)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+    tap: HttpTap,
+) -> SpecResult {
+    let page_limit = MaxItemCountHint::Limit(NonZeroU32::new(2).unwrap());
+
+    // Seed pre-start documents that StartFrom::Now must skip.
+    for i in 0..2 {
+        let id = format!("pre-{i}");
+        let pk = format!("pk-pre-{i}");
+        monitored
+            .client()
+            .create_item(&pk, &id, &AvadItem::new(&id, &pk, 0), None)
+            .await?;
+    }
+
+    let monitor = ChangeFeedProcessorMonitor::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-avad-complete-wl",
+        ChangeFeedMode::AllVersionsAndDeletes,
+    )?;
+
+    let wave1_events = Arc::new(Mutex::new(Vec::<AvadEvent>::new()));
+    let processor1 = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-avad-complete-wl",
+        "worker-avad-1",
+        ChangeFeedMode::AllVersionsAndDeletes,
+        collect_avad_events(Arc::clone(&wave1_events)),
+    )
+    .with_start_from_now()
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_max_item_count(page_limit)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .build()?;
+
+    tap.clear();
+    processor1.start().await?;
+
+    // Wait until the initial StartFrom::Now poll establishes a persisted baseline
+    // checkpoint so subsequent writes cannot race with `If-None-Match: *`.
+    let a_im_header = HeaderName::from_static("a-im");
+    let baseline_ready = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while tokio::time::Instant::now() < deadline {
+            let has_full_fidelity_header = tap.records().into_iter().any(|r| {
+                r.is("ChangeFeedItem")
+                    && r.headers.as_ref().is_some_and(|headers| {
+                        headers
+                            .get_optional_str(&a_im_header)
+                            .is_some_and(|v| v.eq_ignore_ascii_case("Full-Fidelity Feed"))
+                    })
+            });
+            if has_full_fidelity_header {
+                let states = monitor.leases().await?;
+                if !states.is_empty() && states.iter().all(|s| s.has_checkpoint()) {
+                    return Ok::<bool, Box<dyn std::error::Error + Send + Sync>>(true);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(false)
+    }
+    .await?;
+    assert!(
+        baseline_ready,
+        "AVAD processor must send A-IM: Full-Fidelity Feed and persist initial Now checkpoint"
+    );
+
+    // Wave 1: multi-PK creates + intermediate replaces (v1 -> v2 -> v3) + delete.
+    for i in 0..3 {
+        let id = format!("avad-{i}");
+        let pk = format!("pk-{i}");
+        monitored
+            .client()
+            .create_item(&pk, &id, &AvadItem::new(&id, &pk, 1), None)
+            .await?;
+        monitored
+            .client()
+            .replace_item(&pk, &id, &AvadItem::new(&id, &pk, 2), None)
+            .await?;
+        monitored
+            .client()
+            .replace_item(&pk, &id, &AvadItem::new(&id, &pk, 3), None)
+            .await?;
+    }
+    monitored
+        .client()
+        .delete_item("pk-0", "avad-0", None)
+        .await?;
+
+    assert!(
+        wait_for(Duration::from_secs(60), || {
+            wave1_events.lock().unwrap().len() >= 10 && all_leases_idle(&processor1)
+        })
+        .await,
+        "Wave 1 must deliver all 10 AVAD events (3 creates + 6 replaces + 1 delete), got {:?}",
+        *wave1_events.lock().unwrap()
+    );
+    processor1.stop().await?;
+
+    let expected_wave1 = BTreeMap::from([
+        (
+            "avad-0".to_owned(),
+            vec![
+                (ChangeFeedOperationType::Create, "pk-0".to_owned(), Some(1)),
+                (ChangeFeedOperationType::Replace, "pk-0".to_owned(), Some(2)),
+                (ChangeFeedOperationType::Replace, "pk-0".to_owned(), Some(3)),
+                (ChangeFeedOperationType::Delete, "pk-0".to_owned(), None),
+            ],
+        ),
+        (
+            "avad-1".to_owned(),
+            vec![
+                (ChangeFeedOperationType::Create, "pk-1".to_owned(), Some(1)),
+                (ChangeFeedOperationType::Replace, "pk-1".to_owned(), Some(2)),
+                (ChangeFeedOperationType::Replace, "pk-1".to_owned(), Some(3)),
+            ],
+        ),
+        (
+            "avad-2".to_owned(),
+            vec![
+                (ChangeFeedOperationType::Create, "pk-2".to_owned(), Some(1)),
+                (ChangeFeedOperationType::Replace, "pk-2".to_owned(), Some(2)),
+                (ChangeFeedOperationType::Replace, "pk-2".to_owned(), Some(3)),
+            ],
+        ),
+    ]);
+    assert_eq!(
+        group_avad_events(&wave1_events.lock().unwrap()),
+        expected_wave1,
+        "Wave 1 must deliver every create, intermediate replace, and delete in order with zero pre-start events"
+    );
+
+    // Wave 2 (while stopped): replace + delete existing item, create + replace new item.
+    monitored
+        .client()
+        .replace_item("pk-1", "avad-1", &AvadItem::new("avad-1", "pk-1", 4), None)
+        .await?;
+    monitored
+        .client()
+        .delete_item("pk-1", "avad-1", None)
+        .await?;
+    monitored
+        .client()
+        .create_item("pk-3", "avad-3", &AvadItem::new("avad-3", "pk-3", 1), None)
+        .await?;
+    monitored
+        .client()
+        .replace_item("pk-3", "avad-3", &AvadItem::new("avad-3", "pk-3", 2), None)
+        .await?;
+
+    let wave2_events = Arc::new(Mutex::new(Vec::<AvadEvent>::new()));
+    let processor2 = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-avad-complete-wl",
+        "worker-avad-2",
+        ChangeFeedMode::AllVersionsAndDeletes,
+        collect_avad_events(Arc::clone(&wave2_events)),
+    )
+    .with_start_from_now()
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_max_item_count(page_limit)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .build()?;
+
+    processor2.start().await?;
+    assert!(
+        wait_for(Duration::from_secs(60), || {
+            wave2_events.lock().unwrap().len() >= 4 && all_leases_idle(&processor2)
+        })
+        .await,
+        "Wave 2 must deliver all 4 AVAD events after restart, got {:?}",
+        *wave2_events.lock().unwrap()
+    );
+    processor2.stop().await?;
+
+    let expected_wave2 = BTreeMap::from([
+        (
+            "avad-1".to_owned(),
+            vec![
+                (ChangeFeedOperationType::Replace, "pk-1".to_owned(), Some(4)),
+                (ChangeFeedOperationType::Delete, "pk-1".to_owned(), None),
+            ],
+        ),
+        (
+            "avad-3".to_owned(),
+            vec![
+                (ChangeFeedOperationType::Create, "pk-3".to_owned(), Some(1)),
+                (ChangeFeedOperationType::Replace, "pk-3".to_owned(), Some(2)),
+            ],
+        ),
+    ]);
+    assert_eq!(
+        group_avad_events(&wave2_events.lock().unwrap()),
+        expected_wave2,
+        "Wave 2 after restart must deliver every new create, replace, and delete with zero replay"
     );
     Ok(())
 }

@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     config::{LiveAccountConfig, LiveAuth, LiveConfig},
+    provision::ControlPlaneProvisioner,
     Capability, RegionMap, ServiceProfile, SpecResult,
 };
 use async_trait::async_trait;
@@ -69,7 +70,15 @@ impl Backend for LiveBackend {
     }
 
     fn capabilities(&self, profile: ServiceProfile) -> Vec<Capability> {
-        profile.capabilities().to_vec()
+        let mut capabilities = profile.capabilities().to_vec();
+        if self
+            .accounts
+            .get(&profile)
+            .is_some_and(|account| account.full_fidelity_change_feed)
+        {
+            capabilities.push(Capability::FullFidelityChangeFeed);
+        }
+        capabilities
     }
 
     async fn open_account(&self, profile: ServiceProfile) -> SpecResult<Arc<dyn BackendAccount>> {
@@ -79,14 +88,16 @@ impl Backend for LiveBackend {
             .ok_or_else(|| format!("no enabled [backends.live.profiles.{profile}] account"))?;
         let regions = RegionMap::new(profile, |alias| account.regions.get(&alias).cloned())
             .map_err(|e| format!("[backends.live.profiles.{profile}] regions: {e}"))?;
+        let preferred = regions.preferred();
         Ok(Arc::new(EndpointAccount {
             profile,
-            routing: RoutingStrategy::PreferredRegions(regions.preferred()),
+            routing: RoutingStrategy::PreferredRegions(preferred.clone()),
             regions,
             endpoint: account.endpoint.clone(),
             credential: Self::credential(&account.auth)?,
             emulator_certificates: false,
             vnext_options: None,
+            provisioner: ControlPlaneProvisioner::with_readiness_regions(preferred),
         }))
     }
 }

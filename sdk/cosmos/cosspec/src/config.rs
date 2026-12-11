@@ -311,6 +311,10 @@ pub struct LiveAccountConfig {
     /// The real region behind each of the profile's region aliases, for
     /// example `{ PrimaryReadWrite = "East US 2", SecondaryReadOnly = "West US 3" }`.
     pub regions: BTreeMap<RegionAlias, Region>,
+    /// Whether this live account supports full-fidelity (`AllVersionsAndDeletes`)
+    /// change feed reads (e.g. continuous backup enabled). Defaults to `false`.
+    #[serde(default)]
+    pub full_fidelity_change_feed: bool,
 }
 
 impl LiveAccountConfig {
@@ -599,5 +603,34 @@ mod tests {
         )
         .unwrap();
         assert!(!format!("{config:?}").contains("super-secret"));
+    }
+
+    #[test]
+    fn live_full_fidelity_capability_is_opt_in() {
+        let config = SpecConfig::parse(
+            r#"
+            [backends.inmemory]
+            enabled = false
+            [backends.live]
+            enabled = true
+            [backends.live.profiles.SingleRegion]
+            endpoint = "https://a.documents.azure.com:443/"
+            auth = { kind = "entra" }
+            regions = { PrimaryReadWrite = "East US" }
+            [backends.live.profiles.MultiWrite]
+            endpoint = "https://b.documents.azure.com:443/"
+            auth = { kind = "entra" }
+            regions = { PrimaryReadWrite = "Central US", SecondaryReadWrite = "East US 2" }
+            full_fidelity_change_feed = true
+            "#,
+        )
+        .unwrap();
+        let live = &config.backends().unwrap()[0];
+        assert!(!live
+            .capabilities(ServiceProfile::SingleRegion)
+            .contains(&crate::Capability::FullFidelityChangeFeed));
+        assert!(live
+            .capabilities(ServiceProfile::MultiWrite)
+            .contains(&crate::Capability::FullFidelityChangeFeed));
     }
 }
