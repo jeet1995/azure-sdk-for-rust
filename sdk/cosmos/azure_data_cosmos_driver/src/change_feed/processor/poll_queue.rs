@@ -610,7 +610,12 @@ pub(crate) async fn run_poller_worker(ctx: PollerContext) {
             return;
         };
 
-        if lease.lease_cancel.is_cancelled() || ctx.stop_signal.is_cancelled() {
+        if lease.lease_cancel.is_cancelled()
+            || ctx.stop_signal.is_cancelled()
+            || ctx
+                .status
+                .is_lease_expired(&lease.lease_id, ctx.config.lease_expiration_interval)
+        {
             drop(permit);
             continue;
         }
@@ -621,7 +626,12 @@ pub(crate) async fn run_poller_worker(ctx: PollerContext) {
         let poll_result = poll_lease_once(&ctx, &lease).await;
 
         // Discard late pages without Ack if ownership ended or shutdown began.
-        if lease.lease_cancel.is_cancelled() || ctx.stop_signal.is_cancelled() {
+        if lease.lease_cancel.is_cancelled()
+            || ctx.stop_signal.is_cancelled()
+            || ctx
+                .status
+                .is_lease_expired(&lease.lease_id, ctx.config.lease_expiration_interval)
+        {
             drop(permit);
             continue;
         }
@@ -823,6 +833,10 @@ async fn poll_lease_once(
     let continuation = lease.continuation.clone();
     let max_item_count = ctx.config.max_item_count;
 
+    let status = ctx.status.clone();
+    let lease_id = lease.lease_id.clone();
+    let expiration_interval = ctx.config.lease_expiration_interval;
+
     // Race source read against both processor stop_signal and per-lease cancellation.
     let read_fut = execute_source_read(&ctx.clock, Some(&lease.lease_cancel), || {
         let source = Arc::clone(&source);
@@ -830,7 +844,15 @@ async fn poll_lease_once(
         let feed_range = feed_range.clone();
         let start_from = start_from.clone();
         let continuation = continuation.clone();
+        let status = status.clone();
+        let lease_id = lease_id.clone();
         async move {
+            if status.is_lease_expired(&lease_id, expiration_interval) {
+                return Err(crate::error::CosmosError::builder()
+                    .with_status(crate::error::CosmosStatus::new(StatusCode::RequestTimeout))
+                    .with_message("source change feed poll fenced by monotonic lease expiry")
+                    .build());
+            }
             source
                 .poll_range(
                     &container,

@@ -670,6 +670,21 @@ impl StatusRegistry {
         }
     }
 
+    /// Returns `true` if `lease_token` is tracked and its monotonic lease
+    /// authority (`last_heartbeat + expiration_interval`) has already elapsed.
+    pub(crate) fn is_lease_expired(
+        &self,
+        lease_token: &str,
+        expiration_interval: Duration,
+    ) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .leases
+            .get(lease_token)
+            .and_then(|entry| entry.last_heartbeat)
+            .is_some_and(|hb| self.clock.now() >= hb + expiration_interval)
+    }
+
     pub(crate) fn record_lease_cosmos_error(
         &self,
         lease_token: &str,

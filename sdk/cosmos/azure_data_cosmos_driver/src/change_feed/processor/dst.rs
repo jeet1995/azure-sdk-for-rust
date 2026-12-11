@@ -34,8 +34,9 @@ use crate::{
             LeaseStoreError, LeaseStoreListPage, LeaseStoreRecord,
         },
         records::{
-            parse_coordination_record, ChangeFeedProcessorMode, CoordinationRecord, LeaseDocument,
-            WorkloadIdentity, INFO_RECORD_ID,
+            canonical_lease_id, format_rfc3339_utc, parse_coordination_record,
+            ChangeFeedProcessorMode, CoordinationRecord, LeaseDocument, WorkloadIdentity,
+            INFO_RECORD_ID, LOCK_RECORD_ID,
         },
         source::{ChangeFeedPage, ChangeFeedSource},
         supervisor::DriverProcessorRuntime,
@@ -45,8 +46,9 @@ use crate::{
     error::{status_codes, CosmosError, CosmosStatus},
     models::{
         partition_key_range::PartitionKeyRange, AccountReference, ActivityId, ChangeFeedStartFrom,
-        ContainerProperties, ContainerReference, EffectivePartitionKey, FeedRange,
-        MaxItemCountHint, PartitionKeyDefinition, SystemProperties,
+        ContainerProperties, ContainerReference, CosmosResponseHeaders, CosmosResponsePayload,
+        EffectivePartitionKey, FeedRange, MaxItemCountHint, PartitionKeyDefinition, ResponseBody,
+        SystemProperties,
     },
 };
 use async_trait::async_trait;
@@ -64,7 +66,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 // =============================================================================
@@ -189,6 +191,20 @@ struct SourceInner {
 struct SimulatedPartitionedSource {
     inner: Mutex<SourceInner>,
     trace: SimTrace,
+    pkranges_429_injected: AtomicUsize,
+}
+
+fn throttled_pkranges_error(retry_after_ms: u64) -> CosmosError {
+    let mut headers = CosmosResponseHeaders::default();
+    headers.retry_after_ms = Some(retry_after_ms);
+    CosmosError::builder()
+        .with_status(CosmosStatus::new(StatusCode::TooManyRequests))
+        .with_message("dst simulated transient pkranges 429")
+        .with_response_parts(CosmosResponsePayload::new(ResponseBody::NoPayload, headers))
+        .with_diagnostics(Arc::new(DiagnosticsContext::for_testing(
+            ActivityId::new_uuid(),
+        )))
+        .build()
 }
 
 impl SimulatedPartitionedSource {
@@ -219,6 +235,7 @@ impl SimulatedPartitionedSource {
                 items: Vec::new(),
             }),
             trace,
+            pkranges_429_injected: AtomicUsize::new(0),
         }
     }
 
@@ -374,7 +391,15 @@ impl BootstrapTopologySource for SimulatedPartitionedSource {
         _container: &ContainerReference,
         _force_refresh: bool,
     ) -> crate::error::Result<Vec<PartitionKeyRange>> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.faults_enabled && guard.rng.chance(1, 5) {
+            let retry_ms = 25 + (guard.rng.gen_range(75) as u64);
+            self.pkranges_429_injected.fetch_add(1, Ordering::SeqCst);
+            self.trace.record(format!(
+                "source.bootstrap_pkranges: 429 retry_after={retry_ms}ms"
+            ));
+            return Err(throttled_pkranges_error(retry_ms));
+        }
         Ok(guard
             .partitions
             .iter()
@@ -513,12 +538,23 @@ impl ChangeFeedSource for SimulatedPartitionedSource {
         let (min, max) = range_to_grid(feed_range);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Inject transient 429/503 range-refresh errors to exercise Stage 1 retries (E-REC-03).
-        if guard.faults_enabled && guard.rng.chance(1, 5) {
-            return Err(CosmosError::builder()
-                .with_status(CosmosStatus::new(StatusCode::ServiceUnavailable))
-                .with_message("dst simulated transient pkranges 503")
-                .build());
+        // Inject transient 429 + Retry-After and 503 range-refresh errors to
+        // exercise Stage 1 retries (E-REC-03).
+        if guard.faults_enabled {
+            let roll = guard.rng.gen_range(10);
+            if roll == 0 {
+                let retry_ms = 25 + (guard.rng.gen_range(75) as u64);
+                self.pkranges_429_injected.fetch_add(1, Ordering::SeqCst);
+                self.trace
+                    .record(format!("source.pkranges: 429 retry_after={retry_ms}ms"));
+                return Err(throttled_pkranges_error(retry_ms));
+            }
+            if roll == 1 {
+                return Err(CosmosError::builder()
+                    .with_status(CosmosStatus::new(StatusCode::ServiceUnavailable))
+                    .with_message("dst simulated transient pkranges 503")
+                    .build());
+            }
         }
 
         let clipped: Vec<FeedRange> = guard
@@ -528,6 +564,83 @@ impl ChangeFeedSource for SimulatedPartitionedSource {
             .map(|p| grid_range(p.min.max(min), p.max.min(max)))
             .collect();
         Ok(clipped)
+    }
+}
+
+/// Per-worker source wrapper that enforces Invariant 3 expiry fencing on every
+/// source poll dispatched by `worker_name`: no poll may start at or after
+/// `last_heartbeat_monotonic + lease_expiration_interval`.
+struct WorkerScopedSource {
+    worker_name: String,
+    workload_key: String,
+    clock: Clock,
+    source: Arc<SimulatedPartitionedSource>,
+    store: Arc<FaultInjectingLeaseStore>,
+}
+
+#[async_trait]
+impl BootstrapTopologySource for WorkerScopedSource {
+    async fn refresh_container(
+        &self,
+        container: &ContainerReference,
+    ) -> crate::error::Result<ContainerReference> {
+        self.source.refresh_container(container).await
+    }
+
+    async fn resolve_account_id(&self) -> crate::error::Result<String> {
+        self.source.resolve_account_id().await
+    }
+
+    async fn resolve_partition_key_ranges(
+        &self,
+        container: &ContainerReference,
+        force_refresh: bool,
+    ) -> crate::error::Result<Vec<PartitionKeyRange>> {
+        self.source
+            .resolve_partition_key_ranges(container, force_refresh)
+            .await
+    }
+}
+
+#[async_trait]
+impl ChangeFeedSource for WorkerScopedSource {
+    async fn poll_range(
+        &self,
+        container: &ContainerReference,
+        feed_range: &FeedRange,
+        mode: ChangeFeedProcessorMode,
+        start_from: &ChangeFeedStartFrom,
+        continuation: Option<&str>,
+        max_item_count: MaxItemCountHint,
+    ) -> crate::error::Result<ChangeFeedPage> {
+        let lease_id = canonical_lease_id(feed_range);
+        self.store.verify_poll_not_expired(
+            &self.workload_key,
+            &self.worker_name,
+            &lease_id,
+            self.clock.now(),
+        );
+        self.source
+            .poll_range(
+                container,
+                feed_range,
+                mode,
+                start_from,
+                continuation,
+                max_item_count,
+            )
+            .await
+    }
+
+    async fn resolve_overlapping_online_ranges(
+        &self,
+        container: &ContainerReference,
+        feed_range: &FeedRange,
+        force_refresh: bool,
+    ) -> crate::error::Result<Vec<FeedRange>> {
+        self.source
+            .resolve_overlapping_online_ranges(container, feed_range, force_refresh)
+            .await
     }
 }
 
@@ -552,8 +665,12 @@ struct StoreInner {
     durable_epk_lsn: [u64; 256],
     /// Highest durably persisted continuation LSN per lease ID.
     durable_lease_lsn: HashMap<String, u64>,
-    /// Monotonic invariant violation captured inside store hooks so assertions fail
-    /// loudly with the exact seed + trace even across background tasks.
+    /// Last monotonic heartbeat instant observed per `(workload_key, worker_name, lease_id)`
+    /// for Invariant 3 expiry-fencing verification (no poll or commit at/after
+    /// `last_heartbeat_monotonic + lease_expiration_interval`).
+    worker_last_hb: HashMap<(String, String, String), Instant>,
+    /// Monotonic/coverage/fencing invariant violation captured inside store hooks so
+    /// assertions fail loudly with the exact seed + trace even across background tasks.
     violation: Option<String>,
 }
 
@@ -561,10 +678,14 @@ struct FaultInjectingLeaseStore {
     clock: Clock,
     identity: WorkloadIdentity,
     feed_mode: ChangeFeedProcessorMode,
+    lease_expiration_interval: Duration,
     inner: Mutex<StoreInner>,
     trace: SimTrace,
     panics_injected: AtomicUsize,
     unknown_committed_injected: AtomicUsize,
+    peer_412_injected: AtomicUsize,
+    peer_404_injected: AtomicUsize,
+    checkpoints_committed: AtomicUsize,
 }
 
 impl FaultInjectingLeaseStore {
@@ -573,12 +694,14 @@ impl FaultInjectingLeaseStore {
         clock: Clock,
         identity: WorkloadIdentity,
         feed_mode: ChangeFeedProcessorMode,
+        lease_expiration_interval: Duration,
         trace: SimTrace,
     ) -> Self {
         Self {
             clock,
             identity,
             feed_mode,
+            lease_expiration_interval,
             inner: Mutex::new(StoreInner {
                 rng: SplitMix64::new(seed ^ 0x5708_EA02),
                 faults_enabled: true,
@@ -586,12 +709,225 @@ impl FaultInjectingLeaseStore {
                 next_etag: 1,
                 durable_epk_lsn: [0; 256],
                 durable_lease_lsn: HashMap::new(),
+                worker_last_hb: HashMap::new(),
                 violation: None,
             }),
             trace,
             panics_injected: AtomicUsize::new(0),
             unknown_committed_injected: AtomicUsize::new(0),
+            peer_412_injected: AtomicUsize::new(0),
+            peer_404_injected: AtomicUsize::new(0),
+            checkpoints_committed: AtomicUsize::new(0),
         }
+    }
+
+    /// Synchronously verifies Invariant 1 (Coverage Safety) inside storage
+    /// mutations (`.info` create and lease delete) so any transient coverage gap
+    /// is caught immediately rather than only between poll ticks.
+    fn check_coverage_locked(&self, guard: &mut StoreInner, workload_key: &str, trigger: &str) {
+        if !guard
+            .records
+            .contains_key(&(workload_key.to_owned(), INFO_RECORD_ID.to_owned()))
+        {
+            return;
+        }
+        let mut ranges = Vec::new();
+        let mut ids = Vec::new();
+        for ((wk, id), rec) in &guard.records {
+            if wk != workload_key {
+                continue;
+            }
+            let raw = LeaseStoreRecord {
+                id: id.clone(),
+                payload: rec.payload.clone(),
+                concurrency_token: rec.etag.clone(),
+            };
+            if let Ok(CoordinationRecord::Lease(doc)) =
+                parse_coordination_record(&raw, &self.identity, self.feed_mode)
+            {
+                ids.push(doc.id);
+                ranges.push(doc.feed_range);
+            }
+        }
+        if !union_covers_full_keyspace(&ranges) && guard.violation.is_none() {
+            guard.violation = Some(format!(
+                "INVARIANT 1 VIOLATION (Coverage Safety) synchronously on {trigger}: leases {ids:?} do not cover [\"\", \"FF\")"
+            ));
+        }
+    }
+
+    /// Verifies Invariant 3 expiry fencing on every source poll dispatched by
+    /// `worker_name`: no poll may start at or after `last_hb + lease_expiration_interval`.
+    fn verify_poll_not_expired(
+        &self,
+        workload_key: &str,
+        worker_name: &str,
+        lease_id: &str,
+        now: Instant,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&last_hb) = guard.worker_last_hb.get(&(
+            workload_key.to_owned(),
+            worker_name.to_owned(),
+            lease_id.to_owned(),
+        )) {
+            if now >= last_hb + self.lease_expiration_interval && guard.violation.is_none() {
+                guard.violation = Some(format!(
+                    "INVARIANT 3 VIOLATION (Expiry Fencing): worker '{worker_name}' polled lease '{lease_id}' at {:?} >= expiry {:?}",
+                    now.saturating_duration_since(last_hb),
+                    self.lease_expiration_interval
+                ));
+            }
+        }
+    }
+
+    /// Injects a realistic peer `412` takeover/renewal on one owned lease
+    /// (preserving `feed_range` and `continuation_token` so Invariants 1 & 2 hold).
+    fn inject_peer_412(&self, workload_key: &str, rng: &mut SplitMix64) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let candidates: Vec<(String, LeaseDocument)> = guard
+            .records
+            .iter()
+            .filter(|((wk, id), _)| {
+                wk == workload_key && id != INFO_RECORD_ID && id != LOCK_RECORD_ID
+            })
+            .filter_map(|((_, id), rec)| {
+                let raw = LeaseStoreRecord {
+                    id: id.clone(),
+                    payload: rec.payload.clone(),
+                    concurrency_token: rec.etag.clone(),
+                };
+                match parse_coordination_record(&raw, &self.identity, self.feed_mode) {
+                    Ok(CoordinationRecord::Lease(doc))
+                        if doc.owner.as_deref().is_some_and(|o| o != "dst-peer-worker") =>
+                    {
+                        Some((id.clone(), doc))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        let (id, mut doc) = candidates[rng.gen_range(candidates.len())].clone();
+        doc.owner = Some("dst-peer-worker".to_owned());
+        doc.last_heartbeat_at = Some(format_rfc3339_utc(self.clock.utc_now()));
+        let Ok(payload) = CoordinationRecord::Lease(doc).to_json_bytes() else {
+            return false;
+        };
+        let etag = format!("e{}", guard.next_etag);
+        guard.next_etag += 1;
+        guard.records.insert(
+            (workload_key.to_owned(), id.clone()),
+            StoredRecord { payload, etag },
+        );
+        self.peer_412_injected.fetch_add(1, Ordering::SeqCst);
+        self.trace
+            .record(format!("peer.412: stole lease '{id}' as dst-peer-worker"));
+        true
+    }
+
+    /// Injects a realistic peer `404` mutation by splitting one owned lease into
+    /// two children (inheriting its continuation token) and deleting the parent,
+    /// preserving Invariant 1 & Invariant 2 synchronously at every step.
+    fn inject_peer_404(&self, workload_key: &str, rng: &mut SplitMix64) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard
+            .records
+            .contains_key(&(workload_key.to_owned(), INFO_RECORD_ID.to_owned()))
+        {
+            return false;
+        }
+        let all_leases: Vec<(String, LeaseDocument)> = guard
+            .records
+            .iter()
+            .filter(|((wk, id), _)| {
+                wk == workload_key && id != INFO_RECORD_ID && id != LOCK_RECORD_ID
+            })
+            .filter_map(|((_, id), rec)| {
+                let raw = LeaseStoreRecord {
+                    id: id.clone(),
+                    payload: rec.payload.clone(),
+                    concurrency_token: rec.etag.clone(),
+                };
+                match parse_coordination_record(&raw, &self.identity, self.feed_mode) {
+                    Ok(CoordinationRecord::Lease(doc)) => Some((id.clone(), doc)),
+                    _ => None,
+                }
+            })
+            .collect();
+        // Only split a non-overlapping leaf lease (never an already-superseded split
+        // parent whose existing children may already have advanced past the parent).
+        let candidates: Vec<(String, LeaseDocument, u16, u16)> = all_leases
+            .iter()
+            .filter(|(id, doc)| {
+                doc.owner.is_some()
+                    && !all_leases.iter().any(|(other_id, other_doc)| {
+                        other_id != id && other_doc.feed_range.overlaps(&doc.feed_range)
+                    })
+            })
+            .filter_map(|(id, doc)| {
+                let (min, max) = range_to_grid(&doc.feed_range);
+                let mid = min + (max - min) / 2;
+                if (max - min) >= 8 && mid != 255 {
+                    Some((id.clone(), doc.clone(), min, max))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        let (parent_id, parent_doc, min, max) = candidates[rng.gen_range(candidates.len())].clone();
+        let mid = min + (max - min) / 2;
+        let left_range = grid_range(min, mid);
+        let right_range = grid_range(mid, max);
+        let left_id = canonical_lease_id(&left_range);
+        let right_id = canonical_lease_id(&right_range);
+        if guard
+            .records
+            .contains_key(&(workload_key.to_owned(), left_id.clone()))
+            || guard
+                .records
+                .contains_key(&(workload_key.to_owned(), right_id.clone()))
+        {
+            return false;
+        }
+
+        for (child_id, child_range) in [(&left_id, left_range), (&right_id, right_range)] {
+            let child_doc = LeaseDocument {
+                id: child_id.clone(),
+                workload_identity: parent_doc.workload_identity.clone(),
+                feed_mode: parent_doc.feed_mode,
+                feed_range: child_range,
+                owner: None,
+                continuation_token: parent_doc.continuation_token.clone(),
+                last_heartbeat_at: None,
+                processed_at: parent_doc.processed_at.clone(),
+            };
+            let Ok(payload) = CoordinationRecord::Lease(child_doc).to_json_bytes() else {
+                return false;
+            };
+            let etag = format!("e{}", guard.next_etag);
+            guard.next_etag += 1;
+            self.verify_and_record_durable_progress(&mut guard, child_id, &etag, &payload, true);
+            guard.records.insert(
+                (workload_key.to_owned(), child_id.clone()),
+                StoredRecord { payload, etag },
+            );
+        }
+
+        guard
+            .records
+            .remove(&(workload_key.to_owned(), parent_id.clone()));
+        self.check_coverage_locked(&mut guard, workload_key, &format!("peer_404({parent_id})"));
+        self.peer_404_injected.fetch_add(1, Ordering::SeqCst);
+        self.trace.record(format!(
+            "peer.404: split-deleted lease '{parent_id}' -> '{left_id}', '{right_id}'"
+        ));
+        true
     }
 
     fn set_faults_enabled(&self, enabled: bool) {
@@ -869,6 +1205,9 @@ impl ChangeFeedLeaseStore for FaultInjectingLeaseStore {
                     etag: etag.clone(),
                 },
             );
+            if id == INFO_RECORD_ID {
+                self.check_coverage_locked(&mut guard, workload_key, "create(.info)");
+            }
             etag
         };
         if let Some(err) = self.maybe_post_commit_unknown("create") {
@@ -885,6 +1224,7 @@ impl ChangeFeedLeaseStore for FaultInjectingLeaseStore {
         expected_concurrency_token: &str,
         payload: &[u8],
     ) -> Result<ConditionalOutcome<String>, LeaseStoreError> {
+        let dispatch_at = self.clock.now();
         self.maybe_inject_jitter().await;
         if let Some(err) = self.maybe_pre_mutation_fault("replace") {
             return Err(err);
@@ -892,7 +1232,7 @@ impl ChangeFeedLeaseStore for FaultInjectingLeaseStore {
         let new_etag = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let key = (workload_key.to_owned(), id.to_owned());
-            let Some(existing) = guard.records.get(&key) else {
+            let Some(existing) = guard.records.get(&key).cloned() else {
                 return Ok(ConditionalOutcome::NotFound);
             };
             if existing.etag != expected_concurrency_token {
@@ -900,6 +1240,81 @@ impl ChangeFeedLeaseStore for FaultInjectingLeaseStore {
             }
             let etag = format!("e{}", guard.next_etag);
             guard.next_etag += 1;
+
+            let old_parsed = parse_coordination_record(
+                &LeaseStoreRecord {
+                    id: id.to_owned(),
+                    payload: existing.payload.clone(),
+                    concurrency_token: existing.etag.clone(),
+                },
+                &self.identity,
+                self.feed_mode,
+            )
+            .ok();
+            let new_parsed = parse_coordination_record(
+                &LeaseStoreRecord {
+                    id: id.to_owned(),
+                    payload: payload.to_vec(),
+                    concurrency_token: etag.clone(),
+                },
+                &self.identity,
+                self.feed_mode,
+            )
+            .ok();
+
+            if let (
+                Some(CoordinationRecord::Lease(old_doc)),
+                Some(CoordinationRecord::Lease(new_doc)),
+            ) = (old_parsed, new_parsed)
+            {
+                let continuation_changed = old_doc.continuation_token != new_doc.continuation_token;
+                if continuation_changed {
+                    self.checkpoints_committed.fetch_add(1, Ordering::SeqCst);
+                }
+                // Expiry fencing: a continuation-advancing checkpoint commit (or same-owner
+                // release) must never be dispatched at or after last_hb + lease_expiration_interval.
+                if let Some(owner) = old_doc.owner.as_deref() {
+                    let is_same_owner_checkpoint =
+                        new_doc.owner.as_deref() == Some(owner) && continuation_changed;
+                    let is_release = new_doc.owner.is_none();
+                    if is_same_owner_checkpoint || is_release {
+                        if let Some(&last_hb) = guard.worker_last_hb.get(&(
+                            workload_key.to_owned(),
+                            owner.to_owned(),
+                            id.to_owned(),
+                        )) {
+                            if dispatch_at >= last_hb + self.lease_expiration_interval
+                                && guard.violation.is_none()
+                            {
+                                guard.violation = Some(format!(
+                                    "INVARIANT 3 VIOLATION (Expiry Fencing): worker '{owner}' dispatched replace (checkpoint={is_same_owner_checkpoint}, release={is_release}) on lease '{id}' at {:?} >= expiry {:?}",
+                                    dispatch_at.saturating_duration_since(last_hb),
+                                    self.lease_expiration_interval
+                                ));
+                            }
+                        }
+                    }
+                }
+                let commit_now = self.clock.now();
+                match new_doc.owner {
+                    Some(new_owner) => {
+                        guard.worker_last_hb.insert(
+                            (workload_key.to_owned(), new_owner, id.to_owned()),
+                            commit_now,
+                        );
+                    }
+                    None => {
+                        if let Some(old_owner) = old_doc.owner {
+                            guard.worker_last_hb.remove(&(
+                                workload_key.to_owned(),
+                                old_owner,
+                                id.to_owned(),
+                            ));
+                        }
+                    }
+                }
+            }
+
             self.verify_and_record_durable_progress(&mut guard, id, &etag, payload, false);
             guard.records.insert(
                 key,
@@ -930,13 +1345,31 @@ impl ChangeFeedLeaseStore for FaultInjectingLeaseStore {
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let key = (workload_key.to_owned(), id.to_owned());
-            let Some(existing) = guard.records.get(&key) else {
+            let Some(existing) = guard.records.get(&key).cloned() else {
                 return Ok(ConditionalOutcome::NotFound);
             };
             if existing.etag != expected_concurrency_token {
                 return Ok(ConditionalOutcome::ConcurrencyMismatch);
             }
+            if let Ok(CoordinationRecord::Lease(old_doc)) = parse_coordination_record(
+                &LeaseStoreRecord {
+                    id: id.to_owned(),
+                    payload: existing.payload.clone(),
+                    concurrency_token: existing.etag.clone(),
+                },
+                &self.identity,
+                self.feed_mode,
+            ) {
+                if let Some(owner) = old_doc.owner {
+                    guard
+                        .worker_last_hb
+                        .remove(&(workload_key.to_owned(), owner, id.to_owned()));
+                }
+            }
             guard.records.remove(&key);
+            if id != LOCK_RECORD_ID && id != INFO_RECORD_ID {
+                self.check_coverage_locked(&mut guard, workload_key, &format!("delete({id})"));
+            }
         }
         if let Some(err) = self.maybe_post_commit_unknown("delete") {
             return Err(err);
@@ -949,15 +1382,45 @@ impl ChangeFeedLeaseStore for FaultInjectingLeaseStore {
 // 4. Continuous 4-Invariant Oracle
 // =============================================================================
 
+/// Returns `true` iff `leases` form an exact, pairwise-disjoint tiling of
+/// `["", "FF")` with zero gaps and zero overlaps.
+fn ranges_are_exact_disjoint_tiling(leases: &[LeaseDocument]) -> bool {
+    if leases.is_empty() {
+        return false;
+    }
+    let mut intervals: Vec<(u16, u16)> = leases
+        .iter()
+        .map(|l| range_to_grid(&l.feed_range))
+        .collect();
+    intervals.sort_unstable();
+    intervals[0].0 == 0
+        && intervals.last().is_some_and(|&(_, max)| max == 256)
+        && intervals.iter().all(|&(min, max)| min < max)
+        && intervals.windows(2).all(|w| w[0].1 == w[1].0)
+}
+
 fn assert_continuous_invariants(
     seed: u64,
     workload_key: &str,
     store: &FaultInjectingLeaseStore,
     in_flight_callbacks: &Mutex<HashSet<String>>,
+    host_violation: &Mutex<Option<String>>,
     trace: &SimTrace,
 ) {
-    // Invariant 2 (Monotonic Progress Safety) violations flagged inside store hooks.
+    // Invariant 1/2/3 violations flagged synchronously inside store or source hooks.
     if let Some(violation) = store.take_violation() {
+        panic!(
+            "DST seed {seed} failed!\n{violation}\nReplay with: CFP_SIM_SEED={seed}\nTrace:\n  {}",
+            trace.dump()
+        );
+    }
+
+    // Invariant 3 violations flagged from concurrent host callback tasks.
+    if let Some(violation) = host_violation
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
         panic!(
             "DST seed {seed} failed!\n{violation}\nReplay with: CFP_SIM_SEED={seed}\nTrace:\n  {}",
             trace.dump()
@@ -990,6 +1453,9 @@ fn assert_continuous_invariants(
 // 5. Seeded Simulation Driver, Regression Corpus, & 100-Seed Batch
 // =============================================================================
 
+const DST_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(4);
+const DST_LEASE_EXPIRATION_INTERVAL: Duration = Duration::from_secs(14);
+
 #[derive(Clone, Debug)]
 struct SeedOptions {
     seed: u64,
@@ -997,6 +1463,34 @@ struct SeedOptions {
     force_restart: bool,
     force_split_and_merge: bool,
     force_slow_callback: bool,
+    force_mid_bootstrap_cancel: bool,
+}
+
+#[derive(Default, Debug)]
+struct SimulationStats {
+    batches_acked: u64,
+    slow_callback_completed: bool,
+    panics_injected: usize,
+    unknown_committed_injected: usize,
+    pkranges_429_injected: usize,
+    peer_412_injected: usize,
+    peer_404_injected: usize,
+    decode_failures_injected: usize,
+    checkpoints_committed: usize,
+}
+
+impl SimulationStats {
+    fn accumulate(&mut self, other: &SimulationStats) {
+        self.batches_acked += other.batches_acked;
+        self.slow_callback_completed |= other.slow_callback_completed;
+        self.panics_injected += other.panics_injected;
+        self.unknown_committed_injected += other.unknown_committed_injected;
+        self.pkranges_429_injected += other.pkranges_429_injected;
+        self.peer_412_injected += other.peer_412_injected;
+        self.peer_404_injected += other.peer_404_injected;
+        self.decode_failures_injected += other.decode_failures_injected;
+        self.checkpoints_committed += other.checkpoints_committed;
+    }
 }
 
 fn test_container() -> ContainerReference {
@@ -1011,20 +1505,23 @@ fn test_container() -> ContainerReference {
     ContainerReference::new(account, "db", "db-rid", "dst-items", "coll-rid", &props)
 }
 
-fn build_dst_config(
+fn build_dst_config_for_worker(
+    worker_name: &str,
     rng: &mut SplitMix64,
     opts: &SeedOptions,
     reverify_on_restart: bool,
 ) -> ChangeFeedProcessorConfig {
     let mut cfg = ChangeFeedProcessorConfig::new(
         "dst-workload",
-        "dst-worker-1",
+        worker_name,
         ChangeFeedProcessorMode::LatestVersion,
     );
     cfg.start_from = ChangeFeedStartFrom::Beginning;
     cfg.checkpoint_policy = if opts.deferred {
+        // Short Deferred max_interval (3..=5s) so periodic Deferred flushes
+        // execute repeatedly during active Phase 1 chaos faults.
         ChangeFeedCheckpointPolicy::Deferred {
-            max_interval: Duration::from_secs(30),
+            max_interval: Duration::from_secs(3 + (rng.gen_range(3) as u64)),
         }
     } else {
         ChangeFeedCheckpointPolicy::Eager
@@ -1032,11 +1529,22 @@ fn build_dst_config(
     cfg.max_item_count =
         MaxItemCountHint::Limit(NonZeroU32::new(2 + (rng.gen_range(4) as u32)).unwrap());
     cfg.feed_poll_delay = Duration::from_millis(500);
-    cfg.lease_renew_interval = Duration::from_secs(5);
-    cfg.lease_expiration_interval = Duration::from_secs(20);
+    cfg.lease_renew_interval = DST_LEASE_RENEW_INTERVAL;
+    cfg.lease_expiration_interval = DST_LEASE_EXPIRATION_INTERVAL;
     cfg.lease_verification_enabled_on_restart = reverify_on_restart;
     cfg.poller_count = 1 + rng.gen_range(4);
     cfg
+}
+
+async fn yield_sim_step() {
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    if tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }
 
 /// Polls a future to completion while advancing `FakeClock` in bounded virtual
@@ -1051,6 +1559,8 @@ async fn drive_with_clock<F, T>(
 where
     F: std::future::Future<Output = T>,
 {
+    let is_mt = tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::MultiThread;
     pin_mut!(fut);
     for _ in 0..max_ticks {
         for _ in 0..8 {
@@ -1061,12 +1571,220 @@ where
                 Either::Right(((), _)) => {}
             }
         }
+        if is_mt {
+            let pace = tokio::time::sleep(Duration::from_millis(1));
+            pin_mut!(pace);
+            match future::select(&mut fut, pace).await {
+                Either::Left((val, _)) => return Some(val),
+                Either::Right(((), _)) => {}
+            }
+        }
         clock.advance(tick_duration);
     }
     None
 }
 
-async fn run_simulation_seed(opts: SeedOptions) {
+/// Starts `runtime` under active fault injection using virtual clock ticks.
+///
+/// Retries bounded `Err` results caused by injected lease-store panics or
+/// ambiguous `Unknown` mutations, but FAILS LOUDLY if `start()` ever hangs /
+/// times out instead of silencing faults.
+async fn start_runtime_with_clock(
+    runtime: &DriverProcessorRuntime,
+    clock: &Clock,
+    trace: &SimTrace,
+    seed: u64,
+    label: &str,
+) {
+    let mut last_err = None;
+    for attempt in 0..16 {
+        // 400 * 250ms = 100s virtual budget (> 60s orphaned .lock takeover + retries).
+        match drive_with_clock(runtime.start(), clock, Duration::from_millis(250), 400).await {
+            Some(Ok(())) => return,
+            Some(Err(err)) => {
+                trace.record(format!(
+                    "chaos: {label} start attempt {attempt} failed with injected fault: {err}"
+                ));
+                last_err = Some(err);
+                let stop_res =
+                    drive_with_clock(runtime.stop(), clock, Duration::from_millis(250), 200).await;
+                assert!(
+                    stop_res.is_some(),
+                    "DST seed {seed} ({label}) stop() timed out after failed start!\nReplay with: CFP_SIM_SEED={seed}\nTrace:\n  {}",
+                    trace.dump()
+                );
+                clock.advance(Duration::from_secs(1));
+            }
+            None => {
+                panic!(
+                    "DST seed {seed} ({label}) start() TIMED OUT / HUNG on attempt {attempt} (never silencing faults)!\nReplay with: CFP_SIM_SEED={seed}\nTrace:\n  {}",
+                    trace.dump()
+                );
+            }
+        }
+    }
+    panic!(
+        "DST seed {seed} ({label}) failed to start after 16 faulted attempts (last_err={last_err:?})!\nReplay with: CFP_SIM_SEED={seed}\nTrace:\n  {}",
+        trace.dump()
+    );
+}
+
+struct HostConsumerParams {
+    runtime: Arc<DriverProcessorRuntime>,
+    delivered: Arc<Mutex<BTreeSet<u64>>>,
+    acked_set: Arc<Mutex<BTreeSet<u64>>>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    host_violation: Arc<Mutex<Option<String>>>,
+    clock: Clock,
+    trace: SimTrace,
+    seed: u64,
+    force_slow: bool,
+    slow_started: Arc<AtomicBool>,
+    slow_completed: Arc<AtomicBool>,
+    batches_acked: Arc<AtomicU64>,
+    decode_failures_injected: Arc<AtomicUsize>,
+    faults_active: Arc<AtomicBool>,
+}
+
+/// Spawns a host consumer that dispatches each pulled batch into its own
+/// concurrent task so `in_flight_callbacks` non-vacuously catches any duplicate
+/// per-lease callback overlapping in flight (Invariant 3).
+fn spawn_host_consumer(params: HostConsumerParams) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut host_rng = SplitMix64::new(params.seed ^ 0x4057_C0DE);
+        let mut batch_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+        while let Some(batch) = params.runtime.next_batch().await {
+            // Reap already-finished batch tasks so the handle vector stays bounded.
+            batch_tasks.retain(|h| !h.is_finished());
+
+            let chaos_on = params.faults_active.load(Ordering::SeqCst);
+            let do_slow =
+                chaos_on && params.force_slow && !params.slow_started.swap(true, Ordering::SeqCst);
+            let do_decode_fail = !do_slow && chaos_on && host_rng.chance(1, 14);
+            let do_handler_err = !do_slow && !do_decode_fail && chaos_on && host_rng.chance(1, 10);
+
+            let delivered = Arc::clone(&params.delivered);
+            let acked_set = Arc::clone(&params.acked_set);
+            let in_flight = Arc::clone(&params.in_flight);
+            let host_violation = Arc::clone(&params.host_violation);
+            let host_clock = params.clock.clone();
+            let host_trace = params.trace.clone();
+            let slow_completed = Arc::clone(&params.slow_completed);
+            let acked = Arc::clone(&params.batches_acked);
+            let decode_failures = Arc::clone(&params.decode_failures_injected);
+            let faults_active = Arc::clone(&params.faults_active);
+            let host_seed = params.seed;
+
+            let task = tokio::spawn(async move {
+                let lease_id = batch.lease_token.clone();
+
+                // Invariant 3 (non-vacuous): NO lease may ever have 2 concurrent
+                // callbacks in flight at the same instant!
+                let inserted = {
+                    let mut active = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    active.insert(lease_id.clone())
+                };
+                if !inserted {
+                    let mut v = host_violation.lock().unwrap_or_else(|e| e.into_inner());
+                    if v.is_none() {
+                        *v = Some(format!(
+                            "INVARIANT 3 VIOLATION (Single-Owner): concurrent callbacks in flight on lease '{lease_id}'!"
+                        ));
+                    }
+                    panic!(
+                        "DST seed {host_seed} failed INVARIANT 3 (Single-Owner): concurrent callbacks on lease '{lease_id}'!"
+                    );
+                }
+
+                // Read diagnostics & items so production fields are genuinely exercised.
+                let _diag_activity = batch.diagnostics.activity_id().to_string();
+
+                if do_decode_fail {
+                    decode_failures.fetch_add(1, Ordering::SeqCst);
+                    host_trace.record(format!("host.decode_fail({lease_id})"));
+                    in_flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&lease_id);
+                    batch.ack_handle.abandon_with_failure(
+                        "decode_item",
+                        None,
+                        None,
+                        Some(_diag_activity),
+                        false,
+                        "dst simulated malformed JSON item".to_owned(),
+                    );
+                    return;
+                }
+
+                let mut parsed_lsn_values = Vec::with_capacity(batch.items.len());
+                for raw in &batch.items {
+                    let v: serde_json::Value =
+                        serde_json::from_slice(raw).expect("valid simulated item json");
+                    parsed_lsn_values.push(v["lsn"].as_u64().expect("item lsn"));
+                }
+
+                // Exercise slow callback exceeding lease_renew_interval (4s -> 6s sleep)
+                // so heartbeats must keep renewing concurrently without losing lease!
+                if do_slow {
+                    host_trace.record(format!("host.slow_callback({lease_id}): 6s"));
+                    host_clock.sleep(Duration::from_secs(6)).await;
+                    slow_completed.store(true, Ordering::SeqCst);
+                }
+
+                // Release callback-occupancy right BEFORE ack/abandon signals completion
+                // and re-enqueues the lease into PollQueue.
+                in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&lease_id);
+
+                if do_handler_err {
+                    host_trace.record(format!("host.abandon({lease_id})"));
+                    batch.ack_handle.abandon_with_failure(
+                        "user_handler",
+                        Some(500),
+                        None,
+                        None,
+                        true,
+                        "dst simulated handler error".to_owned(),
+                    );
+                } else {
+                    {
+                        let mut set = delivered.lock().unwrap_or_else(|e| e.into_inner());
+                        for &lsn in &parsed_lsn_values {
+                            set.insert(lsn);
+                        }
+                    }
+                    batch.ack_handle.ack(Duration::from_millis(5)).await;
+                    if !faults_active.load(Ordering::SeqCst) {
+                        let mut set = acked_set.lock().unwrap_or_else(|e| e.into_inner());
+                        for lsn in parsed_lsn_values {
+                            set.insert(lsn);
+                        }
+                    }
+                    acked.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            batch_tasks.push(task);
+        }
+
+        for task in batch_tasks {
+            if let Err(join_err) = task.await {
+                let mut v = params
+                    .host_violation
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if v.is_none() {
+                    *v = Some(format!("host batch task panicked: {join_err}"));
+                }
+            }
+        }
+    })
+}
+
+async fn run_simulation_seed(opts: SeedOptions) -> SimulationStats {
     let seed = opts.seed;
     let mut rng = SplitMix64::new(seed);
     let trace = SimTrace::default();
@@ -1097,20 +1815,28 @@ async fn run_simulation_seed(opts: SeedOptions) {
         clock.clone(),
         identity.clone(),
         ChangeFeedProcessorMode::LatestVersion,
+        DST_LEASE_EXPIRATION_INTERVAL,
         trace.clone(),
     ));
+    let worker_source = Arc::new(WorkerScopedSource {
+        worker_name: "dst-worker-1".to_owned(),
+        workload_key: workload_key.clone(),
+        clock: clock.clone(),
+        source: Arc::clone(&source),
+        store: Arc::clone(&store),
+    });
 
     // Seed initial committed writes.
     source.write_items(4 + rng.gen_range(6), &mut rng);
 
-    let cfg = build_dst_config(&mut rng, &opts, false);
+    let cfg = build_dst_config_for_worker("dst-worker-1", &mut rng, &opts, false);
     let mut runtime = Arc::new(
         DriverProcessorRuntime::new(
             cfg.clone(),
             container.clone(),
             store.clone(),
-            source.clone(),
-            source.clone(),
+            worker_source.clone(),
+            worker_source.clone(),
             clock.clone(),
         )
         .expect("valid dst config"),
@@ -1120,140 +1846,81 @@ async fn run_simulation_seed(opts: SeedOptions) {
     let delivered_lsn_set: Arc<Mutex<BTreeSet<u64>>> = Arc::new(Mutex::new(BTreeSet::new()));
     let acked_lsn_set: Arc<Mutex<BTreeSet<u64>>> = Arc::new(Mutex::new(BTreeSet::new()));
     let in_flight_callbacks: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-    let slow_callback_done = Arc::new(AtomicBool::new(false));
+    let host_violation: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let slow_callback_started = Arc::new(AtomicBool::new(false));
+    let slow_callback_completed = Arc::new(AtomicBool::new(false));
     let batches_acked = Arc::new(AtomicU64::new(0));
+    let decode_failures_injected = Arc::new(AtomicUsize::new(0));
 
-    // Start runtime (driving FakeClock across any injected bootstrap jitter/retries).
-    for attempt in 0..8 {
-        let start_res =
-            drive_with_clock(runtime.start(), &clock, Duration::from_millis(250), 200).await;
-        match start_res {
-            Some(Ok(())) => break,
-            Some(Err(_)) | None if attempt < 7 => {
-                trace.record("chaos: bootstrap retry after injected fault");
-                let _ =
-                    drive_with_clock(runtime.stop(), &clock, Duration::from_millis(250), 200).await;
-                clock.advance(Duration::from_secs(1));
-            }
-            other => {
-                store.set_faults_enabled(false);
-                source.set_faults_enabled(false);
-                let _ =
-                    drive_with_clock(runtime.stop(), &clock, Duration::from_millis(250), 200).await;
-                let retry =
-                    drive_with_clock(runtime.start(), &clock, Duration::from_millis(250), 400)
-                        .await;
-                match retry {
-                    Some(Ok(())) => {
-                        store.set_faults_enabled(true);
-                        source.set_faults_enabled(true);
-                        break;
-                    }
-                    err => panic!(
-                        "DST seed {seed} failed to start even after clearing faults ({other:?}; {err:?})\nTrace:\n  {}",
-                        trace.dump()
-                    ),
+    // Exercise intentional mid-bootstrap stop/drop + clean recovery on selected seeds.
+    if opts.force_mid_bootstrap_cancel {
+        trace.record("lifecycle.mid_bootstrap_cancel: dropping start() partway through bootstrap");
+        {
+            let start_fut = runtime.start();
+            pin_mut!(start_fut);
+            for _ in 0..3 {
+                let yield_fut = tokio::task::yield_now();
+                pin_mut!(yield_fut);
+                if matches!(
+                    future::select(&mut start_fut, yield_fut).await,
+                    Either::Left(_)
+                ) {
+                    break;
                 }
+                clock.advance(Duration::from_millis(10));
             }
         }
+        let stop_res =
+            drive_with_clock(runtime.stop(), &clock, Duration::from_millis(250), 200).await;
+        assert!(
+            stop_res.is_some(),
+            "DST seed {seed} stop() after mid-bootstrap drop timed out!\nTrace:\n  {}",
+            trace.dump()
+        );
+        assert_eq!(runtime.status().state, ProcessorState::Stopped);
+        assert_continuous_invariants(
+            seed,
+            &workload_key,
+            &store,
+            &in_flight_callbacks,
+            &host_violation,
+            &trace,
+        );
     }
 
-    // Spawn a host consumer loop that pulls batches, checks Invariant 3, and randomly
-    // injects handler errors/abandons or slow callbacks exceeding lease_renew_interval.
-    let spawn_host_consumer = |rt: Arc<DriverProcessorRuntime>,
-                               delivered: Arc<Mutex<BTreeSet<u64>>>,
-                               acked_set: Arc<Mutex<BTreeSet<u64>>>,
-                               in_flight: Arc<Mutex<HashSet<String>>>,
-                               host_clock: Clock,
-                               host_trace: SimTrace,
-                               host_seed: u64,
-                               force_slow: bool,
-                               slow_flag: Arc<AtomicBool>,
-                               acked: Arc<AtomicU64>,
-                               faults_active: Arc<AtomicBool>| {
-        tokio::spawn(async move {
-            let mut host_rng = SplitMix64::new(host_seed ^ 0x4057_C0DE);
-            while let Some(batch) = rt.next_batch().await {
-                let lease_id = batch.lease_token.clone();
-                // Invariant 3: NO lease may ever have 2 concurrent in-flight callbacks!
-                {
-                    let mut active = in_flight.lock().unwrap();
-                    assert!(
-                        active.insert(lease_id.clone()),
-                        "DST seed {host_seed} failed INVARIANT 3 (Single-Owner): concurrent callbacks on lease '{lease_id}'!"
-                    );
-                }
-
-                // Read diagnostics & items so production fields are genuinely exercised.
-                let _diag_activity = batch.diagnostics.activity_id().to_string();
-
-                let chaos_on = faults_active.load(Ordering::SeqCst);
-                let mut parsed_lsn_values = Vec::with_capacity(batch.items.len());
-                for raw in &batch.items {
-                    let v: serde_json::Value =
-                        serde_json::from_slice(raw).expect("valid simulated item json");
-                    parsed_lsn_values.push(v["lsn"].as_u64().expect("item lsn"));
-                }
-
-                // Exercise slow callback exceeding lease_renew_interval (5s -> 7s sleep)
-                // so heartbeats must keep renewing concurrently!
-                if chaos_on && force_slow && !slow_flag.swap(true, Ordering::SeqCst) {
-                    host_trace.record(format!("host.slow_callback({lease_id}): 7s"));
-                    host_clock.sleep(Duration::from_secs(7)).await;
-                }
-
-                // Occasionally abandon (simulating handler error/panic for at-least-once replay).
-                if chaos_on && host_rng.chance(1, 10) {
-                    host_trace.record(format!("host.abandon({lease_id})"));
-                    batch.ack_handle.abandon("dst simulated handler error");
-                } else {
-                    {
-                        let mut set = delivered.lock().unwrap();
-                        for &lsn in &parsed_lsn_values {
-                            set.insert(lsn);
-                        }
-                    }
-                    batch.ack_handle.ack(Duration::from_millis(5)).await;
-                    if !faults_active.load(Ordering::SeqCst) {
-                        let mut set = acked_set.lock().unwrap();
-                        for lsn in parsed_lsn_values {
-                            set.insert(lsn);
-                        }
-                    }
-                    acked.fetch_add(1, Ordering::SeqCst);
-                }
-
-                in_flight.lock().unwrap().remove(&lease_id);
-            }
-        })
-    };
+    start_runtime_with_clock(&runtime, &clock, &trace, seed, "initial").await;
 
     let faults_active = Arc::new(AtomicBool::new(true));
-    let mut host_handle = spawn_host_consumer(
-        Arc::clone(&runtime),
-        Arc::clone(&delivered_lsn_set),
-        Arc::clone(&acked_lsn_set),
-        Arc::clone(&in_flight_callbacks),
-        clock.clone(),
-        trace.clone(),
+    let mut host_handle = spawn_host_consumer(HostConsumerParams {
+        runtime: Arc::clone(&runtime),
+        delivered: Arc::clone(&delivered_lsn_set),
+        acked_set: Arc::clone(&acked_lsn_set),
+        in_flight: Arc::clone(&in_flight_callbacks),
+        host_violation: Arc::clone(&host_violation),
+        clock: clock.clone(),
+        trace: trace.clone(),
         seed,
-        opts.force_slow_callback,
-        Arc::clone(&slow_callback_done),
-        Arc::clone(&batches_acked),
-        Arc::clone(&faults_active),
-    );
+        force_slow: opts.force_slow_callback,
+        slow_started: Arc::clone(&slow_callback_started),
+        slow_completed: Arc::clone(&slow_callback_completed),
+        batches_acked: Arc::clone(&batches_acked),
+        decode_failures_injected: Arc::clone(&decode_failures_injected),
+        faults_active: Arc::clone(&faults_active),
+    });
 
-    // Phase 1: Chaos steps (faults + splits + merges + writes + UTC jumps + optional restart).
-    let chaos_steps = 16usize;
+    // Phase 1: Extended chaos window (~28s virtual time > Deferred max_interval &
+    // lease_expiration_interval) so periodic Deferred flushes, peer 412/404s,
+    // splits, merges, UTC jumps, decode failures, and restarts all fire under active faults.
+    let chaos_steps = 26usize;
     let mut did_split = false;
     let mut did_merge = false;
     let mut did_restart = false;
 
     for step in 0..chaos_steps {
-        // Advance monotonic clock and yield so actors, heartbeats, pollers, and host run.
-        let dt_ms = 250 + (rng.gen_range(1500) as u64);
+        let dt_ms = 500 + (rng.gen_range(1200) as u64);
         clock.advance(Duration::from_millis(dt_ms));
-        for _ in 0..16 {
+        yield_sim_step().await;
+        for _ in 0..8 {
             tokio::task::yield_now().await;
         }
 
@@ -1269,8 +1936,18 @@ async fn run_simulation_seed(opts: SeedOptions) {
             source.write_items(1 + rng.gen_range(4), &mut rng);
         }
 
+        // Inject peer 412 takeover / renewal mutations.
+        if rng.chance(1, 8) {
+            store.inject_peer_412(&workload_key, &mut rng);
+        }
+
+        // Inject realistic peer 404 split-deletes (preserving Invariants 1 & 2).
+        if rng.chance(1, 14) {
+            store.inject_peer_404(&workload_key, &mut rng);
+        }
+
         // Trigger 2-way or 4-way splits (including nested splits).
-        if (opts.force_split_and_merge && !did_split && step == 3) || rng.chance(1, 5) {
+        if (opts.force_split_and_merge && !did_split && step == 4) || rng.chance(1, 7) {
             let ways = if rng.chance(1, 3) { 4 } else { 2 };
             if source.split_partition(ways, &mut rng) {
                 did_split = true;
@@ -1278,14 +1955,14 @@ async fn run_simulation_seed(opts: SeedOptions) {
         }
 
         // Trigger physical merges.
-        if (opts.force_split_and_merge && !did_merge && step == 8) || rng.chance(1, 6) {
+        if (opts.force_split_and_merge && !did_merge && step == 11) || rng.chance(1, 8) {
             if source.merge_adjacent_partitions(&mut rng) {
                 did_merge = true;
             }
         }
 
         // Random stop() -> start() restart mid-run / mid-Deferred / mid-split.
-        if (opts.force_restart && !did_restart && step == 10) || (!did_restart && rng.chance(1, 10))
+        if (opts.force_restart && !did_restart && step == 15) || (!did_restart && rng.chance(1, 14))
         {
             did_restart = true;
             trace.record("lifecycle.restart: stopping");
@@ -1304,83 +1981,89 @@ async fn run_simulation_seed(opts: SeedOptions) {
                 trace.dump()
             );
 
-            // Verify invariants right across the restart boundary!
-            assert_continuous_invariants(seed, &workload_key, &store, &in_flight_callbacks, &trace);
+            assert_continuous_invariants(
+                seed,
+                &workload_key,
+                &store,
+                &in_flight_callbacks,
+                &host_violation,
+                &trace,
+            );
 
-            // Restart with fresh runtime instance (alternating re-verify flag).
             let reverify = rng.chance(1, 2);
-            let next_cfg = build_dst_config(&mut rng, &opts, reverify);
+            let next_cfg = build_dst_config_for_worker("dst-worker-1", &mut rng, &opts, reverify);
             runtime = Arc::new(
                 DriverProcessorRuntime::new(
                     next_cfg,
                     container.clone(),
                     store.clone(),
-                    source.clone(),
-                    source.clone(),
+                    worker_source.clone(),
+                    worker_source.clone(),
                     clock.clone(),
                 )
                 .expect("valid restart config"),
             );
             trace.record(format!("lifecycle.restart: starting (reverify={reverify})"));
-            for attempt in 0..8 {
-                let start_res =
-                    drive_with_clock(runtime.start(), &clock, Duration::from_millis(500), 160)
-                        .await;
-                match start_res {
-                    Some(Ok(())) => break,
-                    _ if attempt < 7 => {
-                        let _ = drive_with_clock(
-                            runtime.stop(),
-                            &clock,
-                            Duration::from_millis(500),
-                            100,
-                        )
-                        .await;
-                        clock.advance(Duration::from_secs(5));
-                    }
-                    _ => {
-                        store.set_faults_enabled(false);
-                        source.set_faults_enabled(false);
-                        let _ = drive_with_clock(
-                            runtime.stop(),
-                            &clock,
-                            Duration::from_millis(500),
-                            100,
-                        )
-                        .await;
-                        drive_with_clock(runtime.start(), &clock, Duration::from_millis(250), 400)
-                            .await
-                            .expect("restart completed without faults")
-                            .expect("restart succeeds without faults");
-                        store.set_faults_enabled(true);
-                        source.set_faults_enabled(true);
-                        break;
-                    }
-                }
-            }
-            host_handle = spawn_host_consumer(
-                Arc::clone(&runtime),
-                Arc::clone(&delivered_lsn_set),
-                Arc::clone(&acked_lsn_set),
-                Arc::clone(&in_flight_callbacks),
-                clock.clone(),
-                trace.clone(),
-                seed.wrapping_add(1),
-                false,
-                Arc::clone(&slow_callback_done),
-                Arc::clone(&batches_acked),
-                Arc::clone(&faults_active),
-            );
+            start_runtime_with_clock(&runtime, &clock, &trace, seed, "restart").await;
+
+            host_handle = spawn_host_consumer(HostConsumerParams {
+                runtime: Arc::clone(&runtime),
+                delivered: Arc::clone(&delivered_lsn_set),
+                acked_set: Arc::clone(&acked_lsn_set),
+                in_flight: Arc::clone(&in_flight_callbacks),
+                host_violation: Arc::clone(&host_violation),
+                clock: clock.clone(),
+                trace: trace.clone(),
+                seed: seed.wrapping_add(1),
+                force_slow: opts.force_slow_callback,
+                slow_started: Arc::clone(&slow_callback_started),
+                slow_completed: Arc::clone(&slow_callback_completed),
+                batches_acked: Arc::clone(&batches_acked),
+                decode_failures_injected: Arc::clone(&decode_failures_injected),
+                faults_active: Arc::clone(&faults_active),
+            });
         }
 
-        // Drain notifications periodically so ring buffer is exercised.
         let _ = runtime.drain_notifications();
-        assert_continuous_invariants(seed, &workload_key, &store, &in_flight_callbacks, &trace);
+        assert_continuous_invariants(
+            seed,
+            &workload_key,
+            &store,
+            &in_flight_callbacks,
+            &host_violation,
+            &trace,
+        );
+    }
+
+    // Ensure a forced slow callback gets a chance to start and finish while
+    // faults are still active (important on multi-thread runtimes where the
+    // driver loop can outrun spawned consumer tasks).
+    if opts.force_slow_callback && !slow_callback_completed.load(Ordering::SeqCst) {
+        source.write_items(2, &mut rng);
+        for _ in 0..80 {
+            if slow_callback_completed.load(Ordering::SeqCst) {
+                break;
+            }
+            clock.advance(Duration::from_millis(500));
+            yield_sim_step().await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_continuous_invariants(
+                seed,
+                &workload_key,
+                &store,
+                &in_flight_callbacks,
+                &host_violation,
+                &trace,
+            );
+        }
     }
 
     // Phase 2: Quiescence Convergence Liveness (Invariant 4).
     // Pause all faults, write one final wave of items, advance FakeClock, and
-    // verify full convergence: every partition owned, zero wedged leases, lag == 0!
+    // verify full convergence: every partition owned, pairwise-disjoint tiling,
+    // zero wedged leases, lag == 0!
     faults_active.store(false, Ordering::SeqCst);
     store.set_faults_enabled(false);
     source.set_faults_enabled(false);
@@ -1392,16 +2075,23 @@ async fn run_simulation_seed(opts: SeedOptions) {
 
     for _ in 0..400 {
         clock.advance(Duration::from_secs(1));
-        for _ in 0..24 {
+        yield_sim_step().await;
+        for _ in 0..16 {
             tokio::task::yield_now().await;
         }
-        assert_continuous_invariants(seed, &workload_key, &store, &in_flight_callbacks, &trace);
+        assert_continuous_invariants(
+            seed,
+            &workload_key,
+            &store,
+            &in_flight_callbacks,
+            &host_violation,
+            &trace,
+        );
 
         let snap = runtime.status();
         let (_, leases) = store.snapshot_leases(&workload_key);
         let active_phys = source.active_physical_ranges();
 
-        // Check that no unsplit parent remains (every lease overlaps exactly 1 physical partition).
         let no_unsplit_parents = leases.iter().all(|l| {
             let (lease_min, lease_max) = range_to_grid(&l.feed_range);
             active_phys
@@ -1410,9 +2100,13 @@ async fn run_simulation_seed(opts: SeedOptions) {
                 .count()
                 == 1
         });
+        let exact_disjoint_tiling = ranges_are_exact_disjoint_tiling(&leases);
         let all_owned = !leases.is_empty()
             && snap.owned_lease_count == leases.len()
-            && snap.total_leases_seen == leases.len();
+            && snap.total_leases_seen == leases.len()
+            && leases
+                .iter()
+                .all(|l| l.owner.as_deref() == Some("dst-worker-1"));
         let all_idle = snap.buffered_batches == 0
             && in_flight_callbacks.lock().unwrap().is_empty()
             && snap.leases.iter().all(|l| {
@@ -1423,8 +2117,6 @@ async fn run_simulation_seed(opts: SeedOptions) {
             });
         let all_delivered = delivered_lsn_set.lock().unwrap().len() as u64 == expected_total;
         let all_caught_up = source.every_lease_caught_up_at_304(&leases);
-        // Ensure at least the final wave items (`expected_total - 2..=expected_total`)
-        // have finished `ack()` and every active lease observed `304 NotModified` at head.
         let final_wave_acked = {
             let set = acked_lsn_set.lock().unwrap();
             (expected_total.saturating_sub(2)..=expected_total)
@@ -1432,6 +2124,7 @@ async fn run_simulation_seed(opts: SeedOptions) {
         };
 
         if no_unsplit_parents
+            && exact_disjoint_tiling
             && all_owned
             && all_idle
             && all_delivered
@@ -1449,11 +2142,12 @@ async fn run_simulation_seed(opts: SeedOptions) {
         let delivered_count = delivered_lsn_set.lock().unwrap().len();
         panic!(
             "DST seed {seed} failed INVARIANT 4 (Quiescence Convergence)!\n\
-             owned={}/{} total_seen={} leases={:?} phys={:?} delivered={}/{}\n\
+             owned={}/{} total_seen={} disjoint={} leases={:?} phys={:?} delivered={}/{}\n\
              Replay with: CFP_SIM_SEED={seed}\nTrace:\n  {}",
             snap.owned_lease_count,
             leases.len(),
             snap.total_leases_seen,
+            ranges_are_exact_disjoint_tiling(&leases),
             leases
                 .iter()
                 .map(|l| (&l.id, &l.owner, &l.continuation_token))
@@ -1484,11 +2178,23 @@ async fn run_simulation_seed(opts: SeedOptions) {
     );
 
     assert_eq!(runtime.status().state, ProcessorState::Stopped);
-    assert_continuous_invariants(seed, &workload_key, &store, &in_flight_callbacks, &trace);
+    assert_continuous_invariants(
+        seed,
+        &workload_key,
+        &store,
+        &in_flight_callbacks,
+        &host_violation,
+        &trace,
+    );
 
-    // Final storage checks: every lease released (`owner == None`) and caught up to
-    // its partition's latest committed LSN (`lag == 0`)!
+    // Final storage checks: exact pairwise-disjoint tiling, every lease released
+    // (`owner == None`), and caught up to its partition's latest committed LSN (`lag == 0`)!
     let (_, final_leases) = store.snapshot_leases(&workload_key);
+    assert!(
+        ranges_are_exact_disjoint_tiling(&final_leases),
+        "DST seed {seed}: final leases are not pairwise disjoint exact tiling: {:?}",
+        final_leases.iter().map(|l| &l.id).collect::<Vec<_>>()
+    );
     for lease in &final_leases {
         assert_eq!(
             lease.owner, None,
@@ -1518,93 +2224,410 @@ async fn run_simulation_seed(opts: SeedOptions) {
             "DST seed {seed}: committed item LSN {lsn} was NEVER delivered!"
         );
     }
+
+    let stats = SimulationStats {
+        batches_acked: batches_acked.load(Ordering::SeqCst),
+        slow_callback_completed: slow_callback_completed.load(Ordering::SeqCst),
+        panics_injected: store.panics_injected.load(Ordering::SeqCst),
+        unknown_committed_injected: store.unknown_committed_injected.load(Ordering::SeqCst),
+        pkranges_429_injected: source.pkranges_429_injected.load(Ordering::SeqCst),
+        peer_412_injected: store.peer_412_injected.load(Ordering::SeqCst),
+        peer_404_injected: store.peer_404_injected.load(Ordering::SeqCst),
+        decode_failures_injected: decode_failures_injected.load(Ordering::SeqCst),
+        checkpoints_committed: store.checkpoints_committed.load(Ordering::SeqCst),
+    };
+
+    assert!(
+        stats.batches_acked > 0,
+        "DST seed {seed}: expected at least 1 acknowledged batch"
+    );
+    if opts.force_slow_callback {
+        assert!(
+            stats.slow_callback_completed,
+            "DST seed {seed}: force_slow_callback did not complete a slow callback!"
+        );
+    }
+    stats
+}
+
+/// Runs two overlapping `DriverProcessorRuntime` workers (`dst-worker-1` and
+/// `dst-worker-2`) concurrently against one shared `FaultInjectingLeaseStore`,
+/// verifying Single-Owner Safety, expiry fencing, `.lock` contention, splits,
+/// merges, and clean quiescence convergence when worker 2 hands off to worker 1.
+async fn run_two_worker_contention_seed(seed: u64, deferred: bool) {
+    let mut rng = SplitMix64::new(seed);
+    let trace = SimTrace::default();
+    let clock = Clock::new_test();
+    let container = test_container();
+    let identity = WorkloadIdentity {
+        workload_name: "dst-workload".to_owned(),
+        account_id: "dst-account".to_owned(),
+        feed_database_rid: "db-rid".to_owned(),
+        feed_container_rid: "coll-rid".to_owned(),
+    };
+    let workload_key = identity.workload_key();
+
+    let source = Arc::new(SimulatedPartitionedSource::new(
+        seed,
+        &[(0, 128), (128, 256)],
+        trace.clone(),
+    ));
+    let store = Arc::new(FaultInjectingLeaseStore::new(
+        seed,
+        clock.clone(),
+        identity.clone(),
+        ChangeFeedProcessorMode::LatestVersion,
+        DST_LEASE_EXPIRATION_INTERVAL,
+        trace.clone(),
+    ));
+    source.write_items(10, &mut rng);
+
+    let opts = SeedOptions {
+        seed,
+        deferred,
+        force_restart: false,
+        force_split_and_merge: true,
+        force_slow_callback: false,
+        force_mid_bootstrap_cancel: false,
+    };
+
+    let src1 = Arc::new(WorkerScopedSource {
+        worker_name: "dst-worker-1".to_owned(),
+        workload_key: workload_key.clone(),
+        clock: clock.clone(),
+        source: Arc::clone(&source),
+        store: Arc::clone(&store),
+    });
+    let src2 = Arc::new(WorkerScopedSource {
+        worker_name: "dst-worker-2".to_owned(),
+        workload_key: workload_key.clone(),
+        clock: clock.clone(),
+        source: Arc::clone(&source),
+        store: Arc::clone(&store),
+    });
+
+    let cfg1 = build_dst_config_for_worker("dst-worker-1", &mut rng, &opts, false);
+    let cfg2 = build_dst_config_for_worker("dst-worker-2", &mut rng, &opts, false);
+    let rt1 = Arc::new(
+        DriverProcessorRuntime::new(
+            cfg1,
+            container.clone(),
+            store.clone(),
+            src1.clone(),
+            src1.clone(),
+            clock.clone(),
+        )
+        .expect("valid w1 config"),
+    );
+    let rt2 = Arc::new(
+        DriverProcessorRuntime::new(
+            cfg2,
+            container.clone(),
+            store.clone(),
+            src2.clone(),
+            src2.clone(),
+            clock.clone(),
+        )
+        .expect("valid w2 config"),
+    );
+
+    let delivered_lsn_set: Arc<Mutex<BTreeSet<u64>>> = Arc::new(Mutex::new(BTreeSet::new()));
+    let acked_lsn_set: Arc<Mutex<BTreeSet<u64>>> = Arc::new(Mutex::new(BTreeSet::new()));
+    let in_flight_callbacks: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let host_violation: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let faults_active = Arc::new(AtomicBool::new(true));
+
+    // Start both workers so they contend on bootstrap `.lock` and lease acquisition!
+    let start_both = async {
+        let f1 = start_runtime_with_clock(&rt1, &clock, &trace, seed, "2w-worker-1");
+        let f2 = start_runtime_with_clock(&rt2, &clock, &trace, seed, "2w-worker-2");
+        future::join(f1, f2).await;
+    };
+    start_both.await;
+
+    let h1 = spawn_host_consumer(HostConsumerParams {
+        runtime: Arc::clone(&rt1),
+        delivered: Arc::clone(&delivered_lsn_set),
+        acked_set: Arc::clone(&acked_lsn_set),
+        in_flight: Arc::clone(&in_flight_callbacks),
+        host_violation: Arc::clone(&host_violation),
+        clock: clock.clone(),
+        trace: trace.clone(),
+        seed,
+        force_slow: false,
+        slow_started: Arc::new(AtomicBool::new(false)),
+        slow_completed: Arc::new(AtomicBool::new(false)),
+        batches_acked: Arc::new(AtomicU64::new(0)),
+        decode_failures_injected: Arc::new(AtomicUsize::new(0)),
+        faults_active: Arc::clone(&faults_active),
+    });
+    let h2 = spawn_host_consumer(HostConsumerParams {
+        runtime: Arc::clone(&rt2),
+        delivered: Arc::clone(&delivered_lsn_set),
+        acked_set: Arc::clone(&acked_lsn_set),
+        in_flight: Arc::clone(&in_flight_callbacks),
+        host_violation: Arc::clone(&host_violation),
+        clock: clock.clone(),
+        trace: trace.clone(),
+        seed: seed.wrapping_add(77),
+        force_slow: false,
+        slow_started: Arc::new(AtomicBool::new(false)),
+        slow_completed: Arc::new(AtomicBool::new(false)),
+        batches_acked: Arc::new(AtomicU64::new(0)),
+        decode_failures_injected: Arc::new(AtomicUsize::new(0)),
+        faults_active: Arc::clone(&faults_active),
+    });
+
+    for step in 0..20usize {
+        clock.advance(Duration::from_millis(600 + (rng.gen_range(800) as u64)));
+        yield_sim_step().await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        if rng.chance(2, 3) {
+            source.write_items(2, &mut rng);
+        }
+        if step == 5 {
+            source.split_partition(2, &mut rng);
+        }
+        if step == 12 {
+            source.merge_adjacent_partitions(&mut rng);
+        }
+        assert_continuous_invariants(
+            seed,
+            &workload_key,
+            &store,
+            &in_flight_callbacks,
+            &host_violation,
+            &trace,
+        );
+    }
+
+    // Quiesce faults, gracefully retire worker 2 (simulating rolling deploy handoff),
+    // and verify worker 1 acquires every lease, delivers all items, and reaches lag == 0.
+    faults_active.store(false, Ordering::SeqCst);
+    store.set_faults_enabled(false);
+    source.set_faults_enabled(false);
+
+    drive_with_clock(rt2.stop(), &clock, Duration::from_millis(250), 200)
+        .await
+        .expect("worker 2 stop completed")
+        .expect("worker 2 stop succeeded");
+    assert!(drive_with_clock(h2, &clock, Duration::from_secs(1), 60)
+        .await
+        .is_some());
+
+    source.write_items(4, &mut rng);
+    let expected_total = source.total_committed_items();
+    let mut converged = false;
+    for _ in 0..400 {
+        clock.advance(Duration::from_secs(1));
+        yield_sim_step().await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_continuous_invariants(
+            seed,
+            &workload_key,
+            &store,
+            &in_flight_callbacks,
+            &host_violation,
+            &trace,
+        );
+        let snap = rt1.status();
+        let (_, leases) = store.snapshot_leases(&workload_key);
+        let all_owned = !leases.is_empty()
+            && snap.owned_lease_count == leases.len()
+            && leases
+                .iter()
+                .all(|l| l.owner.as_deref() == Some("dst-worker-1"));
+        let all_delivered = delivered_lsn_set.lock().unwrap().len() as u64 == expected_total;
+        if ranges_are_exact_disjoint_tiling(&leases)
+            && all_owned
+            && all_delivered
+            && source.every_lease_caught_up_at_304(&leases)
+        {
+            converged = true;
+            break;
+        }
+    }
+    assert!(
+        converged,
+        "2-worker contention seed {seed} failed to converge after handoff!\nTrace:\n  {}",
+        trace.dump()
+    );
+
+    drive_with_clock(rt1.stop(), &clock, Duration::from_millis(250), 200)
+        .await
+        .expect("worker 1 stop completed")
+        .expect("worker 1 stop succeeded");
+    assert!(drive_with_clock(h1, &clock, Duration::from_secs(1), 60)
+        .await
+        .is_some());
+    assert_continuous_invariants(
+        seed,
+        &workload_key,
+        &store,
+        &in_flight_callbacks,
+        &host_violation,
+        &trace,
+    );
+}
+
+fn parse_sim_seed(raw: &str) -> u64 {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16)
+            .expect("CFP_SIM_SEED hex value must be a valid unsigned 64-bit integer")
+    } else {
+        trimmed
+            .parse()
+            .expect("CFP_SIM_SEED must be an unsigned 64-bit integer (decimal or 0x hex)")
+    }
+}
+
+/// Canonical options mapping shared by both `dst_regression_corpus` and
+/// `CFP_SIM_SEED=<seed>` replay so every corpus seed (hex or decimal) replays
+/// identically.
+fn seed_options_for_seed(seed: u64) -> SeedOptions {
+    match seed {
+        0xCF90_0001 => SeedOptions {
+            seed,
+            deferred: true,
+            force_restart: true,
+            force_split_and_merge: true,
+            force_slow_callback: true,
+            force_mid_bootstrap_cancel: true,
+        },
+        0xCF90_0002 => SeedOptions {
+            seed,
+            deferred: false,
+            force_restart: true,
+            force_split_and_merge: true,
+            force_slow_callback: true,
+            force_mid_bootstrap_cancel: false,
+        },
+        0xCF90_0003 => SeedOptions {
+            seed,
+            deferred: true,
+            force_restart: false,
+            force_split_and_merge: true,
+            force_slow_callback: false,
+            force_mid_bootstrap_cancel: true,
+        },
+        0xCF90_0004 => SeedOptions {
+            seed,
+            deferred: false,
+            force_restart: false,
+            force_split_and_merge: true,
+            force_slow_callback: true,
+            force_mid_bootstrap_cancel: false,
+        },
+        // Promoted regression seed: 4-way split with Unknown parent delete followed
+        // by child progress + adjacent physical merge of children.
+        10_027 => SeedOptions {
+            seed,
+            deferred: false,
+            force_restart: false,
+            force_split_and_merge: true,
+            force_slow_callback: false,
+            force_mid_bootstrap_cancel: false,
+        },
+        // Promoted regression seed: partial 4-way split (one child failed Unknown)
+        // followed by physical merge of partial child + missing sibling before retry.
+        10_040 => SeedOptions {
+            seed,
+            deferred: true,
+            force_restart: true,
+            force_split_and_merge: true,
+            force_slow_callback: false,
+            force_mid_bootstrap_cancel: false,
+        },
+        _ => SeedOptions {
+            seed,
+            deferred: seed.is_multiple_of(2),
+            force_restart: seed.is_multiple_of(4),
+            force_split_and_merge: seed.is_multiple_of(3),
+            force_slow_callback: seed.is_multiple_of(7),
+            force_mid_bootstrap_cancel: seed.is_multiple_of(11),
+        },
+    }
 }
 
 /// Permanent fixed regression corpus exercising every high-risk interaction:
 /// Eager & Deferred, splits & merges, slow callbacks exceeding renew interval,
-/// committed-but-dropped Unknown writes, provider panics, UTC jumps, and restarts.
+/// committed-but-dropped Unknown writes, provider panics, peer 412/404s,
+/// pkranges 429s, decode failures, mid-bootstrap cancellation, UTC jumps, and restarts.
 #[tokio::test]
 async fn dst_regression_corpus() {
-    let cases = [
-        SeedOptions {
-            seed: 0xCF90_0001,
-            deferred: true,
-            force_restart: true,
-            force_split_and_merge: true,
-            force_slow_callback: true,
-        },
-        SeedOptions {
-            seed: 0xCF90_0002,
-            deferred: false,
-            force_restart: true,
-            force_split_and_merge: true,
-            force_slow_callback: true,
-        },
-        SeedOptions {
-            seed: 0xCF90_0003,
-            deferred: true,
-            force_restart: false,
-            force_split_and_merge: true,
-            force_slow_callback: false,
-        },
-        SeedOptions {
-            seed: 0xCF90_0004,
-            deferred: false,
-            force_restart: false,
-            force_split_and_merge: true,
-            force_slow_callback: true,
-        },
-        // Promoted regression seed: 4-way split with Unknown parent delete followed
-        // by child progress + adjacent physical merge of children.
-        SeedOptions {
-            seed: 10_027,
-            deferred: false,
-            force_restart: false,
-            force_split_and_merge: true,
-            force_slow_callback: false,
-        },
-        // Promoted regression seed: partial 4-way split (one child failed Unknown)
-        // followed by physical merge of partial child + missing sibling before retry.
-        SeedOptions {
-            seed: 10_040,
-            deferred: true,
-            force_restart: true,
-            force_split_and_merge: true,
-            force_slow_callback: false,
-        },
+    let corpus_seeds = [
+        0xCF90_0001,
+        0xCF90_0002,
+        0xCF90_0003,
+        0xCF90_0004,
+        10_027,
+        10_040,
         // Promoted regression seed: split child create panicked (zero children created)
         // followed by physical merge back into parent range under Deferred mode.
-        seed_options_for_seed(10_004),
+        10_004,
         // Promoted regression seed: orphaned bootstrap .lock after Unknown delete
         // requires clean 60s monotonic takeover on retry.
-        seed_options_for_seed(10_687),
+        10_687,
+        // Promoted regression seed: late peer 412 lease theft on final chaos step
+        // under Deferred mode must trigger LeaseLost, 14s takeover, and clean flush on stop.
+        10_028,
     ];
-    for opts in cases {
-        run_simulation_seed(opts).await;
+    let mut totals = SimulationStats::default();
+    for seed in corpus_seeds {
+        let stats = run_simulation_seed(seed_options_for_seed(seed)).await;
+        totals.accumulate(&stats);
     }
-}
 
-fn seed_options_for_seed(seed: u64) -> SeedOptions {
-    SeedOptions {
-        seed,
-        deferred: seed.is_multiple_of(2),
-        force_restart: seed.is_multiple_of(4),
-        force_split_and_merge: seed.is_multiple_of(3),
-        force_slow_callback: seed.is_multiple_of(7),
-    }
+    assert!(
+        totals.slow_callback_completed,
+        "corpus must complete slow callbacks"
+    );
+    assert!(
+        totals.panics_injected > 0,
+        "corpus must inject store panics"
+    );
+    assert!(
+        totals.unknown_committed_injected > 0,
+        "corpus must inject committed-but-dropped Unknown writes"
+    );
+    assert!(
+        totals.pkranges_429_injected > 0,
+        "corpus must inject pkranges 429 + Retry-After"
+    );
+    assert!(
+        totals.peer_412_injected > 0,
+        "corpus must inject peer 412 mutations"
+    );
+    assert!(
+        totals.peer_404_injected > 0,
+        "corpus must inject peer 404 mutations"
+    );
+    assert!(
+        totals.decode_failures_injected > 0,
+        "corpus must inject decode failures"
+    );
+    assert!(
+        totals.checkpoints_committed > 0,
+        "corpus must commit checkpoints"
+    );
 }
 
 /// Deterministic batch of 100 simulation seeds asserting all 4 global invariants
-/// continuously. Set `CFP_SIM_SEED=<u64>` to replay a single seed instantly, or
-/// `CFP_SIM_SEEDS=<count>` to run an extended soak batch (e.g. `1000`).
+/// continuously. Set `CFP_SIM_SEED=<u64 or 0xHEX>` to replay any seed (including
+/// regression corpus seeds) instantly, or `CFP_SIM_SEEDS=<count>` for a soak batch.
 #[tokio::test]
 async fn dst_seeded_100_runs() {
     if let Ok(raw) = std::env::var("CFP_SIM_SEED") {
-        let seed: u64 = raw
-            .trim()
-            .parse()
-            .expect("CFP_SIM_SEED must be an unsigned 64-bit integer");
-        run_simulation_seed(seed_options_for_seed(seed)).await;
+        let seed = parse_sim_seed(&raw);
+        let _ = run_simulation_seed(seed_options_for_seed(seed)).await;
         return;
     }
 
@@ -1613,7 +2636,37 @@ async fn dst_seeded_100_runs() {
         .and_then(|raw| raw.trim().parse().ok())
         .unwrap_or(100);
 
+    let mut totals = SimulationStats::default();
     for i in 0..seed_count {
-        run_simulation_seed(seed_options_for_seed(10_000 + i)).await;
+        let stats = run_simulation_seed(seed_options_for_seed(10_000 + i)).await;
+        totals.accumulate(&stats);
     }
+
+    assert!(totals.panics_injected > 0);
+    assert!(totals.unknown_committed_injected > 0);
+    assert!(totals.pkranges_429_injected > 0);
+    assert!(totals.peer_412_injected > 0);
+    assert!(totals.peer_404_injected > 0);
+    assert!(totals.decode_failures_injected > 0);
+    assert!(totals.checkpoints_committed > 0);
+}
+
+/// Exercises 2-worker contention (`.lock` contention, concurrent OCC lease
+/// acquisition, splits/merges, and rolling-deploy handoff) under both Deferred
+/// and Eager modes.
+#[tokio::test]
+async fn dst_two_worker_contention() {
+    run_two_worker_contention_seed(0xCF90_2001, true).await;
+    run_two_worker_contention_seed(0xCF90_2002, false).await;
+}
+
+/// Multi-threaded (`worker_threads = 4`) chaos stress test proving zero data
+/// races, zero deadlocks, and all 4 global invariants under true parallel Tokio
+/// work-stealing execution.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dst_multi_thread_chaos_stress() {
+    for seed in [0xCF90_0001, 0xCF90_0002, 10_027, 10_040] {
+        let _ = run_simulation_seed(seed_options_for_seed(seed)).await;
+    }
+    run_two_worker_contention_seed(0xCF90_2003, true).await;
 }

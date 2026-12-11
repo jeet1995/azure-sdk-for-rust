@@ -30,7 +30,7 @@ use crate::{
     driver::CosmosDriver,
     error::{CosmosError, CosmosStatus},
     models::{
-        ChangeFeedStartFrom, ContainerReference, MaxItemCountHint, SessionToken,
+        ChangeFeedStartFrom, ContainerReference, FeedRange, MaxItemCountHint, SessionToken,
         SessionTokenSegment,
     },
     timeout::with_timeout,
@@ -299,17 +299,27 @@ impl DriverProcessorMonitor {
     async fn estimate_single_lease_lag_inner(
         &self,
         doc: &LeaseDocument,
+        initial_continuation: String,
+    ) -> crate::error::Result<u64> {
+        self.estimate_range_lag(&doc.feed_range, initial_continuation, true)
+            .await
+    }
+
+    async fn estimate_range_lag(
+        &self,
+        feed_range: &FeedRange,
         mut current_continuation: String,
+        allow_topology_retry: bool,
     ) -> crate::error::Result<u64> {
         let max_one = MaxItemCountHint::Limit(NonZeroU32::new(1).expect("1 is non-zero"));
-        let mut topology_retried = false;
+        let mut topology_retried = !allow_topology_retry;
         let mut empty_pages = 0usize;
 
         loop {
             let poll_res = execute_source_read(&self.clock, None, || {
                 let source = Arc::clone(&self.source);
                 let container = self.monitored_container.clone();
-                let feed_range = doc.feed_range.clone();
+                let feed_range = feed_range.clone();
                 let cont = current_continuation.clone();
                 let mode = self.feed_mode;
                 async move {
@@ -363,20 +373,38 @@ impl DriverProcessorMonitor {
                     }
                     topology_retried = true;
                     // Force-refresh overlapping partition ranges once before retrying
-                    // (matching .NET #4285, E-MON-03).
-                    if self
+                    // (matching .NET #4285, E-MON-03). If the parent range split into
+                    // multiple children externally, estimate and sum each child range.
+                    let Ok(children) = self
                         .source
                         .resolve_overlapping_online_ranges(
                             &self.monitored_container,
-                            &doc.feed_range,
+                            feed_range,
                             true,
                         )
                         .await
-                        .is_err()
-                    {
+                    else {
                         return Ok(1);
+                    };
+
+                    if children.len() == 1 && children[0] == *feed_range {
+                        continue;
                     }
-                    continue;
+
+                    let mut total_lag = 0u64;
+                    for child in children {
+                        let child_cont = self
+                            .source
+                            .scope_continuation_for_child(
+                                Some(current_continuation.as_str()),
+                                &child,
+                            )
+                            .unwrap_or_else(|| current_continuation.clone());
+                        let child_lag =
+                            Box::pin(self.estimate_range_lag(&child, child_cont, false)).await?;
+                        total_lag = total_lag.saturating_add(child_lag);
+                    }
+                    return Ok(total_lag);
                 }
                 Err(err) => return Err(err),
             }
@@ -706,6 +734,7 @@ mod tests {
         poll_calls: AtomicUsize,
         refresh_calls: AtomicUsize,
         responses: Mutex<ScriptedPollMap>,
+        split_children: Mutex<HashMap<String, Vec<FeedRange>>>,
     }
 
     impl ScriptedMonitorSource {
@@ -714,6 +743,7 @@ mod tests {
                 poll_calls: AtomicUsize::new(0),
                 refresh_calls: AtomicUsize::new(0),
                 responses: Mutex::new(HashMap::new()),
+                split_children: Mutex::new(HashMap::new()),
             }
         }
 
@@ -724,6 +754,13 @@ mod tests {
                 .entry(lease_id.to_owned())
                 .or_default()
                 .push(res);
+        }
+
+        fn set_split_children(&self, parent_id: &str, children: Vec<FeedRange>) {
+            self.split_children
+                .lock()
+                .unwrap()
+                .insert(parent_id.to_owned(), children);
         }
     }
 
@@ -754,6 +791,10 @@ mod tests {
             _force_refresh: bool,
         ) -> crate::error::Result<Vec<FeedRange>> {
             self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            let id = crate::change_feed::processor::records::canonical_lease_id(feed_range);
+            if let Some(children) = self.split_children.lock().unwrap().get(&id).cloned() {
+                return Ok(children);
+            }
             Ok(vec![feed_range.clone()])
         }
     }
@@ -987,5 +1028,103 @@ mod tests {
         let mapped = map_monitor_store_error("list", wrapped);
         assert_eq!(mapped.status().status_code(), StatusCode::Forbidden);
         assert!(mapped.to_string().contains("rbac denied"));
+    }
+
+    #[tokio::test]
+    async fn estimate_lag_fans_out_and_sums_children_after_external_split() {
+        let clock = Clock::new_test();
+        let store = Arc::new(ReadOnlyStore::new());
+        let identity = test_identity();
+        store.insert(
+            INFO_RECORD_ID,
+            &CoordinationRecord::Info(InfoRecord {
+                id: INFO_RECORD_ID.to_owned(),
+                workload_identity: identity.clone(),
+                feed_mode: ChangeFeedProcessorMode::LatestVersion,
+            }),
+        );
+        store.insert(
+            "-FF",
+            &CoordinationRecord::Lease(LeaseDocument {
+                id: "-FF".to_owned(),
+                workload_identity: identity,
+                feed_mode: ChangeFeedProcessorMode::LatestVersion,
+                feed_range: range("", "FF"),
+                owner: None,
+                continuation_token: Some("\"c0\"".to_owned()),
+                last_heartbeat_at: None,
+                processed_at: None,
+            }),
+        );
+
+        let source = Arc::new(ScriptedMonitorSource::new());
+        source.set_split_children("-FF", vec![range("", "80"), range("80", "FF")]);
+
+        // Call 1: parent hits 410, both split children return 304 -> exact 0 lag!
+        source.push(
+            "-FF",
+            Err(CosmosError::builder()
+                .with_status(
+                    CosmosStatus::new(StatusCode::Gone)
+                        .with_sub_status(status_codes::substatus::PARTITION_KEY_RANGE_GONE.value()),
+                )
+                .with_message("split")
+                .build()),
+        );
+        source.push(
+            "-80",
+            page(StatusCode::NotModified, vec![], Some("\"c0\""), None),
+        );
+        source.push(
+            "80-FF",
+            page(StatusCode::NotModified, vec![], Some("\"c0\""), None),
+        );
+
+        // Call 2: parent hits 410, child 1 has lag 3 and child 2 has lag 4 -> sum 7!
+        source.push(
+            "-FF",
+            Err(CosmosError::builder()
+                .with_status(
+                    CosmosStatus::new(StatusCode::Gone)
+                        .with_sub_status(status_codes::substatus::PARTITION_KEY_RANGE_GONE.value()),
+                )
+                .with_message("split")
+                .build()),
+        );
+        source.push(
+            "-80",
+            page(
+                StatusCode::Ok,
+                vec![br#"{"id":"a","_lsn":10}"#],
+                Some("\"c1\""),
+                Some("1:12"),
+            ),
+        );
+        source.push(
+            "80-FF",
+            page(
+                StatusCode::Ok,
+                vec![br#"{"id":"b","_lsn":20}"#],
+                Some("\"c2\""),
+                Some("2:23"),
+            ),
+        );
+
+        let monitor = DriverProcessorMonitor::new(
+            test_container(),
+            "orders",
+            ChangeFeedProcessorMode::LatestVersion,
+            store,
+            Arc::new(CountingTopology {
+                refresh_container_calls: AtomicUsize::new(0),
+            }),
+            source.clone(),
+            clock,
+        )
+        .unwrap();
+
+        assert_eq!(monitor.estimate_lag().await.unwrap().total_estimated_lag, 0);
+        assert_eq!(monitor.estimate_lag().await.unwrap().total_estimated_lag, 7);
+        assert_eq!(source.refresh_calls.load(Ordering::SeqCst), 2);
     }
 }
