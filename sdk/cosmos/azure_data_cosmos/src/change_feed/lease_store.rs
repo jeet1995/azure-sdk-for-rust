@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! SDK-owned Change Feed Processor lease storage boundary and Cosmos DB backend.
+//! SDK-owned Change Feed Processor lease storage boundary and options.
 //!
 //! All public types here are owned by `azure_data_cosmos` and adapted internally
 //! to the driver's lease store interface. Implements Spec 0034: Change feed processor.
@@ -10,7 +10,7 @@
 //!
 //! 1. Public OCC outcomes, records, context, and fail-safe `LeaseStoreError`
 //! 2. Public `ChangeFeedLeaseStore` trait
-//! 3. `CosmosDbLeaseStore` & `LeaseStoreOptions`
+//! 3. `LeaseStoreOptions`
 //! 4. Internal SDK-to-driver adapter
 
 use crate::{
@@ -197,10 +197,6 @@ impl LeaseStoreError {
         self.inner.retry_after()
     }
 
-    fn from_driver(inner: DriverLeaseStoreError) -> Self {
-        Self { inner }
-    }
-
     fn into_driver(self) -> DriverLeaseStoreError {
         self.inner
     }
@@ -292,137 +288,8 @@ pub trait ChangeFeedLeaseStore: Send + Sync + 'static {
 }
 
 // =============================================================================
-// 3. CosmosDbLeaseStore & LeaseStoreOptions
+// 3. LeaseStoreOptions
 // =============================================================================
-
-/// Built-in Cosmos DB lease store backed by an `/id`-partitioned container.
-///
-/// Can be selected via [`LeaseStoreOptions::CosmosDb`] or wrapped inside
-/// [`LeaseStoreOptions::Custom`] (for example when decorating lease operations).
-/// Automatically invokes any [`DiagnosticsHandler`](crate::diagnostics::DiagnosticsHandler)
-/// registered on the lease container's [`CosmosClient`](crate::CosmosClient).
-#[derive(Clone, SafeDebug)]
-pub struct CosmosDbLeaseStore {
-    inner: DriverCosmosDbLeaseStore,
-}
-
-impl CosmosDbLeaseStore {
-    /// Creates a Cosmos DB lease store targeting `lease_container`.
-    pub fn new(lease_container: ContainerClient) -> Self {
-        Self {
-            inner: build_driver_cosmos_lease_store(&lease_container),
-        }
-    }
-}
-
-#[async_trait]
-impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
-    async fn validate(&self, ctx: &LeaseStoreContext) -> Result<(), LeaseStoreError> {
-        self.inner
-            .validate(&ctx.inner)
-            .await
-            .map_err(LeaseStoreError::from_driver)
-    }
-
-    async fn read(
-        &self,
-        ctx: &LeaseStoreContext,
-        workload_key: &str,
-        id: &str,
-    ) -> Result<Option<LeaseStoreRecord>, LeaseStoreError> {
-        let rec = self
-            .inner
-            .read(&ctx.inner, workload_key, id)
-            .await
-            .map_err(LeaseStoreError::from_driver)?;
-        Ok(rec.map(record_from_driver))
-    }
-
-    async fn list(
-        &self,
-        ctx: &LeaseStoreContext,
-        workload_key: &str,
-        continuation: Option<&str>,
-        limit: Option<u32>,
-    ) -> Result<LeaseStoreListPage, LeaseStoreError> {
-        let page = self
-            .inner
-            .list(&ctx.inner, workload_key, continuation, limit)
-            .await
-            .map_err(LeaseStoreError::from_driver)?;
-        Ok(LeaseStoreListPage::new(
-            page.records.into_iter().map(record_from_driver).collect(),
-            page.continuation,
-        ))
-    }
-
-    async fn create(
-        &self,
-        ctx: &LeaseStoreContext,
-        workload_key: &str,
-        id: &str,
-        payload: &[u8],
-    ) -> Result<CreateOutcome, LeaseStoreError> {
-        let outcome = self
-            .inner
-            .create(&ctx.inner, workload_key, id, payload)
-            .await
-            .map_err(LeaseStoreError::from_driver)?;
-        Ok(match outcome {
-            DriverCreateOutcome::Applied(token) => CreateOutcome::Applied(token),
-            DriverCreateOutcome::AlreadyExists => CreateOutcome::AlreadyExists,
-        })
-    }
-
-    async fn replace(
-        &self,
-        ctx: &LeaseStoreContext,
-        workload_key: &str,
-        id: &str,
-        expected_concurrency_token: &str,
-        payload: &[u8],
-    ) -> Result<ConditionalOutcome<String>, LeaseStoreError> {
-        let outcome = self
-            .inner
-            .replace(
-                &ctx.inner,
-                workload_key,
-                id,
-                expected_concurrency_token,
-                payload,
-            )
-            .await
-            .map_err(LeaseStoreError::from_driver)?;
-        Ok(match outcome {
-            DriverConditionalOutcome::Applied(token) => ConditionalOutcome::Applied(token),
-            DriverConditionalOutcome::ConcurrencyMismatch => {
-                ConditionalOutcome::ConcurrencyMismatch
-            }
-            DriverConditionalOutcome::NotFound => ConditionalOutcome::NotFound,
-        })
-    }
-
-    async fn delete(
-        &self,
-        ctx: &LeaseStoreContext,
-        workload_key: &str,
-        id: &str,
-        expected_concurrency_token: &str,
-    ) -> Result<ConditionalOutcome<()>, LeaseStoreError> {
-        let outcome = self
-            .inner
-            .delete(&ctx.inner, workload_key, id, expected_concurrency_token)
-            .await
-            .map_err(LeaseStoreError::from_driver)?;
-        Ok(match outcome {
-            DriverConditionalOutcome::Applied(()) => ConditionalOutcome::Applied(()),
-            DriverConditionalOutcome::ConcurrencyMismatch => {
-                ConditionalOutcome::ConcurrencyMismatch
-            }
-            DriverConditionalOutcome::NotFound => ConditionalOutcome::NotFound,
-        })
-    }
-}
 
 /// Selects the lease storage backend for a Change Feed Processor or monitor.
 #[derive(Clone, SafeDebug)]
@@ -430,11 +297,14 @@ impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
 pub enum LeaseStoreOptions {
     /// Built-in Cosmos DB lease store using any [`ContainerClient`] (including
     /// a different account or credential than the monitored container).
+    ///
+    /// Automatically invokes any [`DiagnosticsHandler`](crate::diagnostics::DiagnosticsHandler)
+    /// registered on the lease container's [`CosmosClient`](crate::CosmosClient).
     CosmosDb {
         /// `/id`-partitioned container storing workload lease records.
         lease_container: ContainerClient,
     },
-    /// Caller-supplied custom [`ChangeFeedLeaseStore`] implementation.
+    /// Caller-supplied custom non-Cosmos [`ChangeFeedLeaseStore`] implementation.
     Custom(Arc<dyn ChangeFeedLeaseStore>),
 }
 
@@ -492,14 +362,6 @@ pub(crate) fn resolve_driver_lease_store(
             }),
             DriverLeaseStoreKind::Custom,
         ),
-    }
-}
-
-fn record_from_driver(rec: DriverLeaseStoreRecord) -> LeaseStoreRecord {
-    LeaseStoreRecord {
-        id: rec.id,
-        concurrency_token: rec.concurrency_token,
-        payload: rec.payload,
     }
 }
 
