@@ -501,6 +501,11 @@ Detailed test matrices and procedures live in `specs/0037-change-feed-processor-
    names are reused across pods.
 5. **Zero public callback-concurrency knob:** Parallelism across distinct
    partitions is bounded automatically by internal `K = 8`.
+6. **Internal built-in Cosmos DB lease store:** `CosmosDbLeaseStore` stays
+   internal to the driver/SDK (not publicly exported by `azure_data_cosmos`);
+   callers select Cosmos DB exclusively via `LeaseStoreOptions::cosmos_db(container)`
+   and implement `ChangeFeedLeaseStore` only for non-Cosmos backends via
+   `LeaseStoreOptions::custom(...)`.
 
 ### Alternatives Rejected
 

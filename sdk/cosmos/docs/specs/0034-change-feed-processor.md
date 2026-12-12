@@ -247,6 +247,16 @@ holding a `std::sync::Mutex`), turning panics into
 
 ### Built-in `CosmosDbLeaseStore`
 
+`CosmosDbLeaseStore` is an internal built-in driver implementation and is **not
+publicly exported by `azure_data_cosmos`**. SDK callers select it exclusively
+via `LeaseStoreOptions::cosmos_db(lease_container)`—preventing wrapper or
+decorator pollution of `NotApplied` vs. `Unknown` outcomes, physical IDs, or
+container validation, while `CosmosClient`'s `DiagnosticsHandler` and
+`FaultInjectionRule` cover observability and fault injection. SDK callers
+implement `ChangeFeedLeaseStore` only for custom non-Cosmos backends passed via
+`LeaseStoreOptions::custom(...)`; `azure_data_cosmos_driver` retains
+`CosmosDbLeaseStore` for driver and native consumers.
+
 `CosmosDbLeaseStore` stores each record in a `/id`-partitioned container using
 Cosmos `_etag` as the opaque `concurrency_token`, designed for direct
 live-site readability in Azure Portal Data Explorer without breaking storage
@@ -298,11 +308,11 @@ server-side `PATCH`):
   final page, `list` returns `continuation: None` immediately instead of
   minting a drained continuation token that forces a second `list()` +
   `resolve_query_plan` call.
-- **Container validation everywhere:** `validate()` requires `/id`
-  partitioning and **no positive `defaultTtl`** (accepts absent, `null`, or
-  `-1`; rejects positive TTLs that would silently expire leases), running under
-  both `CosmosDb` and `Custom` paths (including when `CosmosDbLeaseStore` is
-  passed as a trait object).
+- **Container validation:** `validate()` runs on `LeaseStoreOptions::CosmosDb`
+  (enforcing `/id` partitioning and **no positive `defaultTtl`**—accepting
+  absent, `null`, or `-1`, and rejecting positive TTLs that would silently
+  expire leases) and on `LeaseStoreOptions::Custom` (invoking the caller's
+  optional `validate()` hook).
 
 ### Persisted coordination schema
 
@@ -889,5 +899,5 @@ policies live in the companion test plan,
 | Diagnostics & debuggability | **3-hop drill-down (`ChangeFeedProcessorMonitor` → non-blocking `StatusRegistry` `status()` → `cfp.*` logs/Kusto), readable Cosmos JSON + direct fail-fast IDs (`cfp:<workload_key>:<record_id>`), both Cosmos `DiagnosticsHandler`s, uniform `cfp.lease_store_op`, and Java/.NET-parity `cfp.*` logs** | Makes leases directly queryable in Cosmos Portal Data Explorer, never blocks `/healthz` probes, keeps `WARN` compact single-line (Java `#49320`), exposes config/`container_rid`/`time_since_last_checkpoint`/`callback_duration_ms`, catches all 5 stuck-worker modes across all store backends, and omits secrets and document payloads. |
 | Cosmos lease physical IDs & scope naming | **Fail-fast validation (`cfp:<workload_key>:<record_id>`) using `workload_key` instead of `namespace` or silent escaping** | Canonical Cosmos RIDs already substitute `-` for `/` and never contain illegal item ID characters, so only caller-supplied `workload_name` (or direct `CosmosDbLeaseStore` callers) can introduce `/`, `\`, `?`, `#`, `:`, controls, or `> 1,023` bytes. Failing fast in `ChangeFeedProcessorBuilder::build()` and `CosmosDbLeaseStore` avoids silent escaping, removes the `percent-encoding` dependency, keeps Portal IDs readable, and names the shared workload partition key `workload_key` explicitly rather than the ambiguous `namespace`. |
 | Overlapping `start()` error | **`500 InternalServerError`** | Preserves existing PR #5689 contract while ensuring failed `start()` settles to `Stopped` before returning `Err`. |
-| Custom lease store setup | **`LeaseStoreOptions::Custom(Arc<dyn ChangeFeedLeaseStore>)`** | Per-processor selection (mirrors `CosmosDb`), compile-time safe, lets one singleton `CosmosClient` run multiple stores, keeps `CosmosClient`/`DriverOptions` clean, drops `DriverConfigured` and `From<Arc<CosmosDriver>>`, and maps cleanly to each language SDK's own `LeaseStoreOptions` over FFI. |
+| Custom lease store setup & internal SDK `CosmosDbLeaseStore` | **`LeaseStoreOptions::cosmos_db(lease_container)` (internal built-in `CosmosDbLeaseStore`) & `LeaseStoreOptions::custom(Arc<dyn ChangeFeedLeaseStore>)`** | Per-processor selection is compile-time safe, lets one singleton `CosmosClient` run multiple stores, keeps `CosmosClient`/`DriverOptions` clean, drops `DriverConfigured` and `From<Arc<CosmosDriver>>`, and maps cleanly to each language SDK's own `LeaseStoreOptions` over FFI. Keeping `CosmosDbLeaseStore` internal on `azure_data_cosmos` (not publicly exported, while remaining intact in `azure_data_cosmos_driver` for driver/native consumers) prevents wrapper or decorator code from polluting `NotApplied` vs. `Unknown` classification, physical IDs, or container validation, since `CosmosClient`'s `DiagnosticsHandler` and `FaultInjectionRule` already cover observability and fault injection. |
 | GA protection & C ABI | **SDK-owned `ChangeFeedMode`; defer native C ABI & SDK notification builder hooks** | Zero ungated GA diff; avoids freezing premature C ABI structs before a native processor exists. |

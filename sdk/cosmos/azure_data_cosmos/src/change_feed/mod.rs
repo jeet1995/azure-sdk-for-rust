@@ -13,8 +13,8 @@ mod processor;
 mod status;
 
 pub use lease_store::{
-    ChangeFeedLeaseStore, ConditionalOutcome, CosmosDbLeaseStore, CreateOutcome, LeaseStoreContext,
-    LeaseStoreError, LeaseStoreListPage, LeaseStoreOptions, LeaseStoreRecord,
+    ChangeFeedLeaseStore, ConditionalOutcome, CreateOutcome, LeaseStoreContext, LeaseStoreError,
+    LeaseStoreListPage, LeaseStoreOptions, LeaseStoreRecord,
 };
 pub use monitor::{
     ChangeFeedLagEstimate, ChangeFeedLeaseState, ChangeFeedPartitionLag, ChangeFeedProcessorMonitor,

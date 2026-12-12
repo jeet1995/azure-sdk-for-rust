@@ -6,7 +6,7 @@
 //!
 //! Covers:
 //! - `U-CFG-01`, `U-CFG-02` on `ChangeFeedProcessorBuilder::build()`
-//! - `E-WIRE-04` (TTL validation on both `CosmosDb` and `Custom(CosmosDbLeaseStore)` paths)
+//! - `E-WIRE-04` (Cosmos DB lease container `/id` + `defaultTtl` validation and custom `validate()` hook)
 //! - `E-WIRE-05` (`DiagnosticsHandler` on both monitored and lease `CosmosClient`s)
 //! - `E-MON-01`, `E-MON-02` (`ChangeFeedProcessorMonitor::leases()` with 0 source HTTP calls & `estimate_lag()`)
 //! - `E-OBS-01` (3-hop drill-down, hung callback `WaitingOnHostCallback`, handler error/panic replay, and compact single-line `cfp.*` logs)
@@ -18,8 +18,8 @@ use azure_data_cosmos::{
         ChangeFeedCheckpointPolicy, ChangeFeedLeaseActivity, ChangeFeedLeaseStore,
         ChangeFeedLeaseStoreKind, ChangeFeedProcessor, ChangeFeedProcessorBuilder,
         ChangeFeedProcessorContext, ChangeFeedProcessorMonitor, ChangeFeedProcessorState,
-        ConditionalOutcome, CosmosDbLeaseStore, CreateOutcome, LeaseStoreContext, LeaseStoreError,
-        LeaseStoreListPage, LeaseStoreOptions, LeaseStoreRecord,
+        ConditionalOutcome, CreateOutcome, LeaseStoreContext, LeaseStoreError, LeaseStoreListPage,
+        LeaseStoreOptions, LeaseStoreRecord,
     },
     diagnostics::{DiagnosticsContext, DiagnosticsHandler},
     models::ChangeFeedItem,
@@ -690,77 +690,82 @@ async fn e_obs_01_stuck_callback_status_handler_replay_and_structured_logs() {
     }));
 }
 
-/// Custom in-memory SDK `ChangeFeedLeaseStore` + `Custom(Arc::new(CosmosDbLeaseStore::new(...)))`
-/// both work cleanly, and `validate()` rejects positive `defaultTtl` on both paths (`E-WIRE-04`).
+/// Built-in Cosmos DB lease validation rejects non-`/id` PKs and positive `defaultTtl`,
+/// and custom `ChangeFeedLeaseStore` implementations run their `validate()` hook and
+/// process items end-to-end (`E-WIRE-04`).
 #[tokio::test]
-async fn custom_sdk_lease_store_and_ttl_validation_on_both_paths() {
+async fn cosmos_lease_container_validation_and_custom_lease_store() {
     let harness = setup_harness().await;
 
-    // 1) Non-`/id` lease container (monitored uses `/pk`) AND positive-TTL container
-    // rejected on BOTH CosmosDb and Custom(CosmosDbLeaseStore) paths (E-WIRE-04).
-    for lease_opts in [
+    // 1) Built-in Cosmos DB lease store rejects non-`/id` PK (monitored uses `/pk`)
+    //    and positive `defaultTtl` (`E-WIRE-04`).
+    let bad_pk_proc = ChangeFeedProcessorBuilder::new(
+        harness.monitored.clone(),
         LeaseStoreOptions::cosmos_db(harness.monitored.clone()),
-        LeaseStoreOptions::custom(Arc::new(CosmosDbLeaseStore::new(harness.monitored.clone()))),
-    ] {
-        let proc = ChangeFeedProcessorBuilder::new(
-            harness.monitored.clone(),
-            lease_opts,
-            "bad-pk-wl",
-            "worker-pk",
-            ChangeFeedMode::LatestVersion,
-            |_ctx, _items: Vec<ChangeFeedItem<OrderDoc>>| async { Ok(()) },
-        )
-        .build()
-        .unwrap();
-        let err = proc
-            .start()
-            .await
-            .expect_err("non-/id lease container must be rejected");
-        assert!(
-            err.to_string().contains("/id") && err.status().status_code() == StatusCode::BadRequest,
-            "unexpected error: {err}"
-        );
-    }
+        "bad-pk-wl",
+        "worker-pk",
+        ChangeFeedMode::LatestVersion,
+        |_ctx, _items: Vec<ChangeFeedItem<OrderDoc>>| async { Ok(()) },
+    )
+    .build()
+    .unwrap();
+    let err = bad_pk_proc
+        .start()
+        .await
+        .expect_err("non-/id lease container must be rejected");
+    assert!(
+        err.to_string().contains("/id") && err.status().status_code() == StatusCode::BadRequest,
+        "unexpected error: {err}"
+    );
 
     let ttl_container_name = "leases-with-ttl";
     let ttl_client = create_ttl_lease_container(&harness.emulator, ttl_container_name).await;
 
-    for lease_opts in [
-        LeaseStoreOptions::cosmos_db(ttl_client.clone()),
-        LeaseStoreOptions::custom(Arc::new(CosmosDbLeaseStore::new(ttl_client.clone()))),
-    ] {
-        let proc = ChangeFeedProcessorBuilder::new(
-            harness.monitored.clone(),
-            lease_opts,
-            "ttl-wl",
-            "worker-ttl",
-            ChangeFeedMode::LatestVersion,
-            |_ctx, _items: Vec<ChangeFeedItem<OrderDoc>>| async { Ok(()) },
-        )
-        .build()
-        .unwrap();
-        let err = proc
-            .start()
-            .await
-            .expect_err("positive defaultTtl lease container must be rejected");
-        assert!(
-            err.to_string().contains("defaultTtl")
-                && err.status().status_code() == StatusCode::BadRequest,
-            "unexpected error: {err}"
-        );
-    }
+    let ttl_proc = ChangeFeedProcessorBuilder::new(
+        harness.monitored.clone(),
+        LeaseStoreOptions::cosmos_db(ttl_client),
+        "ttl-wl",
+        "worker-ttl",
+        ChangeFeedMode::LatestVersion,
+        |_ctx, _items: Vec<ChangeFeedItem<OrderDoc>>| async { Ok(()) },
+    )
+    .build()
+    .unwrap();
+    let err = ttl_proc
+        .start()
+        .await
+        .expect_err("positive defaultTtl lease container must be rejected");
+    assert!(
+        err.to_string().contains("defaultTtl")
+            && err.status().status_code() == StatusCode::BadRequest,
+        "unexpected error: {err}"
+    );
 
-    // 2) Pure custom in-memory SDK `ChangeFeedLeaseStore` processes items end-to-end.
+    // 2) Pure custom in-memory SDK `ChangeFeedLeaseStore` exercises `validate()`
+    //    (both failing fast and succeeding) and processes items end-to-end.
     type MemoryRecordMap = HashMap<(String, String), (Vec<u8>, String)>;
 
     #[derive(Default)]
     struct CustomMemoryLeaseStore {
         records: Mutex<MemoryRecordMap>,
         next_etag: AtomicUsize,
+        validate_calls: AtomicUsize,
+        reject_validate: AtomicBool,
     }
 
     #[async_trait]
     impl ChangeFeedLeaseStore for CustomMemoryLeaseStore {
+        async fn validate(&self, _ctx: &LeaseStoreContext) -> Result<(), LeaseStoreError> {
+            self.validate_calls.fetch_add(1, Ordering::SeqCst);
+            if self.reject_validate.load(Ordering::SeqCst) {
+                return Err(LeaseStoreError::permanent(std::io::Error::other(
+                    "custom store validation rejected container",
+                ))
+                .with_write_not_applied());
+            }
+            Ok(())
+        }
+
         async fn read(
             &self,
             _ctx: &LeaseStoreContext,
@@ -850,6 +855,7 @@ async fn custom_sdk_lease_store_and_ttl_validation_on_both_paths() {
 
     write_orders(&harness.monitored, 100, 3).await;
     let custom_store = Arc::new(CustomMemoryLeaseStore::default());
+    custom_store.reject_validate.store(true, Ordering::SeqCst);
     let seen = Arc::new(Mutex::new(BTreeSet::<u64>::new()));
     let seen_cb = Arc::clone(&seen);
 
@@ -881,13 +887,59 @@ async fn custom_sdk_lease_store_and_ttl_validation_on_both_paths() {
         processor.status().config().lease_store_kind(),
         ChangeFeedLeaseStoreKind::Custom
     );
+
+    let validate_err = processor
+        .start()
+        .await
+        .expect_err("custom validate() failure must reject start()");
+    assert!(
+        validate_err
+            .to_string()
+            .contains("custom store validation rejected container"),
+        "unexpected custom validate error: {validate_err}"
+    );
+    assert_eq!(custom_store.validate_calls.load(Ordering::SeqCst), 1);
+
+    // Monitor also invokes custom store validate().
+    let monitor = ChangeFeedProcessorMonitor::new(
+        harness.monitored.clone(),
+        LeaseStoreOptions::custom(custom_store.clone()),
+        "custom-wl",
+        ChangeFeedMode::LatestVersion,
+    )
+    .unwrap();
+    let monitor_err = monitor
+        .leases()
+        .await
+        .expect_err("custom validate() failure must reject monitor.leases()");
+    assert!(
+        monitor_err
+            .to_string()
+            .contains("custom store validation rejected container"),
+        "unexpected custom monitor validate error: {monitor_err}"
+    );
+    assert_eq!(custom_store.validate_calls.load(Ordering::SeqCst), 2);
+
+    // Allow validation to pass and verify full end-to-end processing + monitoring.
+    custom_store.reject_validate.store(false, Ordering::SeqCst);
     processor
         .start()
         .await
-        .expect("custom store start succeeds");
+        .expect("custom store start succeeds once validate() passes");
+    assert!(custom_store.validate_calls.load(Ordering::SeqCst) >= 3);
     assert!(
         wait_until(Duration::from_secs(10), || seen.lock().unwrap().len() >= 3).await,
         "custom lease store must deliver all written items"
+    );
+    let custom_leases = monitor
+        .leases()
+        .await
+        .expect("custom store monitor.leases() succeeds");
+    assert_eq!(custom_leases.len(), processor.status().total_leases_seen());
+    assert!(!custom_leases.is_empty());
+    assert_eq!(
+        seen.lock().unwrap().iter().copied().collect::<Vec<_>>(),
+        vec![100, 101, 102]
     );
     processor.stop().await.expect("custom store stop succeeds");
 }
