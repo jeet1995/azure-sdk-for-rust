@@ -79,6 +79,7 @@ impl Backend for InMemoryBackend {
             Capability::SimpleSplitMerge,
             Capability::RegionControl,
             Capability::AccountIsolation,
+            Capability::FullFidelityChangeFeed,
         ];
         capabilities.extend_from_slice(profile.capabilities());
         capabilities
@@ -205,13 +206,13 @@ impl BackendAccount for InMemoryAccount {
 #[async_trait]
 impl Provisioner for InMemoryAccount {
     async fn create_database(&self, client: &CosmosClient, database: &str) -> SpecResult {
-        ControlPlaneProvisioner
+        ControlPlaneProvisioner::default()
             .create_database(client, database)
             .await
     }
 
     async fn delete_database(&self, client: &CosmosClient, database: &str) -> SpecResult {
-        ControlPlaneProvisioner
+        ControlPlaneProvisioner::default()
             .delete_database(client, database)
             .await
     }
@@ -265,13 +266,15 @@ impl Provisioner for InMemoryAccount {
             .lock()
             .unwrap()
             .remove(&Self::key(database, container));
-        ControlPlaneProvisioner
+        ControlPlaneProvisioner::default()
             .delete_container(client, database, container)
             .await
     }
 
     async fn list_databases(&self, client: &CosmosClient) -> SpecResult<Vec<String>> {
-        ControlPlaneProvisioner.list_databases(client).await
+        ControlPlaneProvisioner::default()
+            .list_databases(client)
+            .await
     }
 }
 

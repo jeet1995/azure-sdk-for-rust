@@ -1,15 +1,15 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Deduplicated Ready-Lease `PollQueue`, bounded Ready-Batch handoff, and `K`
+//! Deduplicated ready-lease scheduler, bounded batch handoff, and `K`
 //! reserve-before-poll driver poller workers.
 //!
-//! Implements Spec 0034 §6 and `U-ERR-06` in Spec 0035 §3.3.
+//! Implements Spec 0034: Change feed processor.
 //!
 //! # Layout
 //!
-//! 1. Deduplicated Ready-Lease `PollQueue` (FIFO + monotonic delay heap)
-//! 2. Ready-Batch channel handoff (`ReadyBatch`, `BatchAckHandle`)
+//! 1. Deduplicated ready-lease `PollQueue` (FIFO + monotonic delay heap)
+//! 2. Bounded batch handoff (`ReadyBatch`, `BatchAckHandle`)
 //! 3. `K` bounded reserve-before-poll driver poller loop
 
 use crate::{
@@ -366,11 +366,10 @@ impl PollQueue {
 // 2. Ready-Batch Channel Handoff
 // =============================================================================
 
-/// A non-empty change feed page ready for the SDK host loop (`next_batch()`).
+/// A non-empty change feed page ready for host callback dispatch.
 ///
-/// Holds one of the `K` poller buffer permits until [`BatchAckHandle::ack`],
-/// [`BatchAckHandle::abandon`], or [`Drop`] completes, mathematically bounding
-/// buffered pages in RAM to `<= K`.
+/// Holds one of the bounded poller buffer permits until [`BatchAckHandle::ack()`],
+/// [`BatchAckHandle::abandon()`], or [`Drop`] completes.
 pub struct ReadyBatch {
     /// Canonical lease ID (`<min>-<max>`).
     pub lease_token: String,
@@ -378,23 +377,52 @@ pub struct ReadyBatch {
     pub items: Vec<Bytes>,
     /// Source-read diagnostics captured for this page.
     pub diagnostics: Arc<DiagnosticsContext>,
-    /// Completion handle used to `ack()` or `abandon()` this batch.
+    /// Completion handle used to acknowledge or abandon this batch.
     pub ack_handle: BatchAckHandle,
     buffered_guard: Option<BufferedBatchGuard>,
 }
 
+impl std::fmt::Debug for ReadyBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadyBatch")
+            .field("lease_token", &self.lease_token)
+            .field("item_count", &self.items.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl ReadyBatch {
     /// Marks the batch as picked up by the host callback, transitioning its
-    /// status from `BufferedForHost` to `WaitingOnHostCallback` and decrementing
-    /// `buffered_batches`.
+    /// status from `BufferedForHost` to `WaitingOnHostCallback`, decrementing
+    /// `buffered_batches`, and arming `active_handler_count` tracking on the
+    /// accompanying [`BatchAckHandle`].
     pub(crate) fn mark_picked_up_by_host(&mut self) {
         if let Some(mut guard) = self.buffered_guard.take() {
             guard.disarm();
             guard.status.decrement_buffered_batches();
+            self.ack_handle.active_handler_guard =
+                Some(ActiveHandlerGuard::arm(guard.status.clone()));
             guard
                 .status
                 .set_lease_activity(&self.lease_token, LeaseActivity::WaitingOnHostCallback);
         }
+    }
+}
+
+struct ActiveHandlerGuard {
+    status: StatusRegistry,
+}
+
+impl ActiveHandlerGuard {
+    fn arm(status: StatusRegistry) -> Self {
+        status.increment_active_handlers();
+        Self { status }
+    }
+}
+
+impl Drop for ActiveHandlerGuard {
+    fn drop(&mut self) {
+        self.status.decrement_active_handlers();
     }
 }
 
@@ -427,9 +455,9 @@ impl Drop for BufferedBatchGuard {
 
 /// Exclusive completion handle for one [`ReadyBatch`].
 ///
-/// Releasing this handle (via [`ack`](Self::ack), [`abandon`](Self::abandon), or
-/// [`Drop`]) frees its `K`-bounded buffer permit and returns the lease to the
-/// back of `PollQueue` when still owned and open.
+/// Releasing this handle via [`ack()`](Self::ack), [`abandon()`](Self::abandon),
+/// [`abandon_with_failure()`](Self::abandon_with_failure), or [`Drop`] frees its
+/// buffer permit and schedules the lease for its next poll when still owned.
 pub struct BatchAckHandle {
     lease_id: String,
     next_continuation: Option<String>,
@@ -441,7 +469,18 @@ pub struct BatchAckHandle {
     status: StatusRegistry,
     clock: Clock,
     permit: Option<SemaphoreGuardArc>,
+    active_handler_guard: Option<ActiveHandlerGuard>,
     completed: bool,
+}
+
+impl std::fmt::Debug for BatchAckHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchAckHandle")
+            .field("lease_id", &self.lease_id)
+            .field("item_count", &self.item_count)
+            .field("completed", &self.completed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BatchAckHandle {
@@ -449,6 +488,7 @@ impl BatchAckHandle {
     /// progress according to its configured checkpoint policy.
     pub async fn ack(mut self, callback_duration: Duration) {
         self.completed = true;
+        self.active_handler_guard.take();
         let callback_completed_utc = self.clock.utc_now();
         let (reply_tx, reply_rx) = oneshot::channel();
         let send_ok = self
@@ -531,6 +571,7 @@ impl BatchAckHandle {
     /// at-least-once replay.
     pub fn abandon(mut self, reason: &str) {
         self.completed = true;
+        self.active_handler_guard.take();
         tracing::debug!(
             target: "cfp",
             event = "cfp.batch_abandoned",
@@ -553,6 +594,7 @@ impl BatchAckHandle {
 
 impl Drop for BatchAckHandle {
     fn drop(&mut self) {
+        self.active_handler_guard.take();
         self.permit.take();
         if !self.completed {
             // Untouched batch dropped (e.g. shutdown drain or dropped future):
@@ -610,7 +652,12 @@ pub(crate) async fn run_poller_worker(ctx: PollerContext) {
             return;
         };
 
-        if lease.lease_cancel.is_cancelled() || ctx.stop_signal.is_cancelled() {
+        if lease.lease_cancel.is_cancelled()
+            || ctx.stop_signal.is_cancelled()
+            || ctx
+                .status
+                .is_lease_expired(&lease.lease_id, ctx.config.lease_expiration_interval)
+        {
             drop(permit);
             continue;
         }
@@ -621,7 +668,12 @@ pub(crate) async fn run_poller_worker(ctx: PollerContext) {
         let poll_result = poll_lease_once(&ctx, &lease).await;
 
         // Discard late pages without Ack if ownership ended or shutdown began.
-        if lease.lease_cancel.is_cancelled() || ctx.stop_signal.is_cancelled() {
+        if lease.lease_cancel.is_cancelled()
+            || ctx.stop_signal.is_cancelled()
+            || ctx
+                .status
+                .is_lease_expired(&lease.lease_id, ctx.config.lease_expiration_interval)
+        {
             drop(permit);
             continue;
         }
@@ -719,6 +771,7 @@ pub(crate) async fn run_poller_worker(ctx: PollerContext) {
                         status: ctx.status.clone(),
                         clock: ctx.clock.clone(),
                         permit: Some(permit),
+                        active_handler_guard: None,
                         completed: false,
                     };
 
@@ -823,6 +876,10 @@ async fn poll_lease_once(
     let continuation = lease.continuation.clone();
     let max_item_count = ctx.config.max_item_count;
 
+    let status = ctx.status.clone();
+    let lease_id = lease.lease_id.clone();
+    let expiration_interval = ctx.config.lease_expiration_interval;
+
     // Race source read against both processor stop_signal and per-lease cancellation.
     let read_fut = execute_source_read(&ctx.clock, Some(&lease.lease_cancel), || {
         let source = Arc::clone(&source);
@@ -830,7 +887,15 @@ async fn poll_lease_once(
         let feed_range = feed_range.clone();
         let start_from = start_from.clone();
         let continuation = continuation.clone();
+        let status = status.clone();
+        let lease_id = lease_id.clone();
         async move {
+            if status.is_lease_expired(&lease_id, expiration_interval) {
+                return Err(crate::error::CosmosError::builder()
+                    .with_status(crate::error::CosmosStatus::new(StatusCode::RequestTimeout))
+                    .with_message("source change feed poll fenced by monotonic lease expiry")
+                    .build());
+            }
             source
                 .poll_range(
                     &container,

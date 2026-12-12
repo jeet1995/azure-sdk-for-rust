@@ -13,7 +13,13 @@ use azure_data_cosmos::fault_injection::{
     FaultInjectionConditionBuilder, FaultInjectionErrorType, FaultInjectionResultBuilder,
     FaultInjectionRule, FaultInjectionRuleBuilder, FaultOperationType,
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU32},
+        Arc,
+    },
+    time::Duration,
+};
 
 pub use azure_data_cosmos::fault_injection::FaultOperationType as Op;
 
@@ -27,6 +33,7 @@ pub struct Fault {
     delay: Option<Duration>,
     region: Option<RegionAlias>,
     times: Option<u32>,
+    enabled: Option<Arc<AtomicBool>>,
 }
 
 /// Every matching request waits `delay` before it is sent.
@@ -37,6 +44,7 @@ pub fn delay(operation: FaultOperationType, delay: Duration) -> Fault {
         delay: Some(delay),
         region: None,
         times: None,
+        enabled: None,
     }
 }
 
@@ -48,6 +56,7 @@ pub fn error(operation: FaultOperationType, error: FaultInjectionErrorType) -> F
         delay: None,
         region: None,
         times: None,
+        enabled: None,
     }
 }
 
@@ -66,6 +75,13 @@ impl Fault {
     /// Stops matching after `n` hits.
     pub fn times(mut self, n: u32) -> Self {
         self.times = Some(n);
+        self
+    }
+
+    /// Activates the rule only while `enabled` is `true`, allowing a spec to
+    /// finish setup or initial acquisition before arming the fault.
+    pub fn when_enabled(mut self, enabled: Arc<AtomicBool>) -> Self {
+        self.enabled = Some(enabled);
         self
     }
 
@@ -88,6 +104,9 @@ impl Fault {
             FaultInjectionRuleBuilder::new(id, result.build()).with_condition(condition.build());
         if let Some(n) = self.times {
             rule = rule.with_hit_limit(n);
+        }
+        if let Some(enabled) = self.enabled {
+            rule = rule.with_shared_state(enabled, Arc::new(AtomicU32::new(0)));
         }
         Ok(Arc::new(rule.build()))
     }

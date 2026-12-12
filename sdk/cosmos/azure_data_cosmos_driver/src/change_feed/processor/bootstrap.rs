@@ -112,11 +112,19 @@ pub(crate) struct Bootstrapper {
     clock: Clock,
 }
 
+/// Failure classification returned by [`Bootstrapper::bootstrap_with_outcome`].
+pub(crate) enum BootstrapFailure {
+    /// Cooperative cancellation completed cleanly with no `.lock` cleanup or
+    /// unknown-outcome mutation failure.
+    CancelledCleanly(CosmosError),
+    /// Real bootstrap, unknown-outcome mutation, or `.lock` cleanup failure.
+    Failed(CosmosError),
+}
+
 // =============================================================================
 // 2. Top-Level 7-Step Orchestration
 // =============================================================================
 
-#[allow(dead_code)] // Invoked by SupervisorActor in Slice 3.
 impl Bootstrapper {
     pub(crate) fn new(
         store: Arc<dyn ChangeFeedLeaseStore>,
@@ -132,13 +140,34 @@ impl Bootstrapper {
 
     /// Runs the 7-step bootstrap protocol and returns the refreshed source
     /// container reference and workload identity.
+    #[cfg(test)]
     pub(crate) async fn bootstrap(
         &self,
         config: &BootstrapConfig,
         cancellation: Option<&CancellationSignal>,
     ) -> crate::error::Result<BootstrappedWorkload> {
-        validate_workload_name(&config.workload_name)?;
-        validate_worker_name(&config.worker_name)?;
+        self.bootstrap_with_outcome(config, cancellation)
+            .await
+            .map_err(|failure| match failure {
+                BootstrapFailure::CancelledCleanly(err) | BootstrapFailure::Failed(err) => err,
+            })
+    }
+
+    /// Runs the 7-step bootstrap protocol, distinguishing clean cooperative
+    /// cancellation from real bootstrap or `.lock` cleanup failures.
+    pub(crate) async fn bootstrap_with_outcome(
+        &self,
+        config: &BootstrapConfig,
+        cancellation: Option<&CancellationSignal>,
+    ) -> Result<BootstrappedWorkload, BootstrapFailure> {
+        validate_workload_name(&config.workload_name).map_err(BootstrapFailure::Failed)?;
+        validate_worker_name(&config.worker_name).map_err(BootstrapFailure::Failed)?;
+
+        if cancellation.is_some_and(CancellationSignal::is_cancelled) {
+            return Err(BootstrapFailure::CancelledCleanly(cancelled_error(
+                "bootstrap cancelled before validation",
+            )));
+        }
 
         // Step 1: Validate lease store (on both CosmosDb and Custom paths) and
         // refresh the source container reference in case it was recreated.
@@ -147,10 +176,38 @@ impl Bootstrapper {
             async move { store.validate(&ctx).await }
         })
         .await
-        .map_err(|err| map_store_error("validate", err))?;
+        .map_err(|err| {
+            if cancellation.is_some_and(CancellationSignal::is_cancelled) {
+                BootstrapFailure::CancelledCleanly(cancelled_error(
+                    "bootstrap cancelled during lease store validation",
+                ))
+            } else {
+                BootstrapFailure::Failed(map_store_error("validate", err))
+            }
+        })?;
 
-        let container = self.topology.refresh_container(&config.container).await?;
-        let account_id = self.topology.resolve_account_id().await?;
+        let container = self
+            .topology
+            .refresh_container(&config.container)
+            .await
+            .map_err(|err| {
+                if cancellation.is_some_and(CancellationSignal::is_cancelled) {
+                    BootstrapFailure::CancelledCleanly(cancelled_error(
+                        "bootstrap cancelled during container refresh",
+                    ))
+                } else {
+                    BootstrapFailure::Failed(err)
+                }
+            })?;
+        let account_id = self.topology.resolve_account_id().await.map_err(|err| {
+            if cancellation.is_some_and(CancellationSignal::is_cancelled) {
+                BootstrapFailure::CancelledCleanly(cancelled_error(
+                    "bootstrap cancelled during account resolution",
+                ))
+            } else {
+                BootstrapFailure::Failed(err)
+            }
+        })?;
         let workload_identity = WorkloadIdentity {
             workload_name: config.workload_name.clone(),
             account_id,
@@ -171,7 +228,8 @@ impl Bootstrapper {
         if !config.lease_verification_enabled_on_restart
             && self
                 .read_and_validate_info(&session, cancellation)
-                .await?
+                .await
+                .map_err(|err| classify_bootstrap_error(err, cancellation))?
                 .is_some()
         {
             tracing::info!(
@@ -192,8 +250,10 @@ impl Bootstrapper {
 
         // Step 3: Acquire `.lock` with monotonic 60s expiry observation and
         // Gray & Cheriton pre-RPC monotonic anchor.
-        let (initial_lock_token, lock_acquired_monotonic) =
-            self.acquire_lock(&session, cancellation).await?;
+        let (initial_lock_token, lock_acquired_monotonic) = self
+            .acquire_lock(&session, cancellation)
+            .await
+            .map_err(|err| classify_bootstrap_error(err, cancellation))?;
 
         // Run the 15s `.lock` renewal loop concurrently with Steps 4-6 using
         // structured concurrency (zero detached tasks, zero per-create `.lock` reads).
@@ -253,8 +313,8 @@ impl Bootstrapper {
         let primary_result = match (body_result, renewal_loss_error) {
             (Ok(()), None) => Ok(()),
             // Lock-renewal loss triggers `body_cancel`; surface it as the root cause.
-            (_, Some(lost)) => Err(lost),
-            (Err(primary), None) => Err(primary),
+            (_, Some(lost)) => Err((lost, true)),
+            (Err(primary), None) => Err((primary, false)),
         };
 
         match (primary_result, cleanup_result) {
@@ -274,9 +334,18 @@ impl Bootstrapper {
                     workload_key: session.workload_key,
                 })
             }
-            (Ok(()), Err(cleanup_err)) => Err(cleanup_err),
-            (Err(primary_err), Ok(())) => Err(primary_err),
-            (Err(primary_err), Err(cleanup_err)) => {
+            (Ok(()), Err(cleanup_err)) => Err(BootstrapFailure::Failed(cleanup_err)),
+            (Err((primary_err, from_lock_loss)), Ok(())) => {
+                if !from_lock_loss
+                    && cancellation.is_some_and(CancellationSignal::is_cancelled)
+                    && is_cancelled_error(&primary_err)
+                {
+                    Err(BootstrapFailure::CancelledCleanly(primary_err))
+                } else {
+                    Err(BootstrapFailure::Failed(primary_err))
+                }
+            }
+            (Err((primary_err, _)), Err(cleanup_err)) => {
                 tracing::warn!(
                     target: "cfp",
                     event = "cfp.failure",
@@ -287,13 +356,15 @@ impl Bootstrapper {
                     error = %cleanup_err,
                     "failed to release bootstrap .lock after primary bootstrap failure"
                 );
-                Err(CosmosError::builder()
-                    .with_status(primary_err.status())
-                    .with_message(format!(
-                        "{primary_err}; additionally failed to release bootstrap .lock: {cleanup_err}"
-                    ))
-                    .with_source(primary_err)
-                    .build())
+                Err(BootstrapFailure::Failed(
+                    CosmosError::builder()
+                        .with_status(primary_err.status())
+                        .with_message(format!(
+                            "{primary_err}; additionally failed to release bootstrap .lock: {cleanup_err}"
+                        ))
+                        .with_source(primary_err)
+                        .build(),
+                ))
             }
         }
     }
@@ -424,7 +495,13 @@ impl Bootstrapper {
             async move { store.read(&ctx, &key, INFO_RECORD_ID).await }
         })
         .await
-        .map_err(|err| map_store_error("read_info", err))?;
+        .map_err(|err| {
+            if cancellation.is_some_and(CancellationSignal::is_cancelled) {
+                cancelled_error("bootstrap cancelled during .info read")
+            } else {
+                map_store_error("read_info", err)
+            }
+        })?;
 
         let Some(record) = record else {
             return Ok(None);
@@ -685,7 +762,13 @@ impl Bootstrapper {
             async move { store.read(&ctx, &key, LOCK_RECORD_ID).await }
         })
         .await
-        .map_err(|err| map_store_error("read_lock", err))?;
+        .map_err(|err| {
+            if cancellation.is_some_and(CancellationSignal::is_cancelled) {
+                cancelled_error("bootstrap cancelled while reading .lock")
+            } else {
+                map_store_error("read_lock", err)
+            }
+        })?;
 
         let Some(record) = record else {
             return Ok(None);
@@ -889,7 +972,13 @@ impl Bootstrapper {
                     async move { store.list(&ctx, &key, cont.as_deref(), None).await }
                 })
                 .await
-                .map_err(|err| map_store_error("list_leases", err))?;
+                .map_err(|err| {
+                    if cancellation.is_cancelled() {
+                        cancelled_error("bootstrap cancelled while listing leases")
+                    } else {
+                        map_store_error("list_leases", err)
+                    }
+                })?;
 
             for record in page.records {
                 match parse_coordination_record(
@@ -923,6 +1012,8 @@ impl Bootstrapper {
             feed_mode: session.feed_mode,
             feed_range: feed_range.clone(),
             owner: None,
+            owner_instance_id: None,
+            splitting: false,
             continuation_token: None,
             last_heartbeat_at: None,
             processed_at: None,
@@ -1307,6 +1398,22 @@ fn cancelled_error(message: &'static str) -> CosmosError {
         .build()
 }
 
+fn is_cancelled_error(err: &CosmosError) -> bool {
+    err.status().status_code() == StatusCode::RequestTimeout
+        && err.status().sub_status() == Some(status_codes::substatus::CLIENT_OPERATION_TIMEOUT)
+}
+
+fn classify_bootstrap_error(
+    err: CosmosError,
+    cancellation: Option<&CancellationSignal>,
+) -> BootstrapFailure {
+    if cancellation.is_some_and(CancellationSignal::is_cancelled) && is_cancelled_error(&err) {
+        BootstrapFailure::CancelledCleanly(err)
+    } else {
+        BootstrapFailure::Failed(err)
+    }
+}
+
 fn map_store_error(operation: &str, err: LeaseStoreError) -> CosmosError {
     if let Some(cosmos_err) = find_cosmos_error_in_chain(&err) {
         return cosmos_err.clone();
@@ -1612,6 +1719,8 @@ mod tests {
             feed_mode: ChangeFeedProcessorMode::LatestVersion,
             feed_range,
             owner: None,
+            owner_instance_id: None,
+            splitting: false,
             continuation_token: continuation_token.map(str::to_owned),
             last_heartbeat_at: None,
             processed_at: None,

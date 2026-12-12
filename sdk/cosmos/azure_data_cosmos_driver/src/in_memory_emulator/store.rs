@@ -229,10 +229,10 @@ fn apply_doc_to_partition(partition: &PhysicalPartition, doc: &StoredDocument, i
     // (lost LWW, no-op delete on absent doc, etc.). Without that guard,
     // every unique EPK that ever saw a failed write left a permanent empty
     // entry — slow leak under fuzz / churn loads.
-    let (should_apply, was_present) = {
+    let (should_apply, was_present, existing_body) = {
         let existing = docs.get(&doc.epk).and_then(|m| m.get(&doc.id));
         match existing {
-            None => (true, false),
+            None => (true, false, None),
             Some(e) => {
                 // LWW comparison on `(ts, lsn)` only — strictly greater wins.
                 // On a `(ts, lsn)` tie we keep the locally-stored doc (the
@@ -251,7 +251,11 @@ fn apply_doc_to_partition(partition: &PhysicalPartition, doc: &StoredDocument, i
                 // function, so the keep-local-on-tie rule still wins
                 // overall.
                 let cmp = (doc.ts, doc.lsn).cmp(&(e.ts, e.lsn));
-                (cmp == std::cmp::Ordering::Greater, true)
+                (
+                    cmp == std::cmp::Ordering::Greater,
+                    true,
+                    Some(e.body.clone()),
+                )
             }
         }
     };
@@ -277,6 +281,14 @@ fn apply_doc_to_partition(partition: &PhysicalPartition, doc: &StoredDocument, i
             .or_default()
             .insert(doc.id.clone(), doc.clone());
     }
+    let change_op = if is_delete {
+        ChangeLogOp::Delete
+    } else if was_present {
+        ChangeLogOp::Replace
+    } else {
+        ChangeLogOp::Create
+    };
+    partition.record_change_from_doc(doc, change_op, existing_body.as_ref());
     // Only bump local_lsn when the mutation actually lands. The per-region
     // local LSN is a count of *applied* writes; advancing it for stale
     // replications that lose the LWW comparison would emit session tokens
@@ -1993,6 +2005,8 @@ impl RegionStore {
         for state in containers.values() {
             for partition in &state.physical_partitions {
                 partition.documents.write().unwrap().clear();
+                partition.change_log.write().unwrap().clear();
+                partition.change_seq.store(0, Ordering::SeqCst);
                 partition.lsn.store(0, Ordering::SeqCst);
                 partition.local_lsn.store(0, Ordering::SeqCst);
             }
@@ -2026,6 +2040,12 @@ impl RegionStore {
                 };
                 *partition.documents.write().unwrap() =
                     source_partition.documents.read().unwrap().clone();
+                *partition.change_log.write().unwrap() =
+                    source_partition.change_log.read().unwrap().clone();
+                partition.change_seq.store(
+                    source_partition.change_seq.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
                 partition.lsn.store(
                     source_partition.lsn.load(Ordering::SeqCst),
                     Ordering::SeqCst,
@@ -2264,6 +2284,41 @@ impl ContainerState {
     }
 }
 
+/// Operation kind recorded in a partition's full-fidelity change log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChangeLogOp {
+    Create,
+    Replace,
+    Delete,
+}
+
+impl ChangeLogOp {
+    pub(crate) fn as_wire_str(self) -> &'static str {
+        match self {
+            ChangeLogOp::Create => "create",
+            ChangeLogOp::Replace => "replace",
+            ChangeLogOp::Delete => "delete",
+        }
+    }
+}
+
+/// One append-only change record for full-fidelity (`AllVersionsAndDeletes`)
+/// change feed reads.
+#[derive(Clone, Debug)]
+pub(crate) struct ChangeLogEntry {
+    /// Strictly monotonic per-partition sequence number used as the full-fidelity
+    /// continuation cursor key (independent of LSN rebases or batch shared LSNs).
+    pub seq: u64,
+    pub lsn: u64,
+    pub ts: u64,
+    pub epk: Epk,
+    pub id: String,
+    pub partition_key: Vec<serde_json::Value>,
+    pub operation: ChangeLogOp,
+    /// Post-change document body (`None` for deletes).
+    pub current: Option<serde_json::Value>,
+}
+
 /// A physical partition covering a range of EPK hash values.
 pub(crate) struct PhysicalPartition {
     pub id: u32,
@@ -2278,6 +2333,13 @@ pub(crate) struct PhysicalPartition {
     pub local_lsn: AtomicU64,
     pub vector_clock_version: AtomicU64,
     pub documents: RwLock<BTreeMap<Epk, BTreeMap<String, StoredDocument>>>,
+    /// Container partition key paths, used to populate `metadata.partitionKey`
+    /// on full-fidelity change log entries.
+    pub pk_paths: Vec<String>,
+    /// Monotonic sequence counter for `change_log` entries.
+    pub change_seq: AtomicU64,
+    /// Append-only full-fidelity change log (`Create`/`Replace`/`Delete`).
+    pub change_log: RwLock<Vec<ChangeLogEntry>>,
     pub session_state: SessionState,
     pub rid: String,
     pub rid_prefix: u32,
@@ -2294,6 +2356,40 @@ pub(crate) struct PhysicalPartition {
 }
 
 impl PhysicalPartition {
+    /// Appends one full-fidelity change record derived from `doc`.
+    ///
+    /// For deletes (`ChangeLogOp::Delete`), pass `deleted_body` so the deleted
+    /// item's partition key values can be extracted for `metadata.partitionKey`.
+    pub(crate) fn record_change_from_doc(
+        &self,
+        doc: &StoredDocument,
+        operation: ChangeLogOp,
+        deleted_body: Option<&serde_json::Value>,
+    ) {
+        let pk_source = match operation {
+            ChangeLogOp::Delete => deleted_body,
+            ChangeLogOp::Create | ChangeLogOp::Replace => Some(&doc.body),
+        };
+        let partition_key = pk_source
+            .map(|body| super::epk::extract_pk_json_values(body, &self.pk_paths))
+            .unwrap_or_default();
+        let current = match operation {
+            ChangeLogOp::Delete => None,
+            ChangeLogOp::Create | ChangeLogOp::Replace => Some(doc.body.clone()),
+        };
+        let seq = self.change_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.change_log.write().unwrap().push(ChangeLogEntry {
+            seq,
+            lsn: doc.lsn,
+            ts: doc.ts,
+            epk: doc.epk.clone(),
+            id: doc.id.clone(),
+            partition_key,
+            operation,
+            current,
+        });
+    }
+
     /// Copies this partition into a freshly seeded region.
     ///
     /// Documents and LSN counters carry over so the new region starts at the
@@ -2308,6 +2404,9 @@ impl PhysicalPartition {
             local_lsn: AtomicU64::new(self.local_lsn.load(Ordering::SeqCst)),
             vector_clock_version: AtomicU64::new(self.vector_clock_version.load(Ordering::SeqCst)),
             documents: RwLock::new(self.documents.read().unwrap().clone()),
+            pk_paths: self.pk_paths.clone(),
+            change_seq: AtomicU64::new(self.change_seq.load(Ordering::SeqCst)),
+            change_log: RwLock::new(self.change_log.read().unwrap().clone()),
             session_state: SessionState::new(),
             rid: self.rid.clone(),
             rid_prefix: self.rid_prefix,
@@ -2488,6 +2587,12 @@ fn create_partitions(
             None
         };
 
+        let pk_paths: Vec<String> = meta
+            .partition_key
+            .paths()
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
         partitions.push(PhysicalPartition {
             id: i,
             epk_min: min,
@@ -2496,6 +2601,9 @@ fn create_partitions(
             local_lsn: AtomicU64::new(0),
             vector_clock_version: AtomicU64::new(0),
             documents: RwLock::new(BTreeMap::new()),
+            pk_paths,
+            change_seq: AtomicU64::new(0),
+            change_log: RwLock::new(Vec::new()),
             session_state: SessionState::new(),
             rid,
             rid_prefix: i,
@@ -3252,6 +3360,19 @@ impl EmulatorStore {
                     None
                 };
 
+                // Redistribute full-fidelity change log entries by EPK so
+                // pre-split continuation tokens resume seamlessly on children.
+                let parent_change_seq = parent.change_seq.load(Ordering::SeqCst);
+                let mut log_1 = Vec::new();
+                let mut log_2 = Vec::new();
+                for entry in parent.change_log.read().unwrap().iter() {
+                    if entry.epk < midpoint {
+                        log_1.push(entry.clone());
+                    } else {
+                        log_2.push(entry.clone());
+                    }
+                }
+
                 // Per-region local LSN: child inherits *this* region's
                 // applied-mutation count + 1. Capturing globally on the
                 // preview pass would inflate non-write-region counts.
@@ -3265,6 +3386,9 @@ impl EmulatorStore {
                     local_lsn: AtomicU64::new(child_local_lsn),
                     vector_clock_version: AtomicU64::new(parent_version),
                     documents: RwLock::new(docs_1),
+                    pk_paths: parent.pk_paths.clone(),
+                    change_seq: AtomicU64::new(parent_change_seq),
+                    change_log: RwLock::new(log_1),
                     session_state: child1_session,
                     rid: child_rid_1.clone(),
                     rid_prefix: child_id_1,
@@ -3283,6 +3407,9 @@ impl EmulatorStore {
                     local_lsn: AtomicU64::new(child_local_lsn),
                     vector_clock_version: AtomicU64::new(parent_version),
                     documents: RwLock::new(docs_2),
+                    pk_paths: parent.pk_paths.clone(),
+                    change_seq: AtomicU64::new(parent_change_seq),
+                    change_log: RwLock::new(log_2),
                     session_state: child2_session,
                     rid: child_rid_2.clone(),
                     rid_prefix: child_id_2,
@@ -3720,6 +3847,26 @@ impl EmulatorStore {
                     None
                 };
 
+                // Merge full-fidelity change logs from both parents, preserving
+                // chronological order and assigning strictly increasing `seq` values.
+                let mut merged_log: Vec<ChangeLogEntry> = lower
+                    .change_log
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .chain(upper.change_log.read().unwrap().iter())
+                    .cloned()
+                    .collect();
+                merged_log.sort_by(|a, b| (a.ts, a.seq, &a.id).cmp(&(b.ts, b.seq, &b.id)));
+                let mut next_log_seq = 0u64;
+                for entry in &mut merged_log {
+                    next_log_seq += 1;
+                    entry.seq = next_log_seq;
+                }
+                let child_change_seq = next_log_seq
+                    .max(lower.change_seq.load(Ordering::SeqCst))
+                    .max(upper.change_seq.load(Ordering::SeqCst));
+
                 let child = PhysicalPartition {
                     id: child_id,
                     epk_min: merged_min.clone(),
@@ -3728,6 +3875,9 @@ impl EmulatorStore {
                     local_lsn: AtomicU64::new(child_local_lsn),
                     vector_clock_version: AtomicU64::new(child_version),
                     documents: RwLock::new(merged_docs),
+                    pk_paths: lower.pk_paths.clone(),
+                    change_seq: AtomicU64::new(child_change_seq),
+                    change_log: RwLock::new(merged_log),
                     session_state: merged_session,
                     rid: child_rid.clone(),
                     rid_prefix: child_id,

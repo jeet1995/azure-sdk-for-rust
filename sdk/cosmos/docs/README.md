@@ -71,6 +71,8 @@ directly by Rust source remain with their crates.
 | 0033 | Spec tests (`specs/0033-cosmos-spec-tests.md`) |
 | 0034 | Change feed processor (`specs/0034-change-feed-processor.md`) |
 | 0035 | Change feed processor test plan (`specs/0035-change-feed-processor-test-plan.md`) |
+| 0036 | Change feed processor multi-worker scaling and concurrent workloads (`specs/0036-change-feed-processor-multi-worker.md`) |
+| 0037 | Change feed processor multi-worker and concurrency test plan (`specs/0037-change-feed-processor-multi-worker-test-plan.md`) |
 
 ## Architecture decision records
 

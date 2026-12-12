@@ -7,7 +7,10 @@ use super::{
     remote::{Credential, EndpointAccount, VNextOptions},
     Backend, BackendAccount,
 };
-use crate::{config::EmulatorConfig, Capability, RegionMap, ServiceProfile, SpecResult};
+use crate::{
+    config::EmulatorConfig, provision::ControlPlaneProvisioner, Capability, RegionMap,
+    ServiceProfile, SpecResult,
+};
 use async_trait::async_trait;
 use azure_core::credentials::Secret;
 use azure_data_cosmos::{options::Region, RoutingStrategy};
@@ -80,6 +83,7 @@ impl Backend for EmulatorBackend {
             return Err(format!("the emulator cannot provide {profile}").into());
         }
         let regions = RegionMap::new(profile, |_| Some(EMULATOR_REGION))?;
+        let provisioner = ControlPlaneProvisioner::with_readiness_regions(regions.preferred());
         Ok(Arc::new(EndpointAccount {
             profile,
             regions,
@@ -88,6 +92,7 @@ impl Backend for EmulatorBackend {
             routing: RoutingStrategy::ProximityTo(EMULATOR_REGION),
             emulator_certificates: true,
             vnext_options: self.vnext_options,
+            provisioner,
         }))
     }
 }

@@ -47,7 +47,7 @@ impl LeaseStoreRecord {
     }
 }
 
-/// A single page of coordination records returned by [`ChangeFeedLeaseStore::list`].
+/// A single page of coordination records returned by [`ChangeFeedLeaseStore::list()`].
 #[derive(Clone, Default, PartialEq, Eq, SafeDebug)]
 #[non_exhaustive]
 pub struct LeaseStoreListPage {
@@ -67,8 +67,8 @@ impl LeaseStoreListPage {
     }
 }
 
-/// Result of an atomic create-if-absent operation on [`ChangeFeedLeaseStore::create`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Result of an atomic create-if-absent operation on [`ChangeFeedLeaseStore::create()`].
+#[derive(Clone, SafeDebug, PartialEq, Eq)]
 pub enum CreateOutcome {
     /// The record did not exist and was created with the returned concurrency token.
     Applied(String),
@@ -76,8 +76,8 @@ pub enum CreateOutcome {
     AlreadyExists,
 }
 
-/// Result of an ETag-conditional mutation on [`ChangeFeedLeaseStore::replace`] or [`ChangeFeedLeaseStore::delete`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Result of an ETag-conditional mutation on [`ChangeFeedLeaseStore::replace()`] or [`ChangeFeedLeaseStore::delete()`].
+#[derive(Clone, SafeDebug, PartialEq, Eq)]
 pub enum ConditionalOutcome<T> {
     /// The concurrency token matched and the mutation committed.
     Applied(T),
@@ -166,7 +166,7 @@ impl CancellationSignal {
 ///
 /// Carries the driver's monotonic deadline hint and cooperative cancellation
 /// signal so storage implementations can bound I/O cleanly.
-#[derive(Clone, Debug)]
+#[derive(Clone, SafeDebug)]
 #[non_exhaustive]
 pub struct LeaseStoreContext {
     clock: Clock,
@@ -208,7 +208,7 @@ impl LeaseStoreContext {
         self.deadline
     }
 
-    /// Returns the remaining monotonic time budget before [`Self::deadline`], if set.
+    /// Returns the remaining monotonic time budget before [`Self::deadline()`], if set.
     pub fn remaining_budget(&self) -> Option<Duration> {
         self.deadline
             .map(|deadline| deadline.saturating_duration_since(self.clock.now()))
@@ -236,7 +236,7 @@ impl LeaseStoreContext {
 ///
 /// Errors are **fail-safe by default**: failed mutations are treated as having
 /// an unknown write outcome unless explicitly marked with
-/// [`Self::with_write_not_applied`].
+/// [`Self::with_write_not_applied()`].
 #[derive(Clone)]
 pub struct LeaseStoreError {
     transient: bool,
@@ -249,7 +249,7 @@ impl LeaseStoreError {
     /// Creates a transient store error with an unknown write outcome.
     ///
     /// Reads and list calls may be retried; mutations are not blindly retried
-    /// unless [`Self::with_write_not_applied`] is also set.
+    /// unless [`Self::with_write_not_applied()`] is also set.
     pub fn transient(source: impl Into<Box<dyn StdError + Send + Sync + 'static>>) -> Self {
         Self {
             transient: true,
@@ -313,8 +313,7 @@ impl fmt::Debug for LeaseStoreError {
             .field("transient", &self.transient)
             .field("write_not_applied", &self.write_not_applied)
             .field("retry_after", &self.retry_after)
-            .field("source", &self.source)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

@@ -61,6 +61,7 @@ pub(super) struct EndpointAccount {
     /// Accept the emulator's self-signed certificate.
     pub emulator_certificates: bool,
     pub vnext_options: Option<VNextOptions>,
+    pub provisioner: ControlPlaneProvisioner,
 }
 
 impl EndpointAccount {
@@ -134,14 +135,14 @@ impl BackendAccount for EndpointAccount {
     }
 
     fn provisioner(&self) -> &dyn Provisioner {
-        &ControlPlaneProvisioner
+        &self.provisioner
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Credential, EndpointAccount, VNextOptions};
-    use crate::{RegionMap, ServiceProfile, SpecResult};
+    use crate::{provision::ControlPlaneProvisioner, RegionMap, ServiceProfile, SpecResult};
     use azure_core::credentials::Secret;
     use azure_data_cosmos::{options::Region, RoutingStrategy};
 
@@ -149,17 +150,20 @@ mod tests {
         emulator_certificates: bool,
         vnext_options: Option<VNextOptions>,
     ) -> EndpointAccount {
+        let regions = RegionMap::new(ServiceProfile::SingleRegion, |_| {
+            Some(Region::SOUTH_CENTRAL_US)
+        })
+        .unwrap();
+        let provisioner = ControlPlaneProvisioner::with_readiness_regions(regions.preferred());
         EndpointAccount {
             profile: ServiceProfile::SingleRegion,
-            regions: RegionMap::new(ServiceProfile::SingleRegion, |_| {
-                Some(Region::SOUTH_CENTRAL_US)
-            })
-            .unwrap(),
+            regions,
             endpoint: "https://localhost:8081/".into(),
             credential: Credential::Key(Secret::new("test-key")),
             routing: RoutingStrategy::ProximityTo(Region::SOUTH_CENTRAL_US),
             emulator_certificates,
             vnext_options,
+            provisioner,
         }
     }
 

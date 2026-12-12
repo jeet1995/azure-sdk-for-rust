@@ -3,13 +3,11 @@
 
 //! Public [`ChangeFeedProcessorBuilder`] and [`ChangeFeedProcessor`] host loop.
 //!
-//! Implements Spec 0034 §§3, 6, 9, and 10.
-//!
 //! # Layout
 //!
 //! 1. `ChangeFeedProcessorBuilder<T>` (local `400 BadRequest` validation only)
 //! 2. `ChangeFeedProcessor<T>` (lifecycle `start`, `stop`, `is_started`, `status`, `Drop`)
-//! 3. Serial 1-permit host dispatch loop (`ChangeFeedItem<T>` decode & panic isolation)
+//! 3. Internal `K`-bounded parallel host dispatch loop (`ChangeFeedItem<T>` decode & panic isolation)
 
 use crate::{
     change_feed::{
@@ -24,7 +22,7 @@ use crate::{
     models::ChangeFeedItem,
     options::{ChangeFeedMode, ChangeFeedStartFrom, MaxItemCountHint},
 };
-use azure_core::fmt::SafeDebug;
+use azure_core::{fmt::SafeDebug, time::OffsetDateTime};
 use azure_data_cosmos_driver::change_feed::processor::{
     ChangeFeedProcessorConfig as DriverConfig, DriverProcessorRuntime, ReadyBatch,
 };
@@ -40,11 +38,11 @@ use std::{
     error::Error as StdError,
     future::Future,
     marker::PhantomData,
+    num::NonZeroUsize,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use time::OffsetDateTime;
 use tracing::instrument::WithSubscriber;
 
 // =============================================================================
@@ -61,9 +59,9 @@ type ErasedBatchHandler<T> = Arc<
         + 'static,
 >;
 
-/// Builder for a single-worker [`ChangeFeedProcessor<T>`].
+/// Builder for a [`ChangeFeedProcessor<T>`].
 ///
-/// [`build`](Self::build) validates all options locally and returns `400 BadRequest`
+/// [`Self::build()`] validates all options locally and returns `400 BadRequest`
 /// on invalid configuration without performing any network I/O or panicking.
 #[derive(SafeDebug)]
 pub struct ChangeFeedProcessorBuilder<T>
@@ -91,8 +89,8 @@ where
     ///   to an individual worker instance.
     /// - `mode`: SDK-owned [`ChangeFeedMode`] (`LatestVersion` or
     ///   `AllVersionsAndDeletes`).
-    /// - `handler`: async callback invoked serially per batch with
-    ///   `Send + Sync + 'static` bounds.
+    /// - `handler`: async callback invoked concurrently across distinct
+    ///   partitions (serially within each partition) with `Send + Sync + 'static` bounds.
     pub fn new<F, Fut>(
         monitored_container: ContainerClient,
         lease_store: LeaseStoreOptions,
@@ -172,6 +170,42 @@ where
         self
     }
 
+    /// Sets the monotonic interval between periodic lease balancing scans
+    /// (default: `10s`, min: `1s`, max: `lease_expiration_interval / 2`).
+    pub fn with_lease_acquire_interval(mut self, interval: Duration) -> Self {
+        self.config.lease_acquire_interval = Some(interval);
+        self
+    }
+
+    /// Sets the minimum target lease count floor for this worker (default: `0`).
+    ///
+    /// If [`Self::with_max_scale_count`] is also set, `min` must not exceed `max`.
+    pub fn with_min_scale_count(mut self, min: usize) -> Self {
+        self.config.min_scale_count = min;
+        self
+    }
+
+    /// Sets the maximum number of leases this worker may own simultaneously
+    /// (default: unlimited).
+    ///
+    /// If [`Self::with_min_scale_count`] is also set, `min` must not exceed `max`.
+    pub fn with_max_scale_count(mut self, max: NonZeroUsize) -> Self {
+        self.config.max_scale_count = Some(max);
+        self
+    }
+
+    /// Sets the maximum number of available (unowned or expired) leases this
+    /// worker may acquire in a single scan cycle.
+    ///
+    /// When omitted, a lone worker acquires all available leases immediately
+    /// while a worker sharing the workload with active peers acquires at most
+    /// `1` available lease per cycle. Active stealing is always capped at `1`
+    /// lease per scan regardless of this setting.
+    pub fn with_max_leases_to_acquire_per_cycle(mut self, max: NonZeroUsize) -> Self {
+        self.config.max_leases_to_acquire_per_cycle = Some(max);
+        self
+    }
+
     /// Enables full-keyspace lease coverage re-verification on restart even when
     /// the `.info` marker already exists (default: `false`).
     pub fn with_lease_verification_enabled_on_restart(mut self, enabled: bool) -> Self {
@@ -181,7 +215,14 @@ where
 
     /// Validates all options locally and constructs the [`ChangeFeedProcessor<T>`].
     ///
-    /// Performs zero network I/O and returns `400 BadRequest` on invalid configuration.
+    /// Performs zero network I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns `400 BadRequest` if `workload_name` or `worker_name` is invalid,
+    /// if `start_from` is incompatible with `mode`, if `max_item_count` is zero,
+    /// or if lease renewal, expiration, or deferred checkpoint intervals fail
+    /// validation.
     pub fn build(mut self) -> crate::Result<ChangeFeedProcessor<T>> {
         let (driver_store, store_kind) = resolve_driver_lease_store(&self.lease_store);
         self.config.lease_store_kind = store_kind;
@@ -251,11 +292,51 @@ struct HostLoopState {
     stopping: Option<Shared<BoxFuture<'static, Result<(), SharedStopError>>>>,
 }
 
-/// Single-worker Azure Cosmos DB Change Feed Processor.
+/// Azure Cosmos DB Change Feed Processor.
 ///
-/// Manages lease bootstrap, ownership acquisition, monotonic heartbeats,
-/// partition split/merge recovery, checkpointing, and serial host callback
-/// dispatch for one monitored container.
+/// Manages lease bootstrap, ownership acquisition and load balancing, monotonic
+/// heartbeats, partition split/merge recovery, checkpointing, and bounded
+/// parallel host callback dispatch for one monitored container.
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// use azure_data_cosmos::{
+///     change_feed::{ChangeFeedProcessor, LeaseStoreOptions},
+///     clients::ContainerClient,
+///     options::ChangeFeedMode,
+/// };
+/// use serde::Deserialize;
+///
+/// #[derive(Debug, Deserialize)]
+/// struct Order {
+///     id: String,
+/// }
+///
+/// # async fn example(
+/// #     monitored: ContainerClient,
+/// #     leases: ContainerClient,
+/// # ) -> Result<(), Box<dyn std::error::Error>> {
+/// let processor = ChangeFeedProcessor::<Order>::builder(
+///     monitored,
+///     LeaseStoreOptions::cosmos_db(leases),
+///     "orders",
+///     "worker-1",
+///     ChangeFeedMode::LatestVersion,
+///     |ctx, items| async move {
+///         println!("lease {} delivered {} items", ctx.lease_token(), items.len());
+///         Ok(())
+///     },
+/// )
+/// .with_start_from_beginning()
+/// .build()?;
+///
+/// processor.start().await?;
+/// // Run until shutdown is signaled, then flush checkpoints and release leases.
+/// processor.stop().await?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(SafeDebug)]
 pub struct ChangeFeedProcessor<T>
 where
@@ -272,7 +353,7 @@ impl<T> ChangeFeedProcessor<T>
 where
     T: DeserializeOwned + Send + 'static,
 {
-    /// Convenience alias for [`ChangeFeedProcessorBuilder::new`].
+    /// Convenience alias for [`ChangeFeedProcessorBuilder::new()`].
     pub fn builder<F, Fut>(
         monitored_container: ContainerClient,
         lease_store: LeaseStoreOptions,
@@ -295,14 +376,20 @@ where
         )
     }
 
-    /// Starts the processor (validating the lease store, bootstrapping workload
-    /// leases if needed, and launching background polling and callback dispatch).
+    /// Starts the processor by validating the lease store, bootstrapping
+    /// workload leases if needed, and launching background polling and
+    /// callback dispatch.
     ///
-    /// - No-op `Ok(())` if already running.
-    /// - Returns `500 InternalServerError` if a `start()` or `stop()` transition
-    ///   is already in progress.
-    /// - Settles back to `Stopped` before returning `Err` so an immediate retry
-    ///   can start cleanly.
+    /// Calling `start()` while already running is a no-op returning `Ok(())`.
+    /// On failure, the processor settles back to
+    /// [`ChangeFeedProcessorState::Stopped`](crate::change_feed::ChangeFeedProcessorState::Stopped)
+    /// before returning `Err` so an immediate retry can succeed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `500 InternalServerError` if a `start()` or `stop()` transition
+    /// is already in progress, `408 RequestTimeout` if cancelled by `stop()`,
+    /// or the underlying lease store or service error if bootstrap fails.
     pub async fn start(&self) -> crate::Result<()> {
         {
             let guard = self.host_loop.lock().unwrap_or_else(|e| e.into_inner());
@@ -360,10 +447,15 @@ where
 
     /// Gracefully stops the processor: closes admission, cooperatively cancels
     /// pending callbacks without advancing progress, atomically flushes dirty
-    /// Deferred progress + releases every owned lease, and awaits full task join.
+    /// Deferred progress and releases every owned lease, and awaits full task join.
     ///
     /// Concurrent and repeated `stop()` calls share one completion future, and
     /// dropping the returned future leaves background cleanup running to completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if flushing dirty Deferred progress or releasing the
+    /// bootstrap lock fails during shutdown.
     pub async fn stop(&self) -> crate::Result<()> {
         let stop_shared = {
             let mut guard = self.host_loop.lock().unwrap_or_else(|e| e.into_inner());
@@ -387,18 +479,21 @@ where
                 let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
                 // Spawn teardown BEFORE awaiting so dropping `stop().await`
-                // still completes driver shutdown, joins the host loop, and
-                // clears `stopping` without touching any newer generation.
+                // still joins all in-flight callbacks, completes driver
+                // shutdown, and clears `stopping` without touching a newer generation.
                 drop(
                     azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
                         async move {
+                            // Join the host dispatcher and all <= K active callback
+                            // wrappers FIRST so zero user callbacks remain running and
+                            // no racing callback can ack() during lease release.
+                            if let Some(join) = host_join {
+                                join.await;
+                            }
                             let stop_result = runtime
                                 .stop()
                                 .await
                                 .map_err(|e| SharedStopError::from_cosmos_error(&e));
-                            if let Some(join) = host_join {
-                                join.await;
-                            }
                             {
                                 let mut state = host_loop.lock().unwrap_or_else(|e| e.into_inner());
                                 state.stopping = None;
@@ -461,7 +556,7 @@ where
 }
 
 // =============================================================================
-// 3. Serial 1-Permit Host Dispatch Loop
+// 3. Internal K-Bounded Parallel Host Callback Dispatcher
 // =============================================================================
 
 async fn run_host_loop<T>(
@@ -474,8 +569,14 @@ async fn run_host_loop<T>(
     T: DeserializeOwned + Send + 'static,
 {
     let cancel_shared = cancel_rx.shared();
+    // Bounded automatically to <= K entries because each `ReadyBatch`'s
+    // `BatchAckHandle` holds one of the driver's K poller permits until
+    // `ack()`, `abandon()`, or `Drop`.
+    let mut in_flight: Vec<oneshot::Receiver<()>> = Vec::new();
 
     loop {
+        in_flight.retain_mut(|rx| matches!(rx.try_recv(), Ok(None)));
+
         let next_batch = {
             let batch_fut = runtime.next_batch();
             let cancel_fut = cancel_shared.clone();
@@ -483,189 +584,235 @@ async fn run_host_loop<T>(
             pin_mut!(cancel_fut);
             match future::select(batch_fut, cancel_fut).await {
                 Either::Left((batch, _)) => batch,
-                Either::Right((_, _)) => return,
+                Either::Right((_, _)) => break,
             }
         };
 
         let Some(batch) = next_batch else {
-            return;
+            break;
         };
 
-        let ReadyBatch {
-            lease_token,
-            items,
-            diagnostics,
-            ack_handle,
-            ..
-        } = batch;
+        if cancel_shared.peek().is_some() {
+            drop(batch);
+            break;
+        }
+
         let container_rid = runtime.status().container_rid.unwrap_or_default();
-        let source_activity_id = diagnostics.activity_id().to_string();
+        let handler = Arc::clone(&handler);
+        let workload_name = workload_name.clone();
+        let worker_name = worker_name.clone();
+        let cancel_shared = cancel_shared.clone();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
-        // Decode raw JSON slices and drop the raw `Vec<Bytes>` buffer BEFORE
-        // invoking the user callback so HTTP response bytes aren't pinned in RAM
-        // while a slow handler runs.
-        let decoded: Result<Vec<ChangeFeedItem<T>>, _> = items
-            .into_iter()
-            .map(|raw_item| serde_json::from_slice::<ChangeFeedItem<T>>(&raw_item))
-            .collect();
-        let decoded = match decoded {
-            Ok(items) => items,
-            Err(err) => {
-                // Redact raw JSON token fragments from decode errors (privacy boundary):
-                // log error classification and line/column only.
-                let safe_msg = format!(
-                    "JSON {:?} error at line {}, column {}",
-                    err.classify(),
-                    err.line(),
-                    err.column()
-                );
-                tracing::warn!(
-                    target: "cfp",
-                    event = "cfp.failure",
-                    workload_name = %workload_name,
-                    worker_name = %worker_name,
-                    container_rid = %container_rid,
-                    lease_token = %lease_token,
-                    phase = "decode",
-                    activity_id = %source_activity_id,
-                    is_transient = false,
-                    error = %safe_msg,
-                    "failed to deserialize change feed item; abandoning batch for replay"
-                );
-                ack_handle.abandon_with_failure(
-                    "decode",
-                    None,
-                    None,
-                    Some(source_activity_id),
-                    false,
-                    safe_msg,
-                );
-                continue;
-            }
-        };
+        drop(
+            azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
+                async move {
+                    execute_batch_callback(
+                        batch,
+                        handler,
+                        workload_name,
+                        worker_name,
+                        container_rid,
+                        cancel_shared,
+                    )
+                    .await;
+                    let _ = done_tx.send(());
+                }
+                .with_subscriber(dispatch),
+            )),
+        );
 
-        let ctx = ChangeFeedProcessorContext::new(lease_token.clone(), diagnostics);
-        let started = Instant::now();
+        in_flight.push(done_rx);
+    }
 
-        let fut_result = catch_unwind(AssertUnwindSafe(|| handler(ctx, decoded)));
-        let callback_fut = match fut_result {
-            Ok(fut) => fut,
-            Err(payload) => {
-                let detail = sanitize_single_line(&panic_payload_message(payload));
-                let backtrace = Backtrace::capture();
-                tracing::error!(
-                    target: "cfp",
-                    event = "cfp.failure",
-                    workload_name = %workload_name,
-                    worker_name = %worker_name,
-                    container_rid = %container_rid,
-                    lease_token = %lease_token,
-                    phase = "handler_panic",
-                    activity_id = %source_activity_id,
-                    is_transient = false,
-                    error = %detail,
-                    backtrace = %backtrace,
-                    "change feed handler panicked synchronously; abandoning batch for replay"
-                );
-                ack_handle.abandon_with_failure(
-                    "handler_panic",
-                    None,
-                    None,
-                    Some(source_activity_id),
-                    false,
-                    detail,
-                );
-                continue;
-            }
-        };
+    // Drain and join all <= K tracked callback wrappers before returning so
+    // stop() guarantees zero callbacks are still executing.
+    for rx in in_flight {
+        let _ = rx.await;
+    }
+}
 
-        // Race the user callback against cooperative stop cancellation while
-        // isolating asynchronous panics via `catch_unwind`.
-        let outcome = {
-            let guarded = AssertUnwindSafe(callback_fut).catch_unwind();
-            let cancel_fut = cancel_shared.clone();
-            pin_mut!(guarded);
-            pin_mut!(cancel_fut);
-            match future::select(guarded, cancel_fut).await {
-                Either::Left((res, _)) => Some(res),
-                Either::Right((_, _)) => None,
-            }
-        };
+async fn execute_batch_callback<T>(
+    batch: ReadyBatch,
+    handler: ErasedBatchHandler<T>,
+    workload_name: String,
+    worker_name: String,
+    container_rid: String,
+    cancel_shared: Shared<oneshot::Receiver<()>>,
+) where
+    T: DeserializeOwned + Send + 'static,
+{
+    let ReadyBatch {
+        lease_token,
+        items,
+        diagnostics,
+        ack_handle,
+        ..
+    } = batch;
+    let source_activity_id = diagnostics.activity_id().to_string();
 
-        let elapsed = started.elapsed();
+    // Decode raw JSON slices and drop the raw `Vec<Bytes>` buffer BEFORE
+    // invoking the user callback so HTTP response bytes aren't pinned in RAM
+    // while a slow handler runs.
+    let decoded: Result<Vec<ChangeFeedItem<T>>, _> = items
+        .into_iter()
+        .map(|raw_item| serde_json::from_slice::<ChangeFeedItem<T>>(&raw_item))
+        .collect();
+    let decoded = match decoded {
+        Ok(items) => items,
+        Err(err) => {
+            let safe_msg = format!(
+                "JSON {:?} error at line {}, column {}",
+                err.classify(),
+                err.line(),
+                err.column()
+            );
+            tracing::warn!(
+                target: "cfp",
+                event = "cfp.failure",
+                workload_name = %workload_name,
+                worker_name = %worker_name,
+                container_rid = %container_rid,
+                lease_token = %lease_token,
+                phase = "decode",
+                activity_id = %source_activity_id,
+                is_transient = false,
+                error = %safe_msg,
+                "failed to deserialize change feed item; abandoning batch for replay"
+            );
+            ack_handle.abandon_with_failure(
+                "decode",
+                None,
+                None,
+                Some(source_activity_id),
+                false,
+                safe_msg,
+            );
+            return;
+        }
+    };
 
-        match outcome {
-            None => {
-                // Cooperative shutdown cancelled an in-flight callback: drop
-                // `ack_handle` without calling `ack()` so progress does not advance.
-                drop(ack_handle);
-                return;
-            }
-            Some(Ok(Ok(()))) => {
-                ack_handle.ack(elapsed).await;
-            }
-            Some(Ok(Err(err))) => {
-                let status = err.status();
-                let status_code = u16::from(status.status_code());
-                let sub_status = status.sub_status().map(|s| u32::from(s.value()));
-                let activity_id = err
-                    .diagnostics()
-                    .map(|d| d.activity_id().to_string())
-                    .unwrap_or(source_activity_id);
-                let is_transient = status.is_transient();
-                let chain = format_error_chain(&err);
-                tracing::warn!(
-                    target: "cfp",
-                    event = "cfp.failure",
-                    workload_name = %workload_name,
-                    worker_name = %worker_name,
-                    container_rid = %container_rid,
-                    lease_token = %lease_token,
-                    phase = "handler",
-                    duration_ms = elapsed.as_millis() as u64,
-                    status_code,
-                    sub_status = sub_status.unwrap_or(0),
-                    activity_id = %activity_id,
-                    is_transient,
-                    error = %chain,
-                    "change feed handler returned error; abandoning batch for replay"
-                );
-                ack_handle.abandon_with_failure(
-                    "handler",
-                    Some(status_code),
-                    sub_status,
-                    Some(activity_id),
-                    is_transient,
-                    chain,
-                );
-            }
-            Some(Err(payload)) => {
-                let detail = sanitize_single_line(&panic_payload_message(payload));
-                let backtrace = Backtrace::capture();
-                tracing::error!(
-                    target: "cfp",
-                    event = "cfp.failure",
-                    workload_name = %workload_name,
-                    worker_name = %worker_name,
-                    container_rid = %container_rid,
-                    lease_token = %lease_token,
-                    phase = "handler_panic",
-                    duration_ms = elapsed.as_millis() as u64,
-                    activity_id = %source_activity_id,
-                    is_transient = false,
-                    error = %detail,
-                    backtrace = %backtrace,
-                    "change feed handler panicked asynchronously; abandoning batch for replay"
-                );
-                ack_handle.abandon_with_failure(
-                    "handler_panic",
-                    None,
-                    None,
-                    Some(source_activity_id),
-                    false,
-                    detail,
-                );
-            }
+    let ctx = ChangeFeedProcessorContext::new(lease_token.clone(), diagnostics);
+    let started = Instant::now();
+
+    let fut_result = catch_unwind(AssertUnwindSafe(|| handler(ctx, decoded)));
+    let callback_fut = match fut_result {
+        Ok(fut) => fut,
+        Err(payload) => {
+            let detail = sanitize_single_line(&panic_payload_message(payload));
+            let backtrace = Backtrace::capture();
+            tracing::error!(
+                target: "cfp",
+                event = "cfp.failure",
+                workload_name = %workload_name,
+                worker_name = %worker_name,
+                container_rid = %container_rid,
+                lease_token = %lease_token,
+                phase = "handler_panic",
+                activity_id = %source_activity_id,
+                is_transient = false,
+                error = %detail,
+                backtrace = %backtrace,
+                "change feed handler panicked synchronously; abandoning batch for replay"
+            );
+            ack_handle.abandon_with_failure(
+                "handler_panic",
+                None,
+                None,
+                Some(source_activity_id),
+                false,
+                detail,
+            );
+            return;
+        }
+    };
+
+    // Race the user callback against cooperative stop cancellation while
+    // isolating asynchronous panics via `catch_unwind`.
+    let outcome = {
+        let guarded = AssertUnwindSafe(callback_fut).catch_unwind();
+        let cancel_fut = cancel_shared.clone();
+        pin_mut!(guarded);
+        pin_mut!(cancel_fut);
+        match future::select(guarded, cancel_fut).await {
+            Either::Left((res, _)) => Some(res),
+            Either::Right((_, _)) => None,
+        }
+    };
+
+    let elapsed = started.elapsed();
+
+    match outcome {
+        None => {
+            // Cooperative shutdown cancelled an in-flight callback: drop
+            // `ack_handle` without calling `ack()` so progress does not advance.
+            drop(ack_handle);
+        }
+        Some(Ok(Ok(()))) => {
+            ack_handle.ack(elapsed).await;
+        }
+        Some(Ok(Err(err))) => {
+            let status = err.status();
+            let status_code = u16::from(status.status_code());
+            let sub_status = status.sub_status().map(|s| u32::from(s.value()));
+            let activity_id = err
+                .diagnostics()
+                .map(|d| d.activity_id().to_string())
+                .unwrap_or(source_activity_id);
+            let is_transient = status.is_transient();
+            let chain = format_error_chain(&err);
+            tracing::warn!(
+                target: "cfp",
+                event = "cfp.failure",
+                workload_name = %workload_name,
+                worker_name = %worker_name,
+                container_rid = %container_rid,
+                lease_token = %lease_token,
+                phase = "handler",
+                duration_ms = elapsed.as_millis() as u64,
+                status_code,
+                sub_status = sub_status.unwrap_or(0),
+                activity_id = %activity_id,
+                is_transient,
+                error = %chain,
+                "change feed handler returned error; abandoning batch for replay"
+            );
+            ack_handle.abandon_with_failure(
+                "handler",
+                Some(status_code),
+                sub_status,
+                Some(activity_id),
+                is_transient,
+                chain,
+            );
+        }
+        Some(Err(payload)) => {
+            let detail = sanitize_single_line(&panic_payload_message(payload));
+            let backtrace = Backtrace::capture();
+            tracing::error!(
+                target: "cfp",
+                event = "cfp.failure",
+                workload_name = %workload_name,
+                worker_name = %worker_name,
+                container_rid = %container_rid,
+                lease_token = %lease_token,
+                phase = "handler_panic",
+                duration_ms = elapsed.as_millis() as u64,
+                activity_id = %source_activity_id,
+                is_transient = false,
+                error = %detail,
+                backtrace = %backtrace,
+                "change feed handler panicked asynchronously; abandoning batch for replay"
+            );
+            ack_handle.abandon_with_failure(
+                "handler_panic",
+                None,
+                None,
+                Some(source_activity_id),
+                false,
+                detail,
+            );
         }
     }
 }

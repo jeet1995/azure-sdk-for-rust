@@ -30,6 +30,9 @@ pub enum Capability {
     MultiWrite,
     /// A dedicated account can be created for one spec.
     AccountIsolation,
+    /// Full-fidelity (`AllVersionsAndDeletes`) change feed returning every
+    /// intermediate create, replace, and delete event.
+    FullFidelityChangeFeed,
 }
 
 impl Capability {
@@ -41,6 +44,7 @@ impl Capability {
         Capability::MultiRegion,
         Capability::MultiWrite,
         Capability::AccountIsolation,
+        Capability::FullFidelityChangeFeed,
     ];
 
     /// The variant name, as written in `#[requires(...)]`.
@@ -52,6 +56,7 @@ impl Capability {
             Capability::MultiRegion => "MultiRegion",
             Capability::MultiWrite => "MultiWrite",
             Capability::AccountIsolation => "AccountIsolation",
+            Capability::FullFidelityChangeFeed => "FullFidelityChangeFeed",
         }
     }
 }
