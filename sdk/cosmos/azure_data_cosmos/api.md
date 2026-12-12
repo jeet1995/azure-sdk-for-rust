@@ -442,21 +442,6 @@ pub mod change_feed {
         pub fn workload_name(&self) -> &str;
     }
     #[derive(Clone, Debug)]
-    pub struct CosmosDbLeaseStore {
-    }
-    impl CosmosDbLeaseStore {
-        pub fn new(lease_container: ContainerClient) -> Self;
-    }
-    #[async_trait]
-    impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
-        async fn create(&self, ctx: &LeaseStoreContext, workload_key: &str, id: &str, payload: &[u8]) -> Result<CreateOutcome, LeaseStoreError>;
-        async fn delete(&self, ctx: &LeaseStoreContext, workload_key: &str, id: &str, expected_concurrency_token: &str) -> Result<ConditionalOutcome<()>, LeaseStoreError>;
-        async fn list(&self, ctx: &LeaseStoreContext, workload_key: &str, continuation: Option<&str>, limit: Option<u32>) -> Result<LeaseStoreListPage, LeaseStoreError>;
-        async fn read(&self, ctx: &LeaseStoreContext, workload_key: &str, id: &str) -> Result<Option<LeaseStoreRecord>, LeaseStoreError>;
-        async fn replace(&self, ctx: &LeaseStoreContext, workload_key: &str, id: &str, expected_concurrency_token: &str, payload: &[u8]) -> Result<ConditionalOutcome<String>, LeaseStoreError>;
-        async fn validate(&self, ctx: &LeaseStoreContext) -> Result<(), LeaseStoreError>;
-    }
-    #[derive(Clone, Debug)]
     pub struct LeaseStoreContext {
     }
     impl LeaseStoreContext {
