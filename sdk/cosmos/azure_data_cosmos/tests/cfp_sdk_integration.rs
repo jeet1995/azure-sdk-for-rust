@@ -9,15 +9,14 @@
 //! - `E-WIRE-04` (Cosmos DB lease container `/id` + `defaultTtl` validation and custom `validate()` hook)
 //! - `E-WIRE-05` (`DiagnosticsHandler` on both monitored and lease `CosmosClient`s)
 //! - `E-MON-01`, `E-MON-02` (`ChangeFeedProcessorMonitor::leases()` with 0 source HTTP calls & `estimate_lag()`)
-//! - `E-OBS-01` (3-hop drill-down, hung callback `WaitingOnHostCallback`, handler error/panic replay, and compact single-line `cfp.*` logs)
+//! - `E-OBS-01` (2-hop observability: `ChangeFeedProcessorMonitor`, SDK lease lifecycle hooks with panic isolation, handler error/panic replay, and compact single-line `cfp.*` logs)
 
 use async_trait::async_trait;
 use azure_core::http::{Context, StatusCode};
 use azure_data_cosmos::{
     change_feed::{
-        ChangeFeedCheckpointPolicy, ChangeFeedLeaseActivity, ChangeFeedLeaseStore,
-        ChangeFeedLeaseStoreKind, ChangeFeedProcessor, ChangeFeedProcessorBuilder,
-        ChangeFeedProcessorContext, ChangeFeedProcessorMonitor, ChangeFeedProcessorState,
+        ChangeFeedCheckpointPolicy, ChangeFeedLeaseStore, ChangeFeedProcessor,
+        ChangeFeedProcessorBuilder, ChangeFeedProcessorContext, ChangeFeedProcessorMonitor,
         ConditionalOutcome, CreateOutcome, LeaseStoreContext, LeaseStoreError, LeaseStoreListPage,
         LeaseStoreOptions, LeaseStoreRecord,
     },
@@ -343,18 +342,7 @@ async fn u_cfg_01_02_public_builder_validation_fails_fast_with_400() {
     .build()
     .expect("valid custom intervals build cleanly");
 
-    assert_eq!(
-        processor.status().state(),
-        ChangeFeedProcessorState::Stopped
-    );
-    assert_eq!(
-        processor.status().config().lease_renew_interval(),
-        Duration::from_secs(30)
-    );
-    assert_eq!(
-        processor.status().config().lease_expiration_interval(),
-        Duration::from_secs(180)
-    );
+    assert!(!processor.is_started());
     assert_eq!(harness.monitored_handler.count(), initial_source_ops);
     assert_eq!(harness.lease_handler.count(), initial_lease_ops);
 }
@@ -411,7 +399,7 @@ async fn e_wire_05_and_e_mon_01_02_monitor_and_dual_client_diagnostics() {
             }
         },
     )
-    .with_start_from_beginning()
+    .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
     .with_feed_poll_delay(Duration::from_millis(100))
     .build()
@@ -552,11 +540,13 @@ impl<S: Subscriber> Layer<S> for CfpLogCapture {
     }
 }
 
-/// E-OBS-01 & E-CORE-03: 3-hop observability drill-down (non-blocking `status()`
-/// during a hung callback, handler error & panic replay without losing data,
-/// compact single-line `WARN` `cfp.failure`, and `cfp.batch_completed` `callback_duration_ms`).
+/// E-OBS-01 & E-CORE-03: 2-hop public observability (`ChangeFeedProcessorMonitor`
+/// stays non-blocking during a hung callback, all 3 SDK lease lifecycle hooks
+/// fire with panic isolation, handler error & panic replay without losing data,
+/// compact single-line `WARN` `cfp.failure`, and `cfp.batch_completed`
+/// `callback_duration_ms`).
 #[tokio::test]
-async fn e_obs_01_stuck_callback_status_handler_replay_and_structured_logs() {
+async fn e_obs_01_lifecycle_hooks_handler_replay_and_structured_logs() {
     let capture = CfpLogCapture::global();
     let harness = setup_harness().await;
     write_orders(&harness.monitored, 1, 1).await;
@@ -566,10 +556,24 @@ async fn e_obs_01_stuck_callback_status_handler_replay_and_structured_logs() {
     let callback_entered = Arc::new(tokio::sync::Notify::new());
     let callback_release = Arc::new(tokio::sync::Notify::new());
 
+    let acquired = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+    let released = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+    let hook_errors = Arc::new(Mutex::new(
+        Vec::<(Option<String>, StatusCode, String)>::new(),
+    ));
+    let acquire_panicked = Arc::new(AtomicBool::new(false));
+    let error_panicked = Arc::new(AtomicBool::new(false));
+
     let attempt_cb = Arc::clone(&attempt);
     let delivered_cb = Arc::clone(&delivered);
     let entered_cb = Arc::clone(&callback_entered);
     let release_cb = Arc::clone(&callback_release);
+
+    let acquired_cb = Arc::clone(&acquired);
+    let acquire_panicked_cb = Arc::clone(&acquire_panicked);
+    let released_cb = Arc::clone(&released);
+    let hook_errors_cb = Arc::clone(&hook_errors);
+    let error_panicked_cb = Arc::clone(&error_panicked);
 
     let processor = ChangeFeedProcessorBuilder::new(
         harness.monitored.clone(),
@@ -592,7 +596,7 @@ async fn e_obs_01_stuck_callback_status_handler_replay_and_structured_logs() {
                         .build()),
                     // Attempt 1: panic asynchronously -> caught & replayed!
                     1 => panic!("simulated handler panic"),
-                    // Attempt 2: hang inside callback so non-blocking status() observes WaitingOnHostCallback!
+                    // Attempt 2: hang inside callback so monitor stays non-blocking!
                     _ => {
                         entered_cb.notify_one();
                         release_cb.notified().await;
@@ -603,36 +607,86 @@ async fn e_obs_01_stuck_callback_status_handler_replay_and_structured_logs() {
             }
         },
     )
-    .with_start_from_beginning()
+    .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
     .with_feed_poll_delay(Duration::from_millis(50))
+    .with_lease_acquired_handler(move |lease_token| {
+        acquired_cb.lock().unwrap().insert(lease_token.to_owned());
+        // Panic once to prove panic isolation inside lifecycle hooks never stalls
+        // remaining lease notifications or processor progress.
+        if !acquire_panicked_cb.swap(true, Ordering::SeqCst) {
+            panic!("simulated lease_acquired_handler panic");
+        }
+    })
+    .with_lease_released_handler(move |lease_token| {
+        released_cb.lock().unwrap().insert(lease_token.to_owned());
+    })
+    .with_error_handler(move |lease_token, err| {
+        hook_errors_cb.lock().unwrap().push((
+            lease_token.map(str::to_owned),
+            err.status().status_code(),
+            err.to_string(),
+        ));
+        if !error_panicked_cb.swap(true, Ordering::SeqCst) {
+            panic!("simulated error_handler panic");
+        }
+    })
     .build()
     .unwrap();
 
     processor.start().await.expect("start succeeds");
+    assert!(processor.is_started());
 
     // Wait until attempt 2 blocks inside the callback.
     tokio::time::timeout(Duration::from_secs(10), callback_entered.notified())
         .await
         .expect("callback reached attempt 2 after error + panic replays");
 
-    // Hop 2: non-blocking processor.status() exposes config, container_rid, and WaitingOnHostCallback!
-    let snap = processor.status();
-    assert_eq!(snap.state(), ChangeFeedProcessorState::Running);
-    assert_eq!(snap.workload_name(), "obs-wl");
-    assert_eq!(snap.worker_name(), "worker-obs-1");
-    assert!(snap.container_rid().is_some());
-    assert_eq!(snap.config().feed_mode(), ChangeFeedMode::LatestVersion);
-    assert_eq!(
-        snap.config().lease_store_kind(),
-        ChangeFeedLeaseStoreKind::CosmosDb
-    );
-    let stuck_lease = snap
-        .leases()
+    // Hop 1: non-blocking ChangeFeedProcessorMonitor stays responsive while callback is stuck.
+    let monitor = ChangeFeedProcessorMonitor::new(
+        harness.monitored.clone(),
+        LeaseStoreOptions::cosmos_db(harness.leases.clone()),
+        "obs-wl",
+        ChangeFeedMode::LatestVersion,
+    )
+    .unwrap();
+    let monitor_leases = monitor.leases().await.expect("monitor leases succeeds");
+    assert_eq!(monitor_leases.len(), 4);
+    assert!(monitor_leases
         .iter()
-        .find(|l| l.activity() == ChangeFeedLeaseActivity::WaitingOnHostCallback)
-        .expect("blocked lease must report WaitingOnHostCallback");
-    assert!(stuck_lease.time_since_last_heartbeat().is_some());
+        .all(|l| l.owner() == Some("worker-obs-1") && l.last_heartbeat_at().is_some()));
+
+    // Lifecycle hooks already observed acquisition (despite first hook panicking) and both handler errors.
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            acquired.lock().unwrap().len() == 4 && hook_errors.lock().unwrap().len() >= 2
+        })
+        .await,
+        "expected 4 acquired leases and >= 2 error hook invocations; acquired={:?}, errors={:?}",
+        *acquired.lock().unwrap(),
+        *hook_errors.lock().unwrap()
+    );
+    assert!(acquire_panicked.load(Ordering::SeqCst));
+    assert!(error_panicked.load(Ordering::SeqCst));
+    {
+        let errs = hook_errors.lock().unwrap();
+        assert!(
+            errs.iter().any(|(lt, code, msg)| {
+                lt.is_some()
+                    && *code == StatusCode::InternalServerError
+                    && msg.contains("simulated handler error")
+            }),
+            "expected handler error in error_handler: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|(lt, code, msg)| {
+                lt.is_some()
+                    && *code == StatusCode::InternalServerError
+                    && msg.contains("simulated handler panic")
+            }),
+            "expected handler panic in error_handler: {errs:?}"
+        );
+    }
 
     // Release callback -> batch completes and checkpoints cleanly!
     callback_release.notify_one();
@@ -645,6 +699,10 @@ async fn e_obs_01_stuck_callback_status_handler_replay_and_structured_logs() {
     );
 
     processor.stop().await.expect("clean stop");
+    assert!(!processor.is_started());
+
+    // After stop() returns, every acquired lease must have triggered lease_released_handler.
+    assert_eq!(*released.lock().unwrap(), *acquired.lock().unwrap());
 
     // Verify structured `cfp.*` log contract!
     let events = capture.events();
@@ -687,6 +745,16 @@ async fn e_obs_01_stuck_callback_status_handler_replay_and_structured_logs() {
         e.level == Level::ERROR
             && for_obs(e, "cfp.failure")
             && e.fields.get("phase").map(String::as_str) == Some("handler_panic")
+    }));
+    assert!(events.iter().any(|e| {
+        e.level == Level::ERROR
+            && for_obs(e, "cfp.failure")
+            && e.fields.get("phase").map(String::as_str) == Some("lease_acquired_handler_panic")
+    }));
+    assert!(events.iter().any(|e| {
+        e.level == Level::ERROR
+            && for_obs(e, "cfp.failure")
+            && e.fields.get("phase").map(String::as_str) == Some("error_handler_panic")
     }));
 }
 
@@ -878,15 +946,10 @@ async fn cosmos_lease_container_validation_and_custom_lease_store() {
             }
         },
     )
-    .with_start_from_beginning()
+    .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_feed_poll_delay(Duration::from_millis(50))
     .build()
     .unwrap();
-
-    assert_eq!(
-        processor.status().config().lease_store_kind(),
-        ChangeFeedLeaseStoreKind::Custom
-    );
 
     let validate_err = processor
         .start()
@@ -935,8 +998,7 @@ async fn cosmos_lease_container_validation_and_custom_lease_store() {
         .leases()
         .await
         .expect("custom store monitor.leases() succeeds");
-    assert_eq!(custom_leases.len(), processor.status().total_leases_seen());
-    assert!(!custom_leases.is_empty());
+    assert_eq!(custom_leases.len(), 4);
     assert_eq!(
         seen.lock().unwrap().iter().copied().collect::<Vec<_>>(),
         vec![100, 101, 102]
@@ -1157,7 +1219,7 @@ async fn parallel_callbacks_run_simultaneously_across_leases_and_serially_per_le
             }
         },
     )
-    .with_start_from_beginning()
+    .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_max_item_count(MaxItemCountHint::Limit(NonZeroU32::new(1).unwrap()))
     .with_feed_poll_delay(Duration::from_millis(25))
     .build()
@@ -1174,12 +1236,16 @@ async fn parallel_callbacks_run_simultaneously_across_leases_and_serially_per_le
         total_seen.lock().unwrap().len()
     );
     processor.stop().await.expect("clean stop");
-    assert_eq!(processor.status().active_handler_count(), 0);
+    assert!(!processor.is_started());
+    assert!(
+        active_per_lease.lock().unwrap().values().all(|&c| c == 0),
+        "zero callbacks may remain active after stop()"
+    );
 }
 
 /// MW-PAR-02: 20 hot leases with blocked callbacks stay strictly bounded by K
-/// (`active_handler_count() <= K` and `active + buffered <= K`, enforced
-/// end-to-end by `BatchAckHandle`'s driver-held permit with zero host semaphore).
+/// (`in_flight <= K` and zero additional source polls while all K permits are
+/// held by `BatchAckHandle`, proving total active + buffered pages <= K).
 #[tokio::test]
 async fn slow_callbacks_apply_backpressure_and_bound_ram_to_k_pages() {
     let harness = setup_multi_partition_harness(20).await;
@@ -1229,7 +1295,7 @@ async fn slow_callbacks_apply_backpressure_and_bound_ram_to_k_pages() {
             }
         },
     )
-    .with_start_from_beginning()
+    .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_feed_poll_delay(Duration::from_millis(25))
     .build()
     .unwrap();
@@ -1237,23 +1303,22 @@ async fn slow_callbacks_apply_backpressure_and_bound_ram_to_k_pages() {
     processor.start().await.expect("start succeeds");
     assert!(
         wait_until(Duration::from_secs(10), || {
-            processor.status().active_handler_count() == DEFAULT_POLLER_COUNT
+            in_flight.load(Ordering::SeqCst) == DEFAULT_POLLER_COUNT
         })
         .await,
-        "expected active_handler_count to saturate at K={DEFAULT_POLLER_COUNT}, got {}",
-        processor.status().active_handler_count()
+        "expected concurrent callbacks to saturate at K={DEFAULT_POLLER_COUNT}, got {}",
+        in_flight.load(Ordering::SeqCst)
     );
 
-    // Give pollers a brief window to confirm they stay backpressured.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let snap = processor.status();
-    assert_eq!(snap.active_handler_count(), DEFAULT_POLLER_COUNT);
-    assert_eq!(snap.buffered_batches(), 0);
-    assert!(
-        snap.active_handler_count() + snap.buffered_batches() <= DEFAULT_POLLER_COUNT,
-        "active ({}) + buffered ({}) exceeded K ({DEFAULT_POLLER_COUNT})",
-        snap.active_handler_count(),
-        snap.buffered_batches(),
+    // Give pollers a brief window to confirm they stay backpressured and issue
+    // zero additional source polls while all K BatchAckHandle permits are held.
+    let polls_at_saturation = harness.monitored_handler.count();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(in_flight.load(Ordering::SeqCst), DEFAULT_POLLER_COUNT);
+    assert_eq!(
+        harness.monitored_handler.count(),
+        polls_at_saturation,
+        "driver pollers must pause once K={DEFAULT_POLLER_COUNT} callbacks hold all K permits (0 buffered pages beyond K)"
     );
     assert!(
         peak_in_flight.load(Ordering::SeqCst) <= DEFAULT_POLLER_COUNT,
@@ -1273,7 +1338,8 @@ async fn slow_callbacks_apply_backpressure_and_bound_ram_to_k_pages() {
         seen.lock().unwrap().len()
     );
     processor.stop().await.expect("clean stop");
-    assert_eq!(processor.status().active_handler_count(), 0);
+    assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+    assert!(!processor.is_started());
 }
 
 /// MW-PAR-03: Sync panic, async panic, and handler Err on one lease isolate
@@ -1287,11 +1353,13 @@ async fn callback_panic_or_error_isolates_faulted_lease_without_stalling_peers()
     let fault_attempts = Arc::new(AtomicUsize::new(0));
     let peer_delivered_before_recovery = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(Mutex::new(BTreeSet::<u64>::new()));
+    let error_events = Arc::new(AtomicUsize::new(0));
 
     let faulted_cb = Arc::clone(&faulted_lease);
     let attempts_cb = Arc::clone(&fault_attempts);
     let peer_cb = Arc::clone(&peer_delivered_before_recovery);
     let seen_cb = Arc::clone(&seen);
+    let error_events_cb = Arc::clone(&error_events);
 
     let processor = ChangeFeedProcessorBuilder::new(
         harness.monitored.clone(),
@@ -1349,8 +1417,11 @@ async fn callback_panic_or_error_isolates_faulted_lease_without_stalling_peers()
             }) as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
         },
     )
-    .with_start_from_beginning()
+    .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_feed_poll_delay(Duration::from_millis(80))
+    .with_error_handler(move |_lease, _err| {
+        error_events_cb.fetch_add(1, Ordering::SeqCst);
+    })
     .build()
     .unwrap();
 
@@ -1369,7 +1440,11 @@ async fn callback_panic_or_error_isolates_faulted_lease_without_stalling_peers()
         "peer leases must continue delivering while faulted lease retries"
     );
     processor.stop().await.expect("clean stop");
-    assert_eq!(processor.status().active_handler_count(), 0);
+    assert!(
+        error_events.load(Ordering::SeqCst) >= 3,
+        "error_handler must receive notifications for sync panic, async panic, and handler Err"
+    );
+    assert!(!processor.is_started());
 }
 
 /// MW-PAR-04: Mid-callback lease steal causes the victim's `ack()` to no-op
@@ -1509,11 +1584,14 @@ async fn mid_callback_lease_steal_noops_ack_without_affecting_peer_callbacks() {
     let victim_entered = Arc::new(tokio::sync::Notify::new());
     let victim_release = Arc::new(tokio::sync::Notify::new());
     let peer_leases_seen = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+    let owned_leases = Arc::new(Mutex::new(BTreeSet::<String>::new()));
 
     let stolen_cb = Arc::clone(&stolen_lease);
     let entered_cb = Arc::clone(&victim_entered);
     let release_cb = Arc::clone(&victim_release);
     let peers_cb = Arc::clone(&peer_leases_seen);
+    let owned_acq = Arc::clone(&owned_leases);
+    let owned_rel = Arc::clone(&owned_leases);
 
     let processor = ChangeFeedProcessorBuilder::new(
         harness.monitored.clone(),
@@ -1542,9 +1620,15 @@ async fn mid_callback_lease_steal_noops_ack_without_affecting_peer_callbacks() {
             }
         },
     )
-    .with_start_from_beginning()
+    .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
     .with_feed_poll_delay(Duration::from_millis(25))
+    .with_lease_acquired_handler(move |token| {
+        owned_acq.lock().unwrap().insert(token.to_owned());
+    })
+    .with_lease_released_handler(move |token| {
+        owned_rel.lock().unwrap().remove(token);
+    })
     .build()
     .unwrap();
 
@@ -1570,14 +1654,10 @@ async fn mid_callback_lease_steal_noops_ack_without_affecting_peer_callbacks() {
     victim_release.notify_one();
     assert!(
         wait_until(Duration::from_secs(10), || {
-            !processor
-                .status()
-                .leases()
-                .iter()
-                .any(|l| l.lease_token() == victim_id)
+            !owned_leases.lock().unwrap().contains(&victim_id)
         })
         .await,
-        "victim lease must exit cleanly after mid-callback steal"
+        "victim lease must exit cleanly and fire lease_released_handler after mid-callback steal"
     );
 
     let (etag_after, owner_after) = store.current_etag_and_owner(&victim_id);
@@ -1586,9 +1666,10 @@ async fn mid_callback_lease_steal_noops_ack_without_affecting_peer_callbacks() {
         "victim ack must never overwrite thief ETag"
     );
     assert_eq!(owner_after.as_deref(), Some("worker-thief"));
-    assert_eq!(processor.status().owned_lease_count(), 3);
+    assert_eq!(owned_leases.lock().unwrap().len(), 3);
 
     processor.stop().await.expect("clean stop");
+    assert_eq!(owned_leases.lock().unwrap().len(), 0);
 }
 
 /// MW-PAR-05: `stop()` cancels and joins all in-flight parallel callbacks before
@@ -1637,7 +1718,7 @@ async fn stop_cancels_and_joins_all_in_flight_parallel_callbacks_before_release(
             }
         },
     )
-    .with_start_from_beginning()
+    .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
     .with_feed_poll_delay(Duration::from_millis(25))
     .build()
@@ -1646,13 +1727,12 @@ async fn stop_cancels_and_joins_all_in_flight_parallel_callbacks_before_release(
     processor.start().await.expect("start succeeds");
     assert!(
         wait_until(Duration::from_secs(10), || {
-            entered_count.load(Ordering::SeqCst) == 4
-                && processor.status().active_handler_count() == 4
+            entered_count.load(Ordering::SeqCst) == 4 && dropped_count.load(Ordering::SeqCst) == 0
         })
         .await,
-        "all 4 callbacks must be blocked in flight (entered={}, active={})",
+        "all 4 callbacks must be blocked in flight (entered={}, dropped={})",
         entered_count.load(Ordering::SeqCst),
-        processor.status().active_handler_count()
+        dropped_count.load(Ordering::SeqCst)
     );
 
     processor
@@ -1666,7 +1746,7 @@ async fn stop_cancels_and_joins_all_in_flight_parallel_callbacks_before_release(
         4,
         "all 4 in-flight callbacks must be cancelled and joined before stop() returns"
     );
-    assert_eq!(processor.status().active_handler_count(), 0);
+    assert!(!processor.is_started());
     assert_eq!(post_stop_calls.load(Ordering::SeqCst), 0);
 
     // Restart with a fresh processor on the same workload: all 24 items must still
@@ -1692,7 +1772,7 @@ async fn stop_cancels_and_joins_all_in_flight_parallel_callbacks_before_release(
             }
         },
     )
-    .with_start_from_beginning()
+    .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_feed_poll_delay(Duration::from_millis(25))
     .build()
     .unwrap();

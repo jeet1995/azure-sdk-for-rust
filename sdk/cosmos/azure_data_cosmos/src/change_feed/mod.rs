@@ -20,8 +20,4 @@ pub use monitor::{
     ChangeFeedLagEstimate, ChangeFeedLeaseState, ChangeFeedPartitionLag, ChangeFeedProcessorMonitor,
 };
 pub use processor::{ChangeFeedProcessor, ChangeFeedProcessorBuilder};
-pub use status::{
-    ChangeFeedCheckpointPolicy, ChangeFeedLeaseActivity, ChangeFeedLeaseFailureSummary,
-    ChangeFeedLeaseStatus, ChangeFeedLeaseStoreKind, ChangeFeedProcessorConfigSummary,
-    ChangeFeedProcessorContext, ChangeFeedProcessorState, ChangeFeedProcessorStatus,
-};
+pub use status::{ChangeFeedCheckpointPolicy, ChangeFeedProcessorContext};
