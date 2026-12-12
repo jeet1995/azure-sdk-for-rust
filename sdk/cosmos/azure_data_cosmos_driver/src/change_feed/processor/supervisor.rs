@@ -26,8 +26,9 @@ use crate::{
             BootstrappedWorkload, Bootstrapper,
         },
         config::{
-            log_store_failure, ChangeFeedProcessorConfig, NotificationRingBuffer,
-            ProcessorNotification, ProcessorState, ProcessorStatusSnapshot, StatusRegistry,
+            find_cosmos_error_in_chain, log_store_failure, ChangeFeedProcessorConfig,
+            NotificationRingBuffer, ProcessorNotification, ProcessorState, ProcessorStatusSnapshot,
+            StatusRegistry,
         },
         lease_actor::{LeaseActor, LeaseActorContext, LeaseCommand, LeaseExit, LeaseExitReason},
         lease_store::{
@@ -280,6 +281,7 @@ impl SupervisorActor {
                     self.ctx.notifications.push(ProcessorNotification::Error {
                         lease_token: None,
                         phase: "acquire_list",
+                        status: find_cosmos_error_in_chain(&err).map(|ce| ce.status()),
                         is_transient: err.is_transient(),
                         message: err.to_string(),
                     });
@@ -946,7 +948,7 @@ impl SupervisorActor {
                 let pre_rpc_anchor = *attempt_started.lock().unwrap_or_else(|e| e.into_inner());
                 let acquired_id = lease.id.clone();
                 self.observed_tokens.remove(&acquired_id);
-                self.spawn_lease_actor(lease, new_token, pre_rpc_anchor);
+                self.spawn_lease_actor(lease, new_token, pre_rpc_anchor, steal_info.is_none());
                 if let Some(steal) = steal_info {
                     tracing::info!(
                         target: "cfp",
@@ -987,6 +989,7 @@ impl SupervisorActor {
                 self.ctx.notifications.push(ProcessorNotification::Error {
                     lease_token: Some(lease.id),
                     phase: "acquire_lease",
+                    status: find_cosmos_error_in_chain(&err).map(|ce| ce.status()),
                     is_transient: err.is_transient(),
                     message: err.to_string(),
                 });
@@ -1002,6 +1005,7 @@ impl SupervisorActor {
         doc: LeaseDocument,
         concurrency_token: String,
         acquire_started_monotonic: Instant,
+        emit_acquired_notification: bool,
     ) {
         let lease_id = doc.id.clone();
         let feed_range = doc.feed_range.clone();
@@ -1078,11 +1082,13 @@ impl SupervisorActor {
             lease_token = %lease_id,
             "acquired change feed lease"
         );
-        self.ctx
-            .notifications
-            .push(ProcessorNotification::LeaseAcquired {
-                lease_token: lease_id,
-            });
+        if emit_acquired_notification {
+            self.ctx
+                .notifications
+                .push(ProcessorNotification::LeaseAcquired {
+                    lease_token: lease_id,
+                });
+        }
     }
 
     fn handle_lease_exit(&mut self, exit: LeaseExit) {
@@ -1199,6 +1205,7 @@ impl SupervisorActor {
         }
 
         self.ctx.notifications.push(ProcessorNotification::Stopped);
+        self.ctx.notifications.close();
 
         tracing::info!(
             target: "cfp",
@@ -1441,6 +1448,15 @@ impl DriverProcessorRuntime {
         self.notifications.drain()
     }
 
+    /// Awaits the next operational notification from the runtime's bounded
+    /// notification ring buffer.
+    ///
+    /// Returns `None` once the processor has stopped and all buffered
+    /// notifications have been drained.
+    pub async fn next_notification(&self) -> Option<ProcessorNotification> {
+        self.notifications.next().await
+    }
+
     /// Starts the processor by validating the lease store, bootstrapping
     /// workload leases if needed, and launching background polling tasks.
     ///
@@ -1675,6 +1691,7 @@ impl DriverProcessorRuntime {
                     cancel.cancel();
                     let lifecycle = Arc::clone(&self.lifecycle);
                     let status = self.status.clone();
+                    let notifications = self.notifications.clone();
                     let (stop_tx, stop_rx) = oneshot::channel::<Result<(), SharedStopError>>();
                     let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
@@ -1688,6 +1705,7 @@ impl DriverProcessorRuntime {
                                     *lc = RuntimeLifecycle::Stopped;
                                     status.set_state(ProcessorState::Stopped);
                                 }
+                                notifications.close();
                                 let _ = stop_tx.send(res);
                             }
                             .with_subscriber(dispatch),
@@ -1714,6 +1732,7 @@ impl DriverProcessorRuntime {
                     );
                     let lifecycle = Arc::clone(&self.lifecycle);
                     let status = self.status.clone();
+                    let notifications = self.notifications.clone();
                     let (stop_tx, stop_rx) = oneshot::channel::<Result<(), SharedStopError>>();
                     let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
@@ -1729,6 +1748,7 @@ impl DriverProcessorRuntime {
                                     *lc = RuntimeLifecycle::Stopped;
                                     status.set_state(ProcessorState::Stopped);
                                 }
+                                notifications.close();
                                 let _ = stop_tx.send(res);
                             }
                             .with_subscriber(dispatch),
@@ -1782,6 +1802,7 @@ impl DriverProcessorRuntime {
                 RuntimeLifecycle::Stopped | RuntimeLifecycle::Stopping { .. } => {}
             }
         }
+        self.notifications.close();
     }
 }
 
@@ -1802,6 +1823,7 @@ fn spawn_running_runtime(
     clock: Clock,
     rng_seed: Option<u64>,
 ) -> RunningHandle {
+    notifications.reopen();
     let container = bootstrapped.container;
     let workload_identity = bootstrapped.workload_identity;
     let workload_key = bootstrapped.workload_key;

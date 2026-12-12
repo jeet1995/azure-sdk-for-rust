@@ -136,7 +136,7 @@ flowchart TB
 | `SupervisorActor` | `azure_data_cosmos_driver` | Per-`start()` UUIDv4 `owner_instance_id`, single-pass monotonic classification, `EqualPartitions` balancing, fixed `±15%` jittered scans, duplicate `worker_name` detection, and `splitting == true` interrupted-parent recovery. |
 | `LeaseActor` | `azure_data_cosmos_driver` | Stage 2 Pre-Split CAS Fence (`splitting: true`), continuation freeze while splitting, merge-back fence-clear guard, and clearing `owner_instance_id` on release. |
 | `PollQueue` / `BatchAckHandle` | `azure_data_cosmos_driver` | Unchanged ordering protocol; adds RAII `ActiveHandlerGuard` updating `active_handler_count` in `StatusRegistry`. |
-| `ChangeFeedProcessor<T>` | `azure_data_cosmos` | Concurrent callback dispatcher (spawns tracked tasks owning `BatchAckHandle`, zero host semaphore), join-before-`runtime.stop()` shutdown, and Java-parity builder/status surface. |
+| `ChangeFeedProcessor<T>` | `azure_data_cosmos` | Concurrent callback dispatcher (spawns tracked tasks owning `BatchAckHandle`, zero host semaphore), join-before-`runtime.stop()` shutdown, lifecycle notification loop (`LeaseStolen` -> `lease_acquired_handler`, `DuplicateWorkerName` -> `error_handler`), and Java-parity builder options. |
 
 ---
 
@@ -181,8 +181,11 @@ across multiple live replicas:
    - Emit a rate-limited `ERROR` log (`cfp.duplicate_worker_name_detected`, at
      most once per `60s` monotonic) with `workload_name`, `worker_name`,
      `self_instance_id`, `peer_instance_id`, `container_rid`, and `lease_token`.
-   - Push `ProcessorNotification::DuplicateWorkerName { peer_instance_id }` and
-     set `status().duplicate_worker_name_detected() == true`.
+   - Push `ProcessorNotification::DuplicateWorkerName { peer_instance_id }`,
+     which invokes the SDK `with_error_handler` callback (`lease_token: None`,
+     `409 Conflict` `CosmosError` naming `worker_name` and `peer_instance_id`),
+     and record `duplicate_worker_name_detected = true` on the driver's
+     internal `StatusRegistry`.
 5. Leases without `owner_instance_id` deserialize with `owner_instance_id: None`
    and remain distinct from `Some(self.instance_id)` in fleet keys.
 
@@ -266,7 +269,7 @@ decreases by at least `2` per steal and terminates at `max - min <= 1`.
 | --- | --- | --- | --- |
 | `0` (default) | `None` (default) | Valid | Equal split across active workers (`±1`); never strands unowned leases. |
 | `m > 0` | `None` | Valid | Clamps `target >= m`. |
-| `0` | `Some(M)` (`M >= 1`) | Valid | Worker never owns past `M`. If `W * M < L`, excess leases remain unowned; emits rate-limited `WARN` `cfp.leases_unowned_due_to_max_cap` and surfaces exact count in `status()`. |
+| `0` | `Some(M)` (`M >= 1`) | Valid | Worker never owns past `M`. If `W * M < L`, excess leases remain unowned in `ChangeFeedProcessorMonitor::leases()`; emits rate-limited `WARN` `cfp.leases_unowned_due_to_max_cap` and tracks the count in the driver's internal `StatusRegistry`. |
 | `m > 0` | `Some(M)` | `m > M` -> `400 BadRequest` | Clamps `target` into `[m, M]` and never exceeds `M`. |
 
 ### 3.4 Scan Scheduling, Jitter, and Scale-In / Rolling Deployments
@@ -458,13 +461,19 @@ and `splitting` (`#[serde(default, skip_serializing_if = "std::ops::Not::not")]`
 are strictly additive; lease records omitting either field deserialize with
 `owner_instance_id = None, splitting = false`.
 
-### 7.3 Diagnostics and Status Extensions
+### 7.3 Diagnostics and Lifecycle Callback Extensions
+
+The public SDK (`azure_data_cosmos`) exposes zero status-snapshot structs or
+enums; multi-worker observability builds directly on `ChangeFeedProcessorMonitor`,
+the three lightweight lease lifecycle callbacks on `ChangeFeedProcessorBuilder`,
+and `cfp.*` structured logs:
 
 | Surface | Additions | Purpose |
 | --- | --- | --- |
-| `ChangeFeedProcessorStatus` | `active_handler_count() -> usize`, `observed_active_workers() -> usize`, `duplicate_worker_name_detected() -> bool`, `unowned_leases_due_to_max_cap() -> usize` | Zero-I/O diagnosis of concurrent handler occupancy, observed fleet size, duplicate `worker_name` bugs, and max-cap shortfalls. |
-| `ChangeFeedProcessorConfigSummary` | `lease_acquire_interval()`, `min_scale_count()`, `max_scale_count()`, `max_leases_to_acquire_per_cycle()` | Surfaces effective balancing parameters on `status().config()`. |
-| `ProcessorNotification` | `LeaseStolen { lease_token, from_owner }`, `DuplicateWorkerName { peer_instance_id }` | Surfaces active rebalancing and duplicate-name alerts to driver consumers. |
+| SDK `with_lease_acquired_handler` | Fires on both `LeaseAcquired` and `LeaseStolen` (exact 1:1 balance with `with_lease_released_handler`, which fires on `LeaseReleased` and `LeaseLost`). | Tracks active partition ownership per worker across scale-out, active stealing, splits, and scale-in inside `catch_unwind`. |
+| SDK `with_error_handler` | Fires on `ProcessorNotification::Error` and `ProcessorNotification::DuplicateWorkerName` (`lease_token: None`, `409 Conflict` `CosmosError` with `worker_name` and `peer_instance_id`). | Surfaces operational faults and duplicate `worker_name` misconfigurations without polling or exposing a public status tree. |
+| `ChangeFeedProcessorMonitor` | `leases()` (0 source RUs) and `estimate_lag()` | Observes fleet-wide lease ownership distribution, unowned leases under `max_scale_count`, and catch-up lag. |
+| Driver `ProcessorNotification` | `LeaseStolen { lease_token, from_owner }`, `DuplicateWorkerName { peer_instance_id }` | Driver notification variants consumed by the SDK notification loop and driver tests (`StatusRegistry` remains driver-internal for unit/DST diagnostics). |
 | `cfp.*` structured logs (`target: "cfp"`) | `INFO` `cfp.lease_stolen`, `INFO` `cfp.pre_split_fenced`, `WARN` `cfp.leases_unowned_due_to_max_cap` (60s rate-limited), `ERROR` `cfp.duplicate_worker_name_detected` (60s rate-limited) | Compact single-line events tagged with `workload_name`, `worker_name`, `instance_id`, `container_rid`, and `lease_token`. |
 
 ---

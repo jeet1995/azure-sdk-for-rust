@@ -45,7 +45,7 @@ drop in cleanly without rewriting lease ownership or checkpointing.
 | Checkpointing | `Eager` and `Deferred` (default 5-minute threshold) with shutdown flush and persisted-only split inheritance. | Exactly-once / transactional coupling with user side effects (never promised). |
 | Topology | 3-step partition splits (create children from persisted parent progress, then delete parent) and logical-range preservation across physical merges. | — |
 | Workload monitoring | Stateless read-only `ChangeFeedProcessorMonitor` (`leases()` with 0 source RUs and `estimate_lag()`). | — |
-| Diagnostics & FFI | Uniform store-agnostic diagnostics, Cosmos `DiagnosticsHandler` on both clients, `processor.status()`, structured `cfp.*` logs, and an FFI-ready driver event channel. | Public Rust SDK `.with_error_handler(...)` builder hooks and native C ABI bindings in `azure_data_cosmos_driver_native`. |
+| Diagnostics & FFI | Uniform store-agnostic diagnostics, Cosmos `DiagnosticsHandler` on both clients, lightweight SDK lease lifecycle hooks (`with_lease_acquired_handler`, `with_lease_released_handler`, `with_error_handler`), structured `cfp.*` logs, internal driver `StatusRegistry`, and an FFI-ready driver event channel. | Native C ABI bindings in `azure_data_cosmos_driver_native`. |
 
 ### Feature-gating rule
 
@@ -124,12 +124,12 @@ no-model-sharing rule). `build()` performs local validation only and returns
 
 | Type | Kind & Traits | Key Members / Variants | Role |
 | --- | --- | --- | --- |
-| `ChangeFeedProcessorBuilder<T>` | Builder (`T: DeserializeOwned + Send + 'static`) | `mode`, `monitored_container`, `lease_store`, `workload_name`, `worker_name`, handler `Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static` (`Fut: Future<Output = Result<()>> + Send + 'static`), `build()` | Validates config locally and constructs a processor with type-erased `F`/`Fut`. |
-| `ChangeFeedProcessor<T>` | Struct | `start().await`, `stop().await`, `is_started()`, `status()`, `Drop` | Owns processor lifecycle and read-only per-worker health snapshot (`status()`). |
+| `ChangeFeedProcessorBuilder<T>` | Builder (`T: DeserializeOwned + Send + 'static`) | `mode`, `monitored_container`, `lease_store`, `workload_name`, `worker_name`, handler `Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static` (`Fut: Future<Output = Result<()>> + Send + 'static`), `with_start_from(ChangeFeedStartFrom)`, `with_lease_acquired_handler`, `with_lease_released_handler`, `with_error_handler`, `build()` | Validates config locally and constructs a processor with type-erased `F`/`Fut` and optional lifecycle callbacks. |
+| `ChangeFeedProcessor<T>` | Struct | `start().await`, `stop().await`, `is_started()`, `Drop` | Owns processor lifecycle and dispatches batches and optional lease lifecycle callbacks. |
 | `ChangeFeedProcessorContext` | Owned, `Clone`, `SafeDebug` | `lease_token() -> &str`, `diagnostics() -> &DiagnosticsContext` | Per-batch callback context (source-read diagnostics only; no ownership/checkpoint authority). |
 | `ChangeFeedCheckpointPolicy` | `#[non_exhaustive]` enum | `Eager`, `Deferred { max_interval }` *(default: `300s`)* | Controls when checkpoints flush to the lease store. |
 | `LeaseStoreOptions` | `#[non_exhaustive]`, `Clone`, `SafeDebug` | `CosmosDb { lease_container }`, `Custom(Arc<dyn ChangeFeedLeaseStore>)` | Selects built-in Cosmos lease store (any account/credential) or an SDK-owned custom store adapted internally to the driver trait (keeps `CosmosClient`/`DriverOptions` clean, no `From<Arc<CosmosDriver>>`, supports multiple processors per `CosmosClient`). |
-| `ChangeFeedProcessorMonitor` | Struct | Constructed with `monitored_container`, `lease_store: LeaseStoreOptions`, `workload_name`, `mode`; exposes `leases().await -> Result<Vec<ChangeFeedLeaseState>>` and `estimate_lag().await -> Result<ChangeFeedLagEstimate>` | Whole-workload read-only monitoring handle (Hop 1 of live-site drill-down). Only calls read-only lease-store ops (`validate`, `read`, `list`), so monitoring/KEDA pods work with read-only RBAC. |
+| `ChangeFeedProcessorMonitor` | Struct | Constructed with `monitored_container`, `lease_store: LeaseStoreOptions`, `workload_name`, `mode`; exposes `leases().await -> Result<Vec<ChangeFeedLeaseState>>` and `estimate_lag().await -> Result<ChangeFeedLagEstimate>` | Whole-workload read-only monitoring handle (Hop 1 of the 2-hop public surface). Only calls read-only lease-store ops (`validate`, `read`, `list`), so monitoring/KEDA pods work with read-only RBAC. |
 | `ChangeFeedLeaseState` | Struct | `lease_token() -> &str`, `owner() -> Option<&str>`, `last_heartbeat_at() -> Option<OffsetDateTime>`, `processed_at() -> Option<OffsetDateTime>`, `has_checkpoint() -> bool` | Zero-source-RU per-lease ownership & freshness snapshot returned by `leases()` and embedded in `ChangeFeedPartitionLag`. |
 | `ChangeFeedLagEstimate` / `ChangeFeedPartitionLag` | Structs | `total_estimated_lag() -> u64`, `partitions() -> &[ChangeFeedPartitionLag]` (each exposing `lease() -> &ChangeFeedLeaseState` + `estimated_lag() -> u64`) | Per-partition and saturating aggregate lag snapshot returned by `estimate_lag()`. |
 
@@ -139,13 +139,14 @@ no-model-sharing rule). `build()` performs local validation only and returns
 | --- | --- | --- |
 | `workload_name`, `worker_name` | Required | Non-blank (`!trim().is_empty()`). `workload_name` must also have no leading/trailing whitespace, no control characters, none of `/`, `\`, `?`, `#`, `:`, and length `<= 512` bytes (`build()` returns `400 BadRequest`). Document that `worker_name` should uniquely identify the running process/pod (e.g., Kubernetes pod name or hostname) so Hop 1 (`owner()`) maps 1:1 to a worker instance. |
 | `change_feed_mode` | Required | SDK-owned `LatestVersion` or `AllVersionsAndDeletes`. |
-| Initial start position | `Now` | `Beginning` and `PointInTime` are valid for `LatestVersion` only. Last setter wins. Never overrides a saved continuation. |
+| `with_start_from(ChangeFeedStartFrom)` | `Now` | Single start-position setter (no redundant shortcut methods). `Beginning` and `PointInTime` are valid for `LatestVersion` only. Never overrides a saved continuation. |
 | `checkpoint_policy` | `Deferred { 300s }` | Explicit Deferred interval must be positive and representable. |
 | `max_item_count` | `Limit(100)` | Any `MaxItemCountHint` (hint only, not a hard memory cap). |
 | `feed_poll_delay` | `5s` | Zero allowed; must be representable on the monotonic clock. |
 | `lease_renew_interval` | `10s` | Must be `>= 1s`, representable on the monotonic clock, and `<= lease_expiration_interval / 2` (protects the lease store from accidental sub-second storms while letting large-partition workloads raise the interval to reduce RU load). |
 | `lease_expiration_interval` | `90s` | Must be `>= 2 * lease_renew_interval` and representable on the monotonic clock. All workers sharing one workload must configure compatible intervals so a peer's expiration window exceeds every worker's renewal interval. |
 | `lease_verification_enabled_on_restart` | `false` | When `true`, re-verifies full coverage on restart even if `.info` exists. |
+| `with_lease_acquired_handler`, `with_lease_released_handler`, `with_error_handler` | None | Optional sync `Send + Sync + 'static` callbacks: `Fn(&str)` for acquired/released (released fires on both graceful release and lease loss) and `Fn(Option<&str>, &CosmosError)` for operational errors. Invoked asynchronously from the driver notification ring buffer inside `catch_unwind` so panics never crash the processor or stall heartbeats. |
 
 ### Lifecycle contract
 
@@ -453,7 +454,7 @@ bounded demand-gated `PollQueue`**:
 ```mermaid
 flowchart TB
   subgraph Driver["azure_data_cosmos_driver (CFP Runtime)"]
-    Sup["SupervisorActor<br/>(active_leases map, scan timer,<br/>refreshed ContainerRef, status())"]
+    Sup["SupervisorActor<br/>(active_leases map, scan timer,<br/>refreshed ContainerRef, internal StatusRegistry)"]
     LA["LeaseActor × N (1 per owned lease)<br/>(sole owner of doc, ETag, heartbeat,<br/>Deferred progress, split writes, release)"]
     PQ["Deduplicated Ready-Lease PollQueue<br/>(ready FIFO VecDeque + feed_poll_delay heap)"]
     Poller["K Bounded Driver Pollers (e.g. K = 4–16)<br/>(reserve buffer slot BEFORE GET /docs)"]
@@ -474,7 +475,7 @@ flowchart TB
   subgraph Host["Host SDK (Rust SDK today; Python/Go/Java/.NET over FFI later)"]
     Disp["Lightweight Host Loop<br/>(1 sequential next_batch() loop in v1, or P parallel loops)"]
     BQ -->|"next_batch()"| Disp
-    NQ -->|"drain on host thread"| Obs["Logs / Metrics / Future .NET Handlers"]
+    NQ -->|"next_notification()"| Obs["SDK Lifecycle Hooks / Logs / Future FFI"]
     Disp -->|"decode + catch_unwind"| Handler["User Async Handler"]
     Handler -->|"Ack / Abandon"| LA
     LA -.->|"re-enqueue lease at back of FIFO"| PQ
@@ -771,14 +772,15 @@ continuation (or configured start when `continuation_token == null`).
 
 Diagnostics are designed to **meet or exceed Java and .NET Cosmos CFP** for
 live-site debugging across **every** `ChangeFeedLeaseStore` backend (not just
-Cosmos DB), supporting a clean **3-hop drill-down** from the whole logical
-workload down to the exact failing task or HTTP request without reverse FFI
-callbacks or `thread_local!` coupling to `DiagnosticsContext`:
+Cosmos DB), exposing a minimal **2-hop public surface** (`ChangeFeedProcessorMonitor`
+plus lightweight SDK lifecycle hooks and structured `cfp.*` tracing logs) backed
+by an internal driver `StatusRegistry` for driver diagnostics and unit/DST
+verification—without bloating `azure_data_cosmos::change_feed` with a public
+status struct hierarchy or adding reverse FFI callbacks:
 
 ```mermaid
 flowchart LR
-    H1["Hop 1: Whole Logical CFP<br/>ChangeFeedProcessorMonitor<br/>(leases() / estimate_lag())"] -->|"Identifies offending worker & lease<br/>(owner, lag, last_heartbeat_at, processed_at)"| H2["Hop 2: Offending Worker<br/>worker::status()"]
-    H2 -->|"Pinpoints exact stuck task<br/>(activity, activity_duration,<br/>time_since_last_checkpoint, last_error)"| H3["Hop 3: Exact I/O & Kusto<br/>cfp.* logs (activity_id) +<br/>DiagnosticsHandler + Portal JSON"]
+    H1["Hop 1: Whole Logical CFP<br/>ChangeFeedProcessorMonitor<br/>(leases() / estimate_lag())"] -->|"Identifies offending worker & lease<br/>(owner, lag, last_heartbeat_at, processed_at)"| H2["Hop 2: Worker Signals & Kusto<br/>SDK Lifecycle Hooks (acquired / released / error) +<br/>cfp.* logs (activity_id) + DiagnosticsHandler + Portal JSON"]
 ```
 
 ### Four layered observability signals
@@ -790,40 +792,39 @@ flowchart LR
    outcome (`Applied`, `AlreadyExists`, `ConcurrencyMismatch`, `NotFound`,
    `NotApplied` error, `Unknown` error, `Timeout`)—emitted via structured
    `tracing` events (`cfp.lease_store_op`) and reflected in failure notifications
-   and `status()`. Custom SQL/Blob/Redis/DynamoDB/Spanner stores get this for
-   free.
+   and internal driver status. Custom SQL/Blob/Redis/DynamoDB/Spanner stores get
+   this for free.
 2. **Cosmos-specific `DiagnosticsHandler` on *both* clients:**
    - Source reads continue firing any `DiagnosticsHandler` registered on the
      monitored container's `CosmosClient`.
    - `CosmosDbLeaseStore` also invokes any `DiagnosticsHandler` registered on the
      lease container's `CosmosClient`, giving Cosmos users full RU, latency, and
      regional request breakdowns on lease I/O too.
-3. **Non-blocking `processor.status()` snapshot (SDK-owned, zero I/O):**
-   Backed by a nanosecond short-lock `StatusRegistry` (never awaits
-   `SupervisorActor`'s mailbox or any store I/O, so `/healthz` probes never hang
-   even when the lease store or a user callback is wedged):
+3. **Lightweight SDK lease lifecycle hooks (`ChangeFeedProcessorBuilder`):**
+   Instead of exposing a multi-struct `status()` snapshot hierarchy on the
+   public SDK, `ChangeFeedProcessorBuilder` provides three optional sync
+   callbacks:
+   - `with_lease_acquired_handler(handler: F)` (`F: Fn(&str) + Send + Sync + 'static`)
+   - `with_lease_released_handler(handler: F)` (`F: Fn(&str) + Send + Sync + 'static`, invoked on both graceful release and lease loss)
+   - `with_error_handler(handler: F)` (`F: Fn(Option<&str>, &CosmosError) + Send + Sync + 'static`)
 
-   | Scope | Field | Type | What It Diagnoses |
-   | --- | --- | --- | --- |
-   | **Processor** | `workload_name`, `worker_name`, `container_rid`, `state` | `&str`, `&str`, `Option<&str>`, `Stopped \| Starting \| Running \| Stopping` | Identifies workload, spots recreated-container RID mismatches, detects stuck startup/shutdown. |
-   | **Processor** | `config` summary | `feed_mode`, `checkpoint_policy`, `lease_renew_interval`, `lease_expiration_interval`, `feed_poll_delay`, `max_item_count`, `lease_store_kind` | Eliminates follow-up config questions during live-site triage (also emitted once in `INFO cfp.run_started`). |
-   | **Processor** | `owned_lease_count` / `total_leases_seen` | `usize` / `usize` | Immediately spots stranded or foreign-held leases (e.g., `0 / 8`). |
-   | **Processor** | `buffered_batches` | `usize` *(0..=`K`)* | Exposes host-side backpressure against the driver's `K` pollers. |
-   | **Processor** | `dropped_notifications` | `u64` | Detects stalled notification consumers. |
-   | **Per Lease** | `lease_token`, `activity` | `&str`, `Idle \| PollingSource \| BufferedForHost \| WaitingOnHostCallback \| Checkpointing \| RecoveringSplit \| Releasing` | Pinpoints exact phase for each owned lease. |
-   | **Per Lease** | `activity_duration` | `Duration` *(monotonic)* | Directly exposes hung callbacks (`WaitingOnHostCallback` for `14m`) or hung store writes (`Checkpointing` for `25s`) for Prometheus/JSON dashboards. |
-   | **Per Lease** | `time_since_last_poll` / `time_since_last_heartbeat` / `time_since_last_checkpoint` | `Option<Duration>` | Proves heartbeats are healthy while a callback is stuck, and catches poison-pill replay loops where `last_poll` resets every `5s` while `last_checkpoint` keeps growing. |
-   | **Per Lease** | `has_dirty_deferred` | `bool` | Shows unsaved Deferred progress waiting to flush. |
-   | **Per Lease** | `consecutive_errors`, `last_error` | `u64`, `Option<LeaseFailureSummary>` | Bounded summary `{ phase, status_code, sub_status, activity_id, is_transient, message, occurred_ago }` (never retains `Box<dyn Error>` chains). |
-
-4. **Bounded Notification Ring Buffer + Java/.NET-parity structured `cfp.*` tracing logs:**
-   The driver emits non-blocking per-occurrence notifications (`LeaseAcquired`,
-   `LeaseLost`, `LeaseReleased`, `Error`, `Stopped`; default capacity `256`,
-   drop-oldest + `dropped_notifications`) alongside structured `cfp.*` events
-   carrying machine-parseable fields (`workload_name`, `worker_name`,
-   `container_rid`, `lease_token`, `phase`, `attempt`, `duration_ms`,
-   `status_code`, `sub_status`, `activity_id`, `is_transient`,
-   `write_not_applied`, `outcome`):
+   When any hook is registered, `ChangeFeedProcessor::start()` spawns a tracked
+   notification task awaiting `DriverProcessorRuntime::next_notification()` and
+   dispatches each callback inside `catch_unwind` (isolating hook panics so they
+   never crash the processor or block heartbeats) and joins cleanly on `stop()`.
+   All source, lease-store, decode, and handler errors flow uniformly through
+   the driver's notification ring buffer into `with_error_handler`.
+4. **Internal driver `StatusRegistry`, Bounded Notification Ring Buffer, and Java/.NET-parity structured `cfp.*` tracing logs:**
+   Inside `azure_data_cosmos_driver`, a non-blocking `StatusRegistry` continues
+   tracking processor state, `container_rid`, per-lease activity durations,
+   dirty Deferred flags, and `dropped_notifications` for driver diagnostics and
+   Tier 1/Tier 2 unit/DST tests. Alongside it, the driver emits non-blocking
+   per-occurrence notifications (`LeaseAcquired`, `LeaseLost`, `LeaseReleased`,
+   `Error`, `Stopped`; default capacity `256`, drop-oldest +
+   `dropped_notifications`) and structured `cfp.*` events carrying
+   machine-parseable fields (`workload_name`, `worker_name`, `container_rid`,
+   `lease_token`, `phase`, `attempt`, `duration_ms`, `status_code`,
+   `sub_status`, `activity_id`, `is_transient`, `write_not_applied`, `outcome`):
 
    | Level | Events | Error / Cause Detail |
    | --- | --- | --- |
@@ -833,27 +834,26 @@ flowchart LR
    | **`DEBUG`** | `cfp.lease_store_op`, `cfp.batch_completed` (`items`, `callback_duration_ms`), `cfp.retry_scheduled` (`delay_ms`, `attempt`), `cfp.batch_abandoned` | Uniform store timing/outcome across all custom backends, user callback latency (AWS KCL parity), retry waits, decode/handler errors. |
    | **`TRACE`** | `cfp.poll_empty`, `cfp.checkpoint_skipped`, `cfp.poll_queue_event` | High-volume `304` polls, Deferred skips, and `PollQueue` scheduling. |
 
-   Public Rust SDK builder notification hooks (`.with_error_handler(...)`,
-   `.with_lease_acquired_handler(...)`, `.with_lease_released_handler(...)`) and
-   native C ABI bridging onto `cosmos_completion_queue_t` are deferred to
-   follow-up PRs.
+   Native C ABI bridging of notifications onto `cosmos_completion_queue_t` is
+   deferred to follow-up PRs.
 
 ### How this catches all 5 stuck-worker modes
 
 | Why the worker looks stuck | What you observe immediately |
 | --- | --- |
-| **1. Repeated errors** (RBAC revoked, lease container 429/deleted, failing split) | Per-lease `Error` notifications + `cfp.lease_store_op` / `cfp.failure` logs (with `activity_id` + cause chain) + `consecutive_errors > 0` in `status()`. |
-| **2. Lost / unowned leases** (network blip or crashed peer holding lock) | `LeaseLost` notification + `owned_lease_count < total_leases_seen` (e.g., `0 / 8`) in `status()` (and `owner == None` / stale `last_heartbeat_at` in `ChangeFeedProcessorMonitor::leases()`). |
-| **3. Hung user callback** *(zero errors!)* | Lease stays in `activity = WaitingOnHostCallback` with growing `activity_duration` & `time_since_last_checkpoint` while `time_since_last_heartbeat` stays recent. |
-| **4. Hung store I/O or stalled FFI consumer** | Lease stays in `Checkpointing`/`RecoveringSplit` with growing `activity_duration`, `buffered_batches == K`, `cfp.lease_store_op` latency spikes, or `dropped_notifications > 0`. |
-| **5. False alarm — idle container** | `activity = Idle`, recent `time_since_last_poll`, `owned_lease_count == total_leases_seen`, and `total_estimated_lag() == 0` via `ChangeFeedProcessorMonitor::estimate_lag()`. |
+| **1. Repeated errors** (RBAC revoked, lease container 429/deleted, failing split) | `with_error_handler` callbacks + `cfp.lease_store_op` / `cfp.failure` logs (with `activity_id` + cause chain). |
+| **2. Lost / unowned leases** (network blip or crashed peer holding lock) | `with_lease_released_handler` callback + `cfp.lease_lost` log + `owner == None` / stale `last_heartbeat_at` in `ChangeFeedProcessorMonitor::leases()`. |
+| **3. Hung user callback** *(zero errors!)* | `ChangeFeedProcessorMonitor::leases()` shows recent `last_heartbeat_at` with growing stale `processed_at` + positive lag in `estimate_lag()`, while `cfp.batch_completed` stops emitting for that lease. |
+| **4. Hung store I/O or stalled consumer** | `cfp.lease_store_op` latency spikes / timeout errors via `with_error_handler`, or `cfp.notification_dropped` warnings when notifications outpace hook consumption. |
+| **5. False alarm — idle container** | `ChangeFeedProcessorMonitor::leases()` shows current `owner` + recent `last_heartbeat_at`, `estimate_lag()` reports `total_estimated_lag() == 0`, and `TRACE cfp.poll_empty` keeps ticking with zero errors. |
 
-**Privacy boundary:** Application logs, notifications, and `status()` **never**
-include credentials, authorization headers, item document bodies, partition-key
-values, or raw continuation/session tokens. Application logs (`tracing`) **do**
-preserve full error messages, `Error::source()` chains, `activity_id`, and
-captured backtraces so debugging never falls below Java/.NET parity; retained
-in-memory `status().last_error` entries keep bounded summaries only.
+**Privacy boundary:** Application logs, lifecycle callbacks, and internal driver
+status snapshots **never** include credentials, authorization headers, item
+document bodies, partition-key values, or raw continuation/session tokens.
+Application logs (`tracing`) **do** preserve full error messages,
+`Error::source()` chains, `activity_id`, and captured backtraces so debugging
+never falls below Java/.NET parity; retained internal driver `last_error`
+entries keep bounded summaries only.
 
 ---
 
@@ -895,9 +895,9 @@ policies live in the companion test plan,
 | Partition range discovery | **Reuse driver incremental `PartitionKeyRangeCache` (server-decides page size)** | Avoids 1,000 sequential metadata calls on 100K-partition containers; subsequent refreshes are incremental via `If-None-Match`. |
 | Lease IDs | **Canonical hex (`to_canonical_hex()`)** | Matches `EffectivePartitionKey` equality and the driver's query-fingerprinting logic; prevents padded vs. trimmed boundaries from creating duplicate leases. |
 | Recreated container | **Treated as a new workload** | Bootstrap retains the refreshed `ContainerReference` before `start()`; a running processor never bleeds old checkpoints onto a recreated container. |
-| Workload monitor API | **`ChangeFeedProcessorMonitor` with `leases()` (0 source RUs) + `estimate_lag()` exposing `owner`, `last_heartbeat_at`, `processed_at`, and `u64` GLSN lag** | Clearer than `ChangeFeedEstimator`, read-only RBAC friendly (`validate`/`read`/`list` only), safe to inspect owners/heartbeats during source `429` storms, and serves as Hop 1 of the 3-hop drill-down into an offending worker's `status()` and `cfp.*` logs. |
-| Diagnostics & debuggability | **3-hop drill-down (`ChangeFeedProcessorMonitor` → non-blocking `StatusRegistry` `status()` → `cfp.*` logs/Kusto), readable Cosmos JSON + direct fail-fast IDs (`cfp:<workload_key>:<record_id>`), both Cosmos `DiagnosticsHandler`s, uniform `cfp.lease_store_op`, and Java/.NET-parity `cfp.*` logs** | Makes leases directly queryable in Cosmos Portal Data Explorer, never blocks `/healthz` probes, keeps `WARN` compact single-line (Java `#49320`), exposes config/`container_rid`/`time_since_last_checkpoint`/`callback_duration_ms`, catches all 5 stuck-worker modes across all store backends, and omits secrets and document payloads. |
+| Workload monitor API | **`ChangeFeedProcessorMonitor` with `leases()` (0 source RUs) + `estimate_lag()` exposing `owner`, `last_heartbeat_at`, `processed_at`, and `u64` GLSN lag** | Clearer than `ChangeFeedEstimator`, read-only RBAC friendly (`validate`/`read`/`list` only), safe to inspect owners/heartbeats during source `429` storms, and serves as Hop 1 of the 2-hop public observability surface alongside SDK lifecycle hooks and `cfp.*` logs. |
+| Diagnostics & debuggability | **2-hop public surface (`ChangeFeedProcessorMonitor` + lightweight SDK lifecycle hooks + `cfp.*` logs/Kusto), internal driver `StatusRegistry`, readable Cosmos JSON + direct fail-fast IDs (`cfp:<workload_key>:<record_id>`), both Cosmos `DiagnosticsHandler`s, uniform `cfp.lease_store_op`, and Java/.NET-parity `cfp.*` logs** | Keeps `azure_data_cosmos::change_feed` minimal without a 7-type public `status()` struct hierarchy, makes leases directly queryable in Cosmos Portal Data Explorer, keeps `WARN` compact single-line (Java `#49320`), exposes config/`container_rid`/`callback_duration_ms` in logs, catches all 5 stuck-worker modes across all store backends, and omits secrets and document payloads. |
 | Cosmos lease physical IDs & scope naming | **Fail-fast validation (`cfp:<workload_key>:<record_id>`) using `workload_key` instead of `namespace` or silent escaping** | Canonical Cosmos RIDs already substitute `-` for `/` and never contain illegal item ID characters, so only caller-supplied `workload_name` (or direct `CosmosDbLeaseStore` callers) can introduce `/`, `\`, `?`, `#`, `:`, controls, or `> 1,023` bytes. Failing fast in `ChangeFeedProcessorBuilder::build()` and `CosmosDbLeaseStore` avoids silent escaping, removes the `percent-encoding` dependency, keeps Portal IDs readable, and names the shared workload partition key `workload_key` explicitly rather than the ambiguous `namespace`. |
 | Overlapping `start()` error | **`500 InternalServerError`** | Preserves existing PR #5689 contract while ensuring failed `start()` settles to `Stopped` before returning `Err`. |
 | Custom lease store setup & internal SDK `CosmosDbLeaseStore` | **`LeaseStoreOptions::cosmos_db(lease_container)` (internal built-in `CosmosDbLeaseStore`) & `LeaseStoreOptions::custom(Arc<dyn ChangeFeedLeaseStore>)`** | Per-processor selection is compile-time safe, lets one singleton `CosmosClient` run multiple stores, keeps `CosmosClient`/`DriverOptions` clean, drops `DriverConfigured` and `From<Arc<CosmosDriver>>`, and maps cleanly to each language SDK's own `LeaseStoreOptions` over FFI. Keeping `CosmosDbLeaseStore` internal on `azure_data_cosmos` (not publicly exported, while remaining intact in `azure_data_cosmos_driver` for driver/native consumers) prevents wrapper or decorator code from polluting `NotApplied` vs. `Unknown` classification, physical IDs, or container validation, since `CosmosClient`'s `DiagnosticsHandler` and `FaultInjectionRule` already cover observability and fault injection. |
-| GA protection & C ABI | **SDK-owned `ChangeFeedMode`; defer native C ABI & SDK notification builder hooks** | Zero ungated GA diff; avoids freezing premature C ABI structs before a native processor exists. |
+| GA protection & C ABI | **SDK-owned `ChangeFeedMode`; defer native C ABI** | Zero ungated GA diff; avoids freezing premature C ABI structs before a native processor exists. |

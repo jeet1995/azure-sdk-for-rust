@@ -23,9 +23,9 @@ use crate::{
     change_feed::processor::{
         bootstrap::uncovered_sub_ranges,
         config::{
-            log_cosmos_failure, log_store_failure, ChangeFeedCheckpointPolicy,
-            ChangeFeedProcessorConfig, LeaseActivity, NotificationRingBuffer,
-            ProcessorNotification, StatusRegistry,
+            find_cosmos_error_in_chain, log_cosmos_failure, log_store_failure,
+            ChangeFeedCheckpointPolicy, ChangeFeedProcessorConfig, LeaseActivity,
+            NotificationRingBuffer, ProcessorNotification, StatusRegistry,
         },
         lease_store::{
             CancellationSignal, CancellationSource, ChangeFeedLeaseStore, ConditionalOutcome,
@@ -481,6 +481,7 @@ impl LeaseActor {
         self.ctx.notifications.push(ProcessorNotification::Error {
             lease_token: Some(self.doc.id.clone()),
             phase,
+            status: find_cosmos_error_in_chain(err).map(|ce| ce.status()),
             is_transient: err.is_transient(),
             message: err.to_string(),
         });
@@ -956,6 +957,11 @@ impl LeaseActor {
                     child_count = overlapping.len(),
                     "split recovery completed and parent lease deleted"
                 );
+                self.ctx
+                    .notifications
+                    .push(ProcessorNotification::LeaseReleased {
+                        lease_token: self.doc.id.clone(),
+                    });
                 (
                     TopologyOutcome::SplitDeleted,
                     ActorLoopState::Exit(LeaseExitReason::SplitDeleted),
@@ -1024,6 +1030,7 @@ impl LeaseActor {
                     self.ctx.notifications.push(ProcessorNotification::Error {
                         lease_token: Some(self.doc.id.clone()),
                         phase: "split_refresh_ranges",
+                        status: Some(err.status()),
                         is_transient: err.status().is_transient(),
                         message: err.to_string(),
                     });
@@ -1276,7 +1283,7 @@ impl LeaseActor {
         let payload = match CoordinationRecord::Lease(candidate.clone()).to_json_bytes() {
             Ok(bytes) => bytes,
             Err(err) => {
-                self.ctx.status.remove_lease(&self.doc.id);
+                self.terminate_as_lost("failed to serialize lease document during shutdown");
                 return (Err(err), LeaseExitReason::Lost);
             }
         };

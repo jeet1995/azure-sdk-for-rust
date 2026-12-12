@@ -25,6 +25,7 @@ use crate::{
     },
     clock::Clock,
     diagnostics::DiagnosticsContext,
+    error::{CosmosStatus, SubStatusCode},
     models::{ContainerReference, FeedRange},
 };
 use async_lock::{Semaphore, SemaphoreGuardArc};
@@ -467,6 +468,7 @@ pub struct BatchAckHandle {
     poll_queue: PollQueue,
     feed_poll_delay: Duration,
     status: StatusRegistry,
+    notifications: NotificationRingBuffer,
     clock: Clock,
     permit: Option<SemaphoreGuardArc>,
     active_handler_guard: Option<ActiveHandlerGuard>,
@@ -542,8 +544,9 @@ impl BatchAckHandle {
     }
 
     /// Abandons the batch after a host decode or handler error/panic without
-    /// advancing progress, recording the failure summary in `StatusRegistry`
-    /// and re-enqueueing the lease after `feed_poll_delay` for at-least-once replay.
+    /// advancing progress, recording the failure summary in `StatusRegistry`,
+    /// emitting a [`ProcessorNotification::Error`], and re-enqueueing the lease
+    /// after `feed_poll_delay` for at-least-once replay.
     #[allow(clippy::too_many_arguments)]
     pub fn abandon_with_failure(
         self,
@@ -554,6 +557,13 @@ impl BatchAckHandle {
         is_transient: bool,
         message: String,
     ) {
+        let cosmos_status = status_code.map(|code| {
+            let http = StatusCode::from(code);
+            let sub = sub_status
+                .and_then(|s| u16::try_from(s).ok())
+                .map(SubStatusCode::new);
+            CosmosStatus::from_parts(http, sub)
+        });
         self.status.record_host_failure(
             &self.lease_id,
             phase,
@@ -561,8 +571,15 @@ impl BatchAckHandle {
             sub_status,
             activity_id,
             is_transient,
-            message,
+            message.clone(),
         );
+        self.notifications.push(ProcessorNotification::Error {
+            lease_token: Some(self.lease_id.clone()),
+            phase,
+            status: cosmos_status,
+            is_transient,
+            message,
+        });
         self.abandon(phase);
     }
 
@@ -769,6 +786,7 @@ pub(crate) async fn run_poller_worker(ctx: PollerContext) {
                         poll_queue: ctx.poll_queue.clone(),
                         feed_poll_delay: ctx.config.feed_poll_delay,
                         status: ctx.status.clone(),
+                        notifications: ctx.notifications.clone(),
                         clock: ctx.clock.clone(),
                         permit: Some(permit),
                         active_handler_guard: None,
@@ -848,6 +866,7 @@ pub(crate) async fn run_poller_worker(ctx: PollerContext) {
                 ctx.notifications.push(ProcessorNotification::Error {
                     lease_token: Some(lease.lease_id.clone()),
                     phase: "poll_source",
+                    status: Some(err.status()),
                     is_transient: err.status().is_transient(),
                     message: err.to_string(),
                 });

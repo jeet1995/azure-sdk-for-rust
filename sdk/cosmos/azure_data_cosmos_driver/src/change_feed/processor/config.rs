@@ -22,7 +22,7 @@ use crate::{
         },
     },
     clock::Clock,
-    error::CosmosError,
+    error::{CosmosError, CosmosStatus},
     models::{ChangeFeedStartFrom, MaxItemCountHint},
 };
 use azure_core::fmt::SafeDebug;
@@ -31,6 +31,7 @@ use std::{
     error::Error as StdError,
     num::{NonZeroU32, NonZeroUsize},
     sync::{Arc, Mutex},
+    task::{Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -979,6 +980,8 @@ pub enum ProcessorNotification {
         lease_token: Option<String>,
         /// Processing phase where the error occurred.
         phase: &'static str,
+        /// Associated Cosmos status (HTTP status code and optional sub-status), if available.
+        status: Option<CosmosStatus>,
         /// Whether the failure is classified as transient.
         is_transient: bool,
         /// Bounded error summary.
@@ -993,6 +996,8 @@ struct NotificationRingInner {
     capacity: usize,
     queue: VecDeque<ProcessorNotification>,
     dropped: u64,
+    closed: bool,
+    waiters: Vec<Waker>,
 }
 
 /// Fixed-capacity drop-oldest ring buffer ensuring stalled consumers never
@@ -1005,6 +1010,9 @@ pub(crate) struct NotificationRingBuffer {
 
 impl NotificationRingBuffer {
     /// Creates a ring buffer with the given positive capacity.
+    ///
+    /// Starts closed until [`Self::reopen`] is called when the runtime enters
+    /// the `Running` state.
     pub(crate) fn new(capacity: usize, status: StatusRegistry) -> Self {
         let capacity = capacity.max(1);
         Self {
@@ -1012,14 +1020,38 @@ impl NotificationRingBuffer {
                 capacity,
                 queue: VecDeque::with_capacity(capacity),
                 dropped: 0,
+                closed: true,
+                waiters: Vec::new(),
             })),
             status,
         }
     }
 
+    /// Clears stale buffered notifications from any prior run and marks the
+    /// ring buffer open for async consumption.
+    pub(crate) fn reopen(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.queue.clear();
+        guard.closed = false;
+    }
+
+    /// Marks the ring buffer closed and wakes any awaiting consumers so
+    /// [`Self::next`] yields `None` once all remaining buffered notifications
+    /// are drained.
+    pub(crate) fn close(&self) {
+        let waiters = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            std::mem::take(&mut guard.waiters)
+        };
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+
     /// Pushes a notification without ever blocking, dropping the oldest item if full.
     pub(crate) fn push(&self, notification: ProcessorNotification) {
-        let dropped_now = {
+        let (dropped_now, waiters) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut dropped_now = None;
             if guard.queue.len() >= guard.capacity {
@@ -1028,8 +1060,12 @@ impl NotificationRingBuffer {
                 dropped_now = Some(guard.dropped);
             }
             guard.queue.push_back(notification);
-            dropped_now
+            (dropped_now, std::mem::take(&mut guard.waiters))
         };
+
+        for waker in waiters {
+            waker.wake();
+        }
 
         if let Some(total_dropped) = dropped_now {
             self.status.set_dropped_notifications(total_dropped);
@@ -1040,6 +1076,25 @@ impl NotificationRingBuffer {
                 "notification ring buffer full; dropped oldest notification"
             );
         }
+    }
+
+    /// Awaits the next notification in FIFO order, returning `None` once the
+    /// ring buffer is closed and empty.
+    pub(crate) async fn next(&self) -> Option<ProcessorNotification> {
+        futures::future::poll_fn(|cx| {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(notification) = guard.queue.pop_front() {
+                return Poll::Ready(Some(notification));
+            }
+            if guard.closed {
+                return Poll::Ready(None);
+            }
+            if !guard.waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                guard.waiters.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
     }
 
     /// Drains all currently buffered notifications in FIFO order.
@@ -1425,6 +1480,51 @@ mod tests {
                 ProcessorNotification::LeaseAcquired {
                     lease_token: "80-FF".to_owned(),
                 },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn notification_ring_buffer_next_wakes_and_terminates_on_close() {
+        let clock = Clock::new_test();
+        let cfg = valid_config();
+        let status = StatusRegistry::new(&cfg, clock);
+        let ring = NotificationRingBuffer::new(4, status);
+
+        // Starts closed: `next()` returns `None` immediately before `reopen()`.
+        assert_eq!(ring.next().await, None);
+
+        ring.reopen();
+        let ring_reader = ring.clone();
+        let reader = tokio::spawn(async move {
+            let mut items = Vec::new();
+            while let Some(item) = ring_reader.next().await {
+                items.push(item);
+            }
+            items
+        });
+
+        tokio::task::yield_now().await;
+        ring.push(ProcessorNotification::LeaseAcquired {
+            lease_token: "-FF".to_owned(),
+        });
+        ring.push(ProcessorNotification::LeaseReleased {
+            lease_token: "-FF".to_owned(),
+        });
+        ring.push(ProcessorNotification::Stopped);
+        ring.close();
+
+        let received = reader.await.unwrap();
+        assert_eq!(
+            received,
+            vec![
+                ProcessorNotification::LeaseAcquired {
+                    lease_token: "-FF".to_owned(),
+                },
+                ProcessorNotification::LeaseReleased {
+                    lease_token: "-FF".to_owned(),
+                },
+                ProcessorNotification::Stopped,
             ]
         );
     }
