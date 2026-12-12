@@ -25,7 +25,7 @@ use azure_data_cosmos_driver::change_feed::processor::{
     ProcessorConfigSummary as DriverConfigSummary, ProcessorState as DriverProcessorState,
     ProcessorStatusSnapshot as DriverStatusSnapshot, DEFAULT_DEFERRED_CHECKPOINT_INTERVAL,
 };
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 // =============================================================================
 // 1. ChangeFeedCheckpointPolicy
@@ -218,6 +218,10 @@ pub struct ChangeFeedProcessorConfigSummary {
     checkpoint_policy: ChangeFeedCheckpointPolicy,
     lease_renew_interval: Duration,
     lease_expiration_interval: Duration,
+    lease_acquire_interval: Duration,
+    min_scale_count: usize,
+    max_scale_count: Option<NonZeroUsize>,
+    max_leases_to_acquire_per_cycle: Option<NonZeroUsize>,
     feed_poll_delay: Duration,
     max_item_count: MaxItemCountHint,
     lease_store_kind: ChangeFeedLeaseStoreKind,
@@ -244,6 +248,26 @@ impl ChangeFeedProcessorConfigSummary {
         self.lease_expiration_interval
     }
 
+    /// Configured periodic lease balancing scan interval.
+    pub fn lease_acquire_interval(&self) -> Duration {
+        self.lease_acquire_interval
+    }
+
+    /// Configured minimum target lease count floor.
+    pub fn min_scale_count(&self) -> usize {
+        self.min_scale_count
+    }
+
+    /// Configured maximum lease ownership cap, if any.
+    pub fn max_scale_count(&self) -> Option<NonZeroUsize> {
+        self.max_scale_count
+    }
+
+    /// Configured maximum available leases acquired per scan cycle, if set.
+    pub fn max_leases_to_acquire_per_cycle(&self) -> Option<NonZeroUsize> {
+        self.max_leases_to_acquire_per_cycle
+    }
+
     /// Configured delay between empty source polls.
     pub fn feed_poll_delay(&self) -> Duration {
         self.feed_poll_delay
@@ -265,6 +289,10 @@ impl ChangeFeedProcessorConfigSummary {
             checkpoint_policy: ChangeFeedCheckpointPolicy::from_driver(cfg.checkpoint_policy),
             lease_renew_interval: cfg.lease_renew_interval,
             lease_expiration_interval: cfg.lease_expiration_interval,
+            lease_acquire_interval: cfg.lease_acquire_interval,
+            min_scale_count: cfg.min_scale_count,
+            max_scale_count: cfg.max_scale_count,
+            max_leases_to_acquire_per_cycle: cfg.max_leases_to_acquire_per_cycle,
             feed_poll_delay: cfg.feed_poll_delay,
             max_item_count: cfg.max_item_count,
             lease_store_kind: ChangeFeedLeaseStoreKind::from_driver(cfg.lease_store_kind),
@@ -425,6 +453,10 @@ pub struct ChangeFeedProcessorStatus {
     owned_lease_count: usize,
     total_leases_seen: usize,
     buffered_batches: usize,
+    active_handler_count: usize,
+    observed_active_workers: usize,
+    duplicate_worker_name_detected: bool,
+    unowned_leases_due_to_max_cap: usize,
     dropped_notifications: u64,
     leases: Vec<ChangeFeedLeaseStatus>,
 }
@@ -470,6 +502,26 @@ impl ChangeFeedProcessorStatus {
         self.buffered_batches
     }
 
+    /// Number of user callbacks currently executing concurrently across owned leases.
+    pub fn active_handler_count(&self) -> usize {
+        self.active_handler_count
+    }
+
+    /// Distinct active workers observed in the most recent scan (including self while running).
+    pub fn observed_active_workers(&self) -> usize {
+        self.observed_active_workers
+    }
+
+    /// Returns `true` if another live worker with the same `worker_name` was detected.
+    pub fn duplicate_worker_name_detected(&self) -> bool {
+        self.duplicate_worker_name_detected
+    }
+
+    /// Count of available leases left unowned on the last scan because `max_scale_count` was reached.
+    pub fn unowned_leases_due_to_max_cap(&self) -> usize {
+        self.unowned_leases_due_to_max_cap
+    }
+
     /// Total number of notifications dropped due to a full ring buffer.
     pub fn dropped_notifications(&self) -> u64 {
         self.dropped_notifications
@@ -490,6 +542,10 @@ impl ChangeFeedProcessorStatus {
             owned_lease_count: snap.owned_lease_count,
             total_leases_seen: snap.total_leases_seen,
             buffered_batches: snap.buffered_batches,
+            active_handler_count: snap.active_handler_count,
+            observed_active_workers: snap.observed_active_workers,
+            duplicate_worker_name_detected: snap.duplicate_worker_name_detected,
+            unowned_leases_due_to_max_cap: snap.unowned_leases_due_to_max_cap,
             dropped_notifications: snap.dropped_notifications,
             leases: snap
                 .leases

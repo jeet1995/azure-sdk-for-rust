@@ -29,7 +29,7 @@ use azure_core::fmt::SafeDebug;
 use std::{
     collections::{HashMap, VecDeque},
     error::Error as StdError,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -55,6 +55,12 @@ pub const MIN_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Default monotonic lease expiration interval (`90s`).
 pub const DEFAULT_LEASE_EXPIRATION_INTERVAL: Duration = Duration::from_secs(90);
+
+/// Default monotonic interval between periodic lease balancing scans (`10s`).
+pub const DEFAULT_LEASE_ACQUIRE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Minimum allowed periodic lease balancing scan interval (`1s`).
+pub const MIN_LEASE_ACQUIRE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Default number of bounded driver poller tasks (`K = 8`).
 pub const DEFAULT_POLLER_COUNT: usize = 8;
@@ -130,6 +136,17 @@ pub struct ChangeFeedProcessorConfig {
     pub lease_renew_interval: Duration,
     /// Monotonic lease expiration interval (`>= 2 * lease_renew_interval`).
     pub lease_expiration_interval: Duration,
+    /// Optional monotonic interval between periodic lease balancing scans (`>= 1s`,
+    /// `<= lease_expiration_interval / 2`). When `None`, defaults to
+    /// `min(10s, lease_expiration_interval / 2)`.
+    pub lease_acquire_interval: Option<Duration>,
+    /// Minimum target lease count floor for this worker (default: `0`).
+    pub min_scale_count: usize,
+    /// Optional maximum lease ownership cap for this worker (`None` = unlimited).
+    pub max_scale_count: Option<NonZeroUsize>,
+    /// Optional cap on available leases acquired per scan cycle (`None` = Java
+    /// non-greedy default of `1` when multiple workers are active).
+    pub max_leases_to_acquire_per_cycle: Option<NonZeroUsize>,
     /// Whether restart re-verifies full keyspace coverage even if `.info` exists.
     pub lease_verification_enabled_on_restart: bool,
     /// Bounded number of concurrent driver poller tasks and buffered pages (`K >= 1`).
@@ -160,6 +177,10 @@ impl ChangeFeedProcessorConfig {
             feed_poll_delay: DEFAULT_FEED_POLL_DELAY,
             lease_renew_interval: DEFAULT_LEASE_RENEW_INTERVAL,
             lease_expiration_interval: DEFAULT_LEASE_EXPIRATION_INTERVAL,
+            lease_acquire_interval: None,
+            min_scale_count: 0,
+            max_scale_count: None,
+            max_leases_to_acquire_per_cycle: None,
             lease_verification_enabled_on_restart: false,
             poller_count: DEFAULT_POLLER_COUNT,
             notification_capacity: DEFAULT_NOTIFICATION_CAPACITY,
@@ -200,6 +221,44 @@ impl ChangeFeedProcessorConfig {
     /// Sets the monotonic lease expiration interval (`>= 2 * lease_renew_interval`).
     pub fn with_lease_expiration_interval(mut self, lease_expiration_interval: Duration) -> Self {
         self.lease_expiration_interval = lease_expiration_interval;
+        self
+    }
+
+    /// Sets the monotonic interval between periodic lease balancing scans (`>= 1s`,
+    /// `<= lease_expiration_interval / 2`).
+    pub fn with_lease_acquire_interval(mut self, lease_acquire_interval: Duration) -> Self {
+        self.lease_acquire_interval = Some(lease_acquire_interval);
+        self
+    }
+
+    /// Returns the effective periodic balancing scan interval, defaulting to
+    /// `min(10s, lease_expiration_interval / 2)` (at least `1s`) when unset.
+    pub fn effective_lease_acquire_interval(&self) -> Duration {
+        self.lease_acquire_interval.unwrap_or_else(|| {
+            DEFAULT_LEASE_ACQUIRE_INTERVAL
+                .min(self.lease_expiration_interval / 2)
+                .max(MIN_LEASE_ACQUIRE_INTERVAL)
+        })
+    }
+
+    /// Sets the minimum target lease count floor for this worker (default: `0`).
+    pub fn with_min_scale_count(mut self, min_scale_count: usize) -> Self {
+        self.min_scale_count = min_scale_count;
+        self
+    }
+
+    /// Sets the maximum lease ownership cap for this worker (`None` = unlimited).
+    pub fn with_max_scale_count(mut self, max_scale_count: NonZeroUsize) -> Self {
+        self.max_scale_count = Some(max_scale_count);
+        self
+    }
+
+    /// Sets the maximum number of available leases acquired per scan cycle.
+    pub fn with_max_leases_to_acquire_per_cycle(
+        mut self,
+        max_leases_to_acquire_per_cycle: NonZeroUsize,
+    ) -> Self {
+        self.max_leases_to_acquire_per_cycle = Some(max_leases_to_acquire_per_cycle);
         self
     }
 
@@ -276,6 +335,31 @@ impl ChangeFeedProcessorConfig {
             )));
         }
 
+        if let Some(acquire) = self.lease_acquire_interval {
+            validate_monotonic_duration("lease_acquire_interval", acquire)?;
+            if acquire < MIN_LEASE_ACQUIRE_INTERVAL {
+                return Err(bad_request(format!(
+                    "lease_acquire_interval ({acquire:?}) must be at least {MIN_LEASE_ACQUIRE_INTERVAL:?}"
+                )));
+            }
+            let max_acquire = self.lease_expiration_interval / 2;
+            if acquire > max_acquire {
+                return Err(bad_request(format!(
+                    "lease_acquire_interval ({acquire:?}) must be at most lease_expiration_interval / 2 ({max_acquire:?})"
+                )));
+            }
+        }
+
+        if let Some(max_scale) = self.max_scale_count {
+            if self.min_scale_count > max_scale.get() {
+                return Err(bad_request(format!(
+                    "min_scale_count ({}) cannot exceed max_scale_count ({})",
+                    self.min_scale_count,
+                    max_scale.get()
+                )));
+            }
+        }
+
         if self.poller_count == 0 {
             return Err(bad_request("poller_count must be at least 1"));
         }
@@ -294,6 +378,10 @@ impl ChangeFeedProcessorConfig {
             checkpoint_policy: self.checkpoint_policy,
             lease_renew_interval: self.lease_renew_interval,
             lease_expiration_interval: self.lease_expiration_interval,
+            lease_acquire_interval: self.effective_lease_acquire_interval(),
+            min_scale_count: self.min_scale_count,
+            max_scale_count: self.max_scale_count,
+            max_leases_to_acquire_per_cycle: self.max_leases_to_acquire_per_cycle,
             feed_poll_delay: self.feed_poll_delay,
             max_item_count: self.max_item_count,
             lease_store_kind: self.lease_store_kind,
@@ -363,6 +451,14 @@ pub struct ProcessorConfigSummary {
     pub lease_renew_interval: Duration,
     /// Monotonic lease expiration interval.
     pub lease_expiration_interval: Duration,
+    /// Periodic lease balancing scan interval.
+    pub lease_acquire_interval: Duration,
+    /// Minimum target lease count floor for this worker.
+    pub min_scale_count: usize,
+    /// Optional maximum lease ownership cap for this worker.
+    pub max_scale_count: Option<NonZeroUsize>,
+    /// Optional maximum available leases acquired per scan cycle.
+    pub max_leases_to_acquire_per_cycle: Option<NonZeroUsize>,
     /// Monotonic delay between empty source polls.
     pub feed_poll_delay: Duration,
     /// Page-size hint sent on source reads.
@@ -498,6 +594,14 @@ pub struct ProcessorStatusSnapshot {
     pub total_leases_seen: usize,
     /// Number of non-empty pages currently buffered awaiting callback dispatch.
     pub buffered_batches: usize,
+    /// Number of user callbacks currently executing across owned leases (`<= K`).
+    pub active_handler_count: usize,
+    /// Distinct active workers observed in the most recent scan (including self while running).
+    pub observed_active_workers: usize,
+    /// Whether another live worker with the same `worker_name` was detected.
+    pub duplicate_worker_name_detected: bool,
+    /// Count of available leases left unowned on the last scan because `max_scale_count` was reached.
+    pub unowned_leases_due_to_max_cap: usize,
     /// Number of notifications dropped due to a full ring buffer.
     pub dropped_notifications: u64,
     /// Per-lease diagnostic snapshots sorted by `lease_token`.
@@ -529,6 +633,10 @@ struct StatusRegistryInner {
     config: ProcessorConfigSummary,
     total_leases_seen: usize,
     buffered_batches: usize,
+    active_handler_count: usize,
+    observed_active_workers: usize,
+    duplicate_worker_name_detected: bool,
+    unowned_leases_due_to_max_cap: usize,
     dropped_notifications: u64,
     leases: HashMap<String, LeaseStatusEntry>,
 }
@@ -556,6 +664,10 @@ impl StatusRegistry {
                 config: config.summary(),
                 total_leases_seen: 0,
                 buffered_batches: 0,
+                active_handler_count: 0,
+                observed_active_workers: 0,
+                duplicate_worker_name_detected: false,
+                unowned_leases_due_to_max_cap: 0,
                 dropped_notifications: 0,
                 leases: HashMap::new(),
             })),
@@ -596,6 +708,10 @@ impl StatusRegistry {
             owned_lease_count: leases.len(),
             total_leases_seen: guard.total_leases_seen,
             buffered_batches: guard.buffered_batches,
+            active_handler_count: guard.active_handler_count,
+            observed_active_workers: guard.observed_active_workers,
+            duplicate_worker_name_detected: guard.duplicate_worker_name_detected,
+            unowned_leases_due_to_max_cap: guard.unowned_leases_due_to_max_cap,
             dropped_notifications: guard.dropped_notifications,
             leases,
         }
@@ -607,7 +723,26 @@ impl StatusRegistry {
         if state == ProcessorState::Stopped {
             guard.leases.clear();
             guard.buffered_batches = 0;
+            guard.active_handler_count = 0;
+            guard.observed_active_workers = 0;
+            guard.duplicate_worker_name_detected = false;
+            guard.unowned_leases_due_to_max_cap = 0;
         }
+    }
+
+    pub(crate) fn record_scan_fleet_state(
+        &self,
+        observed_active_workers: usize,
+        unowned_leases_due_to_max_cap: usize,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.observed_active_workers = observed_active_workers;
+        guard.unowned_leases_due_to_max_cap = unowned_leases_due_to_max_cap;
+    }
+
+    pub(crate) fn set_duplicate_worker_name_detected(&self, detected: bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.duplicate_worker_name_detected = detected;
     }
 
     pub(crate) fn set_container_rid(&self, rid: Option<String>) {
@@ -628,6 +763,16 @@ impl StatusRegistry {
     pub(crate) fn decrement_buffered_batches(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.buffered_batches = guard.buffered_batches.saturating_sub(1);
+    }
+
+    pub(crate) fn increment_active_handlers(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active_handler_count = guard.active_handler_count.saturating_add(1);
+    }
+
+    pub(crate) fn decrement_active_handlers(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active_handler_count = guard.active_handler_count.saturating_sub(1);
     }
 
     pub(crate) fn set_dropped_notifications(&self, dropped: u64) {
@@ -802,6 +947,19 @@ pub enum ProcessorNotification {
     LeaseAcquired {
         /// Canonical lease token (`<min>-<max>`).
         lease_token: String,
+    },
+    /// Worker stole an active lease from an overloaded peer during rebalancing.
+    LeaseStolen {
+        /// Canonical lease token (`<min>-<max>`).
+        lease_token: String,
+        /// Previous active owner's worker name.
+        from_owner: String,
+    },
+    /// Another live worker sharing the same `worker_name` was detected via a
+    /// distinct renewing `owner_instance_id`.
+    DuplicateWorkerName {
+        /// Instance ID of the peer sharing this worker's name (or `"<legacy>"` if absent).
+        peer_instance_id: String,
     },
     /// Worker lost ownership of a lease (expiration, `412`/`404`, or `Unknown` mutation).
     LeaseLost {

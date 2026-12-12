@@ -376,10 +376,14 @@ pub mod change_feed {
         pub fn new<F, Fut, impl Into<String>: Into<String>, impl Into<String>: Into<String>>(monitored_container: ContainerClient, lease_store: LeaseStoreOptions, workload_name: impl Into<String>, worker_name: impl Into<String>, mode: ChangeFeedMode, handler: F) -> Self where F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static, Fut: Future<Output = crate::Result<()>> + Send + 'static;
         pub fn with_checkpoint_policy(self, policy: ChangeFeedCheckpointPolicy) -> Self;
         pub fn with_feed_poll_delay(self, delay: Duration) -> Self;
+        pub fn with_lease_acquire_interval(self, interval: Duration) -> Self;
         pub fn with_lease_expiration_interval(self, interval: Duration) -> Self;
         pub fn with_lease_renew_interval(self, interval: Duration) -> Self;
         pub fn with_lease_verification_enabled_on_restart(self, enabled: bool) -> Self;
         pub fn with_max_item_count(self, max_item_count: MaxItemCountHint) -> Self;
+        pub fn with_max_leases_to_acquire_per_cycle(self, max: NonZeroUsize) -> Self;
+        pub fn with_max_scale_count(self, max: NonZeroUsize) -> Self;
+        pub fn with_min_scale_count(self, min: usize) -> Self;
         pub fn with_start_from(self, start_from: ChangeFeedStartFrom) -> Self;
         pub fn with_start_from_beginning(self) -> Self;
         pub fn with_start_from_now(self) -> Self;
@@ -393,10 +397,14 @@ pub mod change_feed {
         pub fn checkpoint_policy(&self) -> ChangeFeedCheckpointPolicy;
         pub fn feed_mode(&self) -> ChangeFeedMode;
         pub fn feed_poll_delay(&self) -> Duration;
+        pub fn lease_acquire_interval(&self) -> Duration;
         pub fn lease_expiration_interval(&self) -> Duration;
         pub fn lease_renew_interval(&self) -> Duration;
         pub fn lease_store_kind(&self) -> ChangeFeedLeaseStoreKind;
         pub fn max_item_count(&self) -> MaxItemCountHint;
+        pub fn max_leases_to_acquire_per_cycle(&self) -> Option<NonZeroUsize>;
+        pub fn max_scale_count(&self) -> Option<NonZeroUsize>;
+        pub fn min_scale_count(&self) -> usize;
     }
     #[derive(Clone, Debug)]
     pub struct ChangeFeedProcessorContext {
@@ -418,14 +426,18 @@ pub mod change_feed {
     pub struct ChangeFeedProcessorStatus {
     }
     impl ChangeFeedProcessorStatus {
+        pub fn active_handler_count(&self) -> usize;
         pub fn buffered_batches(&self) -> usize;
         pub fn config(&self) -> &ChangeFeedProcessorConfigSummary;
         pub fn container_rid(&self) -> Option<&str>;
         pub fn dropped_notifications(&self) -> u64;
+        pub fn duplicate_worker_name_detected(&self) -> bool;
         pub fn leases(&self) -> &[ChangeFeedLeaseStatus];
+        pub fn observed_active_workers(&self) -> usize;
         pub fn owned_lease_count(&self) -> usize;
         pub fn state(&self) -> ChangeFeedProcessorState;
         pub fn total_leases_seen(&self) -> usize;
+        pub fn unowned_leases_due_to_max_cap(&self) -> usize;
         pub fn worker_name(&self) -> &str;
         pub fn workload_name(&self) -> &str;
     }

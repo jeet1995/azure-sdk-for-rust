@@ -28,7 +28,10 @@
 use crate::{
     change_feed::processor::{
         bootstrap::{union_covers_full_keyspace, BootstrapTopologySource},
-        config::{ChangeFeedCheckpointPolicy, ChangeFeedProcessorConfig, ProcessorState},
+        config::{
+            ChangeFeedCheckpointPolicy, ChangeFeedProcessorConfig, ProcessorNotification,
+            ProcessorState,
+        },
         lease_store::{
             ChangeFeedLeaseStore, ConditionalOutcome, CreateOutcome, LeaseStoreContext,
             LeaseStoreError, LeaseStoreListPage, LeaseStoreRecord,
@@ -1049,6 +1052,8 @@ impl FaultInjectingLeaseStore {
                 feed_mode: parent_doc.feed_mode,
                 feed_range: child_range,
                 owner: None,
+                owner_instance_id: None,
+                splitting: false,
                 continuation_token: parent_doc.continuation_token.clone(),
                 last_heartbeat_at: None,
                 processed_at: parent_doc.processed_at.clone(),
@@ -1419,10 +1424,16 @@ impl ChangeFeedLeaseStore for FaultInjectingLeaseStore {
                 }
                 // Expiry fencing: a continuation-advancing checkpoint commit (or same-owner
                 // release) must never be dispatched at or after last_hb + lease_expiration_interval.
+                // Expired interrupted-split fence clearing (`splitting: true -> false`, `owner: None`)
+                // is legitimately executed by a peer strictly AFTER expiration.
                 if let Some(owner) = old_doc.owner.as_deref() {
-                    let is_same_owner_checkpoint =
-                        new_doc.owner.as_deref() == Some(owner) && continuation_changed;
-                    let is_release = new_doc.owner.is_none();
+                    let is_expired_fence_clear =
+                        old_doc.splitting && !new_doc.splitting && new_doc.owner.is_none();
+                    let is_same_instance = new_doc.owner_instance_id == old_doc.owner_instance_id;
+                    let is_same_owner_checkpoint = new_doc.owner.as_deref() == Some(owner)
+                        && is_same_instance
+                        && continuation_changed;
+                    let is_release = new_doc.owner.is_none() && !is_expired_fence_clear;
                     if is_same_owner_checkpoint || is_release {
                         if let Some(&last_hb) = guard.worker_last_hb.get(&(
                             workload_key.to_owned(),
@@ -3045,6 +3056,790 @@ async fn dst_multi_thread_chaos_stress() {
         10_040,
     ] {
         let _ = run_simulation_seed(seed_options_for_seed(seed)).await;
+    }
+}
+
+// =============================================================================
+// 6. Tier 2 Multi-Worker Seeded DST (`MultiWorkerSim`, Spec 0037 §5)
+// =============================================================================
+
+/// Per-worker lease-store view allowing instant `SIGKILL` crash injection by
+/// blocking all further store mutations from a crashed worker without releasing
+/// its owned leases.
+struct CrashSimFaultStore {
+    inner: Arc<FaultInjectingLeaseStore>,
+    crashed: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl ChangeFeedLeaseStore for CrashSimFaultStore {
+    async fn validate(&self, ctx: &LeaseStoreContext) -> Result<(), LeaseStoreError> {
+        self.inner.validate(ctx).await
+    }
+
+    async fn read(
+        &self,
+        ctx: &LeaseStoreContext,
+        workload_key: &str,
+        record_id: &str,
+    ) -> Result<Option<LeaseStoreRecord>, LeaseStoreError> {
+        self.inner.read(ctx, workload_key, record_id).await
+    }
+
+    async fn list(
+        &self,
+        ctx: &LeaseStoreContext,
+        workload_key: &str,
+        continuation: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<LeaseStoreListPage, LeaseStoreError> {
+        self.inner
+            .list(ctx, workload_key, continuation, limit)
+            .await
+    }
+
+    async fn create(
+        &self,
+        ctx: &LeaseStoreContext,
+        workload_key: &str,
+        record_id: &str,
+        payload: &[u8],
+    ) -> Result<CreateOutcome, LeaseStoreError> {
+        if self.crashed.load(Ordering::SeqCst) {
+            return Err(LeaseStoreError::permanent(io::Error::other(
+                "worker SIGKILL",
+            )));
+        }
+        self.inner
+            .create(ctx, workload_key, record_id, payload)
+            .await
+    }
+
+    async fn replace(
+        &self,
+        ctx: &LeaseStoreContext,
+        workload_key: &str,
+        record_id: &str,
+        expected_concurrency_token: &str,
+        payload: &[u8],
+    ) -> Result<ConditionalOutcome<String>, LeaseStoreError> {
+        if self.crashed.load(Ordering::SeqCst) {
+            return Err(LeaseStoreError::permanent(io::Error::other(
+                "worker SIGKILL",
+            )));
+        }
+        self.inner
+            .replace(
+                ctx,
+                workload_key,
+                record_id,
+                expected_concurrency_token,
+                payload,
+            )
+            .await
+    }
+
+    async fn delete(
+        &self,
+        ctx: &LeaseStoreContext,
+        workload_key: &str,
+        record_id: &str,
+        expected_concurrency_token: &str,
+    ) -> Result<ConditionalOutcome<()>, LeaseStoreError> {
+        if self.crashed.load(Ordering::SeqCst) {
+            return Err(LeaseStoreError::permanent(io::Error::other(
+                "worker SIGKILL",
+            )));
+        }
+        self.inner
+            .delete(ctx, workload_key, record_id, expected_concurrency_token)
+            .await
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MultiWorkerSeedOptions {
+    seed: u64,
+    initial_workers: usize,
+    max_workers: usize,
+    initial_partitions: usize,
+    feed_mode: ChangeFeedProcessorMode,
+    deferred: bool,
+    force_duplicate_name: bool,
+    force_crash_and_restart: bool,
+    force_split_under_steal: bool,
+    force_merge: bool,
+}
+
+fn mw_options_for_seed(seed: u64) -> MultiWorkerSeedOptions {
+    match seed {
+        // Active steal vs split under Deferred checkpointing
+        0xCF96_0001 => MultiWorkerSeedOptions {
+            seed,
+            initial_workers: 2,
+            max_workers: 4,
+            initial_partitions: 5,
+            feed_mode: ChangeFeedProcessorMode::LatestVersion,
+            deferred: true,
+            force_duplicate_name: false,
+            force_crash_and_restart: false,
+            force_split_under_steal: true,
+            force_merge: true,
+        },
+        // Active steal vs split under Eager checkpointing
+        0xCF96_0002 => MultiWorkerSeedOptions {
+            seed,
+            initial_workers: 2,
+            max_workers: 4,
+            initial_partitions: 5,
+            feed_mode: ChangeFeedProcessorMode::LatestVersion,
+            deferred: false,
+            force_duplicate_name: false,
+            force_crash_and_restart: false,
+            force_split_under_steal: true,
+            force_merge: true,
+        },
+        // Live duplicate worker_name fencing
+        0xCF96_0003 => MultiWorkerSeedOptions {
+            seed,
+            initial_workers: 2,
+            max_workers: 3,
+            initial_partitions: 4,
+            feed_mode: ChangeFeedProcessorMode::LatestVersion,
+            deferred: true,
+            force_duplicate_name: true,
+            force_crash_and_restart: false,
+            force_split_under_steal: false,
+            force_merge: false,
+        },
+        // SIGKILL crash + restart reusing the same worker_name (fresh owner_instance_id)
+        0xCF96_0004 => MultiWorkerSeedOptions {
+            seed,
+            initial_workers: 3,
+            max_workers: 4,
+            initial_partitions: 6,
+            feed_mode: ChangeFeedProcessorMode::LatestVersion,
+            deferred: true,
+            force_duplicate_name: false,
+            force_crash_and_restart: true,
+            force_split_under_steal: true,
+            force_merge: false,
+        },
+        // AVAD multi-worker scale-out, split, merge, scale-in
+        0xCF96_A001 => MultiWorkerSeedOptions {
+            seed,
+            initial_workers: 2,
+            max_workers: 4,
+            initial_partitions: 4,
+            feed_mode: ChangeFeedProcessorMode::AllVersionsAndDeletes,
+            deferred: true,
+            force_duplicate_name: false,
+            force_crash_and_restart: true,
+            force_split_under_steal: true,
+            force_merge: true,
+        },
+        // 5-worker heavy contention + 429 storm
+        0xCF96_0005 => MultiWorkerSeedOptions {
+            seed,
+            initial_workers: 3,
+            max_workers: 5,
+            initial_partitions: 5,
+            feed_mode: ChangeFeedProcessorMode::LatestVersion,
+            deferred: false,
+            force_duplicate_name: false,
+            force_crash_and_restart: true,
+            force_split_under_steal: true,
+            force_merge: true,
+        },
+        _ => {
+            let max_workers = 2 + ((seed % 4) as usize); // W in 2..=5
+            let initial_workers = 2.min(max_workers);
+            let initial_partitions = 3 + ((seed % 4) as usize); // 3..=6
+            MultiWorkerSeedOptions {
+                seed,
+                initial_workers,
+                max_workers,
+                initial_partitions,
+                feed_mode: if seed.is_multiple_of(4) {
+                    ChangeFeedProcessorMode::AllVersionsAndDeletes
+                } else {
+                    ChangeFeedProcessorMode::LatestVersion
+                },
+                deferred: seed.is_multiple_of(2),
+                force_duplicate_name: seed.is_multiple_of(13),
+                force_crash_and_restart: seed.is_multiple_of(3),
+                force_split_under_steal: seed.is_multiple_of(2),
+                force_merge: seed.is_multiple_of(5),
+            }
+        }
+    }
+}
+
+struct SimWorkerSlot {
+    worker_name: String,
+    runtime: Arc<DriverProcessorRuntime>,
+    crashed: Arc<AtomicBool>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    consumer_handle: tokio::task::JoinHandle<()>,
+}
+
+fn equal_grid_partitions(count: usize) -> Vec<(u16, u16)> {
+    assert!(count >= 1);
+    let mut out = Vec::with_capacity(count);
+    let mut prev = 0u16;
+    for i in 1..=count {
+        let mut next = if i == count {
+            256u16
+        } else {
+            ((i * 256) / count) as u16
+        };
+        if next == 255 {
+            next = 254;
+        }
+        out.push((prev, next));
+        prev = next;
+    }
+    out
+}
+
+fn assert_mw_invariants(
+    seed: u64,
+    workload_key: &str,
+    store: &FaultInjectingLeaseStore,
+    host_violation: &Mutex<Option<String>>,
+    trace: &SimTrace,
+) {
+    if let Some(err) = store.take_violation() {
+        panic!(
+            "MultiWorkerSim seed {seed} violated storage invariant: {err}\n\
+             Replay with: CFP_MW_SIM_SEED={seed}\nTrace:\n  {}",
+            trace.dump()
+        );
+    }
+    if let Some(err) = host_violation.lock().unwrap().clone() {
+        panic!(
+            "MultiWorkerSim seed {seed} violated host invariant: {err}\n\
+             Replay with: CFP_MW_SIM_SEED={seed}\nTrace:\n  {}",
+            trace.dump()
+        );
+    }
+    let (info_exists, leases) = store.snapshot_leases(workload_key);
+    if info_exists {
+        let ranges: Vec<FeedRange> = leases.iter().map(|l| l.feed_range.clone()).collect();
+        assert!(
+            union_covers_full_keyspace(&ranges),
+            "MultiWorkerSim seed {seed} violated INVARIANT 1 (Coverage Safety): leases={:?}\n\
+             Replay with: CFP_MW_SIM_SEED={seed}\nTrace:\n  {}",
+            leases.iter().map(|l| &l.id).collect::<Vec<_>>(),
+            trace.dump()
+        );
+    }
+}
+
+async fn run_multi_worker_sim(opts: MultiWorkerSeedOptions) {
+    let seed = opts.seed;
+    let mut rng = SplitMix64::new(seed);
+    let trace = SimTrace::default();
+    let clock = Clock::new_test();
+    let container = test_container();
+    let identity = WorkloadIdentity {
+        workload_name: "mw-dst-workload".to_owned(),
+        account_id: "dst-account".to_owned(),
+        feed_database_rid: "db-rid".to_owned(),
+        feed_container_rid: "coll-rid".to_owned(),
+    };
+    let workload_key = identity.workload_key();
+
+    let init_ranges = equal_grid_partitions(opts.initial_partitions);
+    let source = Arc::new(SimulatedPartitionedSource::new(
+        seed,
+        &init_ranges,
+        trace.clone(),
+    ));
+    let store = Arc::new(FaultInjectingLeaseStore::new(
+        seed,
+        clock.clone(),
+        identity.clone(),
+        opts.feed_mode,
+        DST_LEASE_EXPIRATION_INTERVAL,
+        trace.clone(),
+    ));
+
+    let pre_start_max_lsn = match opts.feed_mode {
+        ChangeFeedProcessorMode::LatestVersion => {
+            source.write_items(10 + rng.gen_range(8), &mut rng);
+            0
+        }
+        ChangeFeedProcessorMode::AllVersionsAndDeletes => {
+            source.write_avad_events(6 + rng.gen_range(4), &mut rng);
+            source.total_committed_items()
+        }
+    };
+
+    let delivered_lsn_set: Arc<Mutex<BTreeSet<u64>>> = Arc::new(Mutex::new(BTreeSet::new()));
+    let acked_lsn_set: Arc<Mutex<BTreeSet<u64>>> = Arc::new(Mutex::new(BTreeSet::new()));
+    let host_violation: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let faults_active = Arc::new(AtomicBool::new(true));
+    let avad_creates = Arc::new(AtomicUsize::new(0));
+    let avad_replaces = Arc::new(AtomicUsize::new(0));
+    let avad_deletes = Arc::new(AtomicUsize::new(0));
+
+    let create_worker = |worker_name: String, worker_seed: u64| {
+        let crashed = Arc::new(AtomicBool::new(false));
+        let w_store: Arc<dyn ChangeFeedLeaseStore> = Arc::new(CrashSimFaultStore {
+            inner: Arc::clone(&store),
+            crashed: Arc::clone(&crashed),
+        });
+        let w_source = Arc::new(WorkerScopedSource {
+            worker_name: worker_name.clone(),
+            workload_key: workload_key.clone(),
+            clock: clock.clone(),
+            source: Arc::clone(&source),
+            store: Arc::clone(&store),
+        });
+        let mut w_rng = SplitMix64::new(worker_seed);
+        let mut cfg =
+            ChangeFeedProcessorConfig::new("mw-dst-workload", &worker_name, opts.feed_mode);
+        cfg.start_from = match opts.feed_mode {
+            ChangeFeedProcessorMode::LatestVersion => ChangeFeedStartFrom::Beginning,
+            ChangeFeedProcessorMode::AllVersionsAndDeletes => ChangeFeedStartFrom::Now,
+        };
+        cfg.checkpoint_policy = if opts.deferred {
+            ChangeFeedCheckpointPolicy::Deferred {
+                max_interval: Duration::from_secs(3 + (w_rng.gen_range(3) as u64)),
+            }
+        } else {
+            ChangeFeedCheckpointPolicy::Eager
+        };
+        cfg.max_item_count = MaxItemCountHint::Limit(NonZeroU32::new(3).unwrap());
+        cfg.feed_poll_delay = Duration::from_millis(400);
+        cfg.lease_renew_interval = DST_LEASE_RENEW_INTERVAL;
+        cfg.lease_expiration_interval = DST_LEASE_EXPIRATION_INTERVAL;
+        cfg.lease_acquire_interval = Some(Duration::from_secs(4));
+        cfg.poller_count = 4;
+
+        let runtime = Arc::new(
+            DriverProcessorRuntime::new_with_seed(
+                cfg,
+                container.clone(),
+                w_store,
+                w_source.clone(),
+                w_source,
+                clock.clone(),
+                worker_seed,
+            )
+            .expect("valid multi-worker dst config"),
+        );
+        (runtime, crashed)
+    };
+
+    let attach_consumer = |worker_name: String,
+                           worker_seed: u64,
+                           runtime: Arc<DriverProcessorRuntime>,
+                           crashed: Arc<AtomicBool>| {
+        let in_flight = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let consumer_handle = spawn_host_consumer(HostConsumerParams {
+            runtime: Arc::clone(&runtime),
+            feed_mode: opts.feed_mode,
+            pre_start_max_lsn,
+            delivered: Arc::clone(&delivered_lsn_set),
+            acked_set: Arc::clone(&acked_lsn_set),
+            in_flight: Arc::clone(&in_flight),
+            host_violation: Arc::clone(&host_violation),
+            clock: clock.clone(),
+            trace: trace.clone(),
+            seed: worker_seed,
+            force_slow: false,
+            slow_started: Arc::new(AtomicBool::new(false)),
+            slow_completed: Arc::new(AtomicBool::new(false)),
+            batches_acked: Arc::new(AtomicU64::new(0)),
+            decode_failures_injected: Arc::new(AtomicUsize::new(0)),
+            avad_creates: Arc::clone(&avad_creates),
+            avad_replaces: Arc::clone(&avad_replaces),
+            avad_deletes: Arc::clone(&avad_deletes),
+            faults_active: Arc::clone(&faults_active),
+        });
+        SimWorkerSlot {
+            worker_name,
+            runtime,
+            crashed,
+            in_flight,
+            consumer_handle,
+        }
+    };
+
+    let mut workers: Vec<SimWorkerSlot> = Vec::new();
+    let mut next_worker_num = 0usize;
+
+    // Boot initial workers (attach consumer AFTER start() enters Running!).
+    for i in 0..opts.initial_workers {
+        let name = if opts.force_duplicate_name && i == 1 {
+            "mw-worker-0".to_owned()
+        } else {
+            let n = format!("mw-worker-{next_worker_num}");
+            next_worker_num += 1;
+            n
+        };
+        let w_seed = seed.wrapping_mul(31).wrapping_add(i as u64 + 1);
+        let (rt, crashed) = create_worker(name.clone(), w_seed);
+        start_runtime_with_clock(&rt, &clock, &trace, seed, &name).await;
+        workers.push(attach_consumer(name, w_seed, rt, crashed));
+    }
+
+    // For AVAD (`StartFrom::Now`), settle initial `Now` continuations before emitting post-start events.
+    if opts.feed_mode == ChangeFeedProcessorMode::AllVersionsAndDeletes {
+        let mut baseline_settled = false;
+        for _ in 0..240 {
+            let (_, leases) = store.snapshot_leases(&workload_key);
+            if !leases.is_empty() && leases.iter().all(|l| l.continuation_token.is_some()) {
+                baseline_settled = true;
+                break;
+            }
+            clock.advance(Duration::from_millis(500));
+            yield_sim_step().await;
+            assert_mw_invariants(seed, &workload_key, &store, &host_violation, &trace);
+        }
+        assert!(
+            baseline_settled,
+            "MultiWorkerSim seed {seed}: AVAD baseline did not settle!\nReplay with: CFP_MW_SIM_SEED={seed}\nTrace:\n  {}",
+            trace.dump()
+        );
+        source.write_avad_lifecycle_trio(&mut rng);
+    }
+
+    // Phase 1: Multi-worker chaos window (joins, graceful stops, SIGKILL crashes,
+    // same-name restarts, active stealing, concurrent splits & merges, UTC jumps).
+    let mut did_split = false;
+    let mut did_merge = false;
+    let mut did_crash = false;
+    let mut crashed_name_for_restart: Option<String> = None;
+
+    for step in 0..24usize {
+        let dt_ms = 600 + (rng.gen_range(1200) as u64);
+        clock.advance(Duration::from_millis(dt_ms));
+        yield_sim_step().await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        if rng.chance(1, 3) {
+            let jump = if rng.chance(1, 2) { 2 } else { -2 };
+            clock.advance_utc(time::Duration::hours(jump));
+        }
+
+        if rng.chance(2, 3) {
+            let count = 2 + rng.gen_range(4);
+            match opts.feed_mode {
+                ChangeFeedProcessorMode::LatestVersion => {
+                    source.write_items(count, &mut rng);
+                }
+                ChangeFeedProcessorMode::AllVersionsAndDeletes => {
+                    source.write_avad_events(count, &mut rng);
+                }
+            }
+        }
+
+        // Scale out (WorkerJoin) up to max_workers.
+        if workers.len() < opts.max_workers && (step == 3 || step == 10 || rng.chance(1, 6)) {
+            let name = if let Some(reuse_name) = crashed_name_for_restart.take() {
+                trace.record(format!("mw.restart_same_name: {reuse_name}"));
+                reuse_name
+            } else {
+                let n = format!("mw-worker-{next_worker_num}");
+                next_worker_num += 1;
+                trace.record(format!("mw.join: {n}"));
+                n
+            };
+            let w_seed = seed
+                .wrapping_mul(131)
+                .wrapping_add((step * 17 + next_worker_num) as u64);
+            let (rt, crashed) = create_worker(name.clone(), w_seed);
+            start_runtime_with_clock(&rt, &clock, &trace, seed, &name).await;
+            workers.push(attach_consumer(name, w_seed, rt, crashed));
+        }
+
+        // Split under active stealing!
+        if (opts.force_split_under_steal && !did_split && step == 5) || rng.chance(1, 8) {
+            let ways = if rng.chance(1, 3) { 4 } else { 2 };
+            if source.split_partition(ways, &mut rng) {
+                did_split = true;
+            }
+        }
+
+        // Physical merge across multi-worker logical leases!
+        if (opts.force_merge && !did_merge && step == 12) || rng.chance(1, 9) {
+            if source.merge_adjacent_partitions(&mut rng) {
+                did_merge = true;
+            }
+        }
+
+        // Ungraceful SIGKILL crash (keeping >= 2 workers alive so multi-worker continues).
+        if ((opts.force_crash_and_restart && !did_crash && step == 8) || rng.chance(1, 10))
+            && workers.len() > 2
+        {
+            did_crash = true;
+            let idx = rng.gen_range(workers.len());
+            let victim = workers.remove(idx);
+            trace.record(format!("mw.crash_sigkill: {}", victim.worker_name));
+            victim.crashed.store(true, Ordering::SeqCst);
+            victim.runtime.request_cancel();
+            victim.consumer_handle.abort();
+            crashed_name_for_restart = Some(victim.worker_name);
+            drop(victim.runtime);
+        }
+
+        // Graceful scale-in (keeping >= 2 workers alive).
+        if step == 16 && workers.len() > 2 && !opts.force_duplicate_name {
+            let victim = workers.pop().unwrap();
+            trace.record(format!("mw.graceful_stop: {}", victim.worker_name));
+            let _ = drive_with_clock(
+                victim.runtime.stop(),
+                &clock,
+                Duration::from_millis(250),
+                200,
+            )
+            .await
+            .expect("mw graceful stop completed");
+            let _ =
+                drive_with_clock(victim.consumer_handle, &clock, Duration::from_secs(1), 60).await;
+        }
+
+        assert_mw_invariants(seed, &workload_key, &store, &host_violation, &trace);
+    }
+
+    // Phase 2: Pause faults, write final wave, verify Balanced Quiescence (Invariants 5 & 6).
+    faults_active.store(false, Ordering::SeqCst);
+    store.set_faults_enabled(false);
+    source.set_faults_enabled(false);
+    match opts.feed_mode {
+        ChangeFeedProcessorMode::LatestVersion => {
+            source.write_items(4, &mut rng);
+        }
+        ChangeFeedProcessorMode::AllVersionsAndDeletes => {
+            source.write_avad_events(4, &mut rng);
+        }
+    }
+    trace.record("mw.quiescence: faults paused, converging fleet");
+
+    let expected_total = source.total_committed_items();
+    let expected_delivered_count = expected_total.saturating_sub(pre_start_max_lsn);
+    let mut converged = false;
+
+    for _ in 0..450 {
+        clock.advance(Duration::from_secs(1));
+        yield_sim_step().await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_mw_invariants(seed, &workload_key, &store, &host_violation, &trace);
+
+        let (_, leases) = store.snapshot_leases(&workload_key);
+        let active_phys = source.active_physical_ranges();
+        let no_unsplit_parents = leases.iter().all(|l| {
+            let (lease_min, lease_max) = range_to_grid(&l.feed_range);
+            active_phys
+                .iter()
+                .filter(|&&(phys_min, phys_max)| phys_min < lease_max && phys_max > lease_min)
+                .count()
+                == 1
+        });
+        let exact_tiling = ranges_are_exact_disjoint_tiling(&leases);
+        let counts: Vec<usize> = workers
+            .iter()
+            .map(|w| w.runtime.status().owned_lease_count)
+            .collect();
+        let owned_total: usize = counts.iter().sum();
+        let min_c = counts.iter().copied().min().unwrap_or(0);
+        let max_c = counts.iter().copied().max().unwrap_or(0);
+        let balanced = !leases.is_empty() && owned_total == leases.len() && (max_c - min_c) <= 1;
+        let all_idle = workers.iter().all(|w| {
+            let snap = w.runtime.status();
+            snap.buffered_batches == 0
+                && w.in_flight.lock().unwrap().is_empty()
+                && snap.leases.iter().all(|l| {
+                    matches!(
+                        l.activity,
+                        crate::change_feed::processor::config::LeaseActivity::Idle
+                    )
+                })
+        });
+        let all_delivered =
+            delivered_lsn_set.lock().unwrap().len() as u64 == expected_delivered_count;
+        let all_caught_up = source.every_lease_caught_up_at_304(&leases);
+
+        if no_unsplit_parents
+            && exact_tiling
+            && balanced
+            && all_idle
+            && all_delivered
+            && all_caught_up
+        {
+            converged = true;
+            break;
+        }
+    }
+
+    if !converged {
+        let counts: Vec<_> = workers
+            .iter()
+            .map(|w| (w.worker_name.as_str(), w.runtime.status().owned_lease_count))
+            .collect();
+        let (_, leases) = store.snapshot_leases(&workload_key);
+        panic!(
+            "MultiWorkerSim seed {seed} failed INVARIANT 6 (Balanced Quiescence)!\n\
+             counts={counts:?} leases={} disjoint={} delivered={}/{}\n\
+             Replay with: CFP_MW_SIM_SEED={seed}\nTrace:\n  {}",
+            leases.len(),
+            ranges_are_exact_disjoint_tiling(&leases),
+            delivered_lsn_set.lock().unwrap().len(),
+            expected_delivered_count,
+            trace.dump()
+        );
+    }
+
+    // Verify duplicate worker_name detection when forced.
+    if opts.force_duplicate_name {
+        assert!(
+            workers
+                .iter()
+                .any(|w| w.runtime.status().duplicate_worker_name_detected),
+            "MultiWorkerSim seed {seed}: duplicate worker_name must be detected!"
+        );
+    }
+
+    // Drain prior notifications and advance through 20 quiescent scan cycles
+    // verifying ZERO active steals (Zero Steady-State Flapping, Invariant 6).
+    for w in &workers {
+        let _ = w.runtime.drain_notifications();
+    }
+    for _ in 0..50 {
+        clock.advance(Duration::from_secs(2));
+        yield_sim_step().await;
+        assert_mw_invariants(seed, &workload_key, &store, &host_violation, &trace);
+    }
+    for w in &workers {
+        let steals: Vec<_> = w
+            .runtime
+            .drain_notifications()
+            .into_iter()
+            .filter(|n| matches!(n, ProcessorNotification::LeaseStolen { .. }))
+            .collect();
+        assert!(
+            steals.is_empty(),
+            "MultiWorkerSim seed {seed}: worker '{}' flapped during 20 quiescent scans: {steals:?}\n\
+             Replay with: CFP_MW_SIM_SEED={seed}",
+            w.worker_name
+        );
+    }
+    let post_counts: Vec<usize> = workers
+        .iter()
+        .map(|w| w.runtime.status().owned_lease_count)
+        .collect();
+    assert!(
+        post_counts.iter().copied().max().unwrap_or(0)
+            - post_counts.iter().copied().min().unwrap_or(0)
+            <= 1,
+        "MultiWorkerSim seed {seed}: fleet drifted out of +/-1 during quiescence: {post_counts:?}"
+    );
+
+    // Full fleet graceful stop -> 0 leaked tasks, all leases released, lag == 0!
+    for w in workers {
+        drive_with_clock(w.runtime.stop(), &clock, Duration::from_millis(250), 200)
+            .await
+            .expect("mw final stop completed")
+            .unwrap_or_else(|err| {
+                panic!(
+                    "MultiWorkerSim seed {seed} worker '{}' final stop failed: {err}\n\
+                     Replay with: CFP_MW_SIM_SEED={seed}\nTrace:\n  {}",
+                    w.worker_name,
+                    trace.dump()
+                )
+            });
+        assert!(
+            drive_with_clock(w.consumer_handle, &clock, Duration::from_secs(1), 60)
+                .await
+                .is_some(),
+            "MultiWorkerSim seed {seed} consumer task leaked after stop!"
+        );
+        let snap = w.runtime.status();
+        assert_eq!(snap.state, ProcessorState::Stopped);
+        assert_eq!(snap.active_handler_count, 0);
+    }
+
+    assert_mw_invariants(seed, &workload_key, &store, &host_violation, &trace);
+
+    let (_, final_leases) = store.snapshot_leases(&workload_key);
+    assert!(ranges_are_exact_disjoint_tiling(&final_leases));
+    for lease in &final_leases {
+        assert_eq!(lease.owner, None);
+        assert_eq!(lease.owner_instance_id, None);
+        let (min, max) = range_to_grid(&lease.feed_range);
+        let expected_lsn = source.max_lsn_in_range(min, max);
+        let persisted_lsn = lease
+            .continuation_token
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        assert!(
+            persisted_lsn >= expected_lsn,
+            "MultiWorkerSim seed {seed}: lease '{}' lag > 0 after stop (persisted={persisted_lsn}, latest={expected_lsn})",
+            lease.id
+        );
+    }
+
+    // Invariant 5: Zero Missing Changes (and zero AVAD pre-start leaks).
+    let delivered = delivered_lsn_set.lock().unwrap();
+    for pre_lsn in 1..=pre_start_max_lsn {
+        assert!(
+            !delivered.contains(&pre_lsn),
+            "MultiWorkerSim seed {seed}: pre-start LSN {pre_lsn} leaked past AVAD Now!"
+        );
+    }
+    for lsn in (pre_start_max_lsn + 1)..=expected_total {
+        assert!(
+            delivered.contains(&lsn),
+            "MultiWorkerSim seed {seed}: committed LSN {lsn} missing across entire fleet!"
+        );
+    }
+}
+
+/// Fixed multi-worker DST regression corpus covering active-steal-vs-split
+/// (Deferred & Eager), duplicate worker_name fencing, SIGKILL crash + same-name
+/// restart, AVAD multi-worker rebalance/split/merge, and 5-worker fault storms.
+#[tokio::test]
+async fn dst_multi_worker_regression_corpus() {
+    for seed in [
+        0xCF96_0001,
+        0xCF96_0002,
+        0xCF96_0003,
+        0xCF96_0004,
+        0xCF96_A001,
+        0xCF96_0005,
+        // Promoted seed: split -> pre-split fence -> merge-back -> SIGKILL -> same-name restart -> expired fence clear.
+        20_019,
+    ] {
+        run_multi_worker_sim(mw_options_for_seed(seed)).await;
+    }
+}
+
+/// 100 rotating multi-worker DST seeds across W in 2..=5, L in 3..=6, LV + AVAD,
+/// Eager + Deferred. Set `CFP_MW_SIM_SEED=<u64 or 0xHEX>` for instant replay or
+/// `CFP_MW_SIM_SEEDS=<N>` for nightly soak runs.
+#[tokio::test]
+async fn dst_multi_worker_seeded_100_runs() {
+    if let Ok(raw) = std::env::var("CFP_MW_SIM_SEED") {
+        let seed = parse_sim_seed(&raw);
+        run_multi_worker_sim(mw_options_for_seed(seed)).await;
+        return;
+    }
+
+    let seed_count: u64 = std::env::var("CFP_MW_SIM_SEEDS")
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(100);
+
+    for i in 0..seed_count {
+        run_multi_worker_sim(mw_options_for_seed(20_000 + i)).await;
     }
     run_two_worker_contention_seed(0xCF90_2003, true).await;
 }

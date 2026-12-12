@@ -216,22 +216,31 @@ pub mod change_feed {
             pub feed_poll_delay: std::time::Duration,
             pub lease_renew_interval: std::time::Duration,
             pub lease_expiration_interval: std::time::Duration,
+            pub lease_acquire_interval: Option<std::time::Duration>,
+            pub min_scale_count: usize,
+            pub max_scale_count: Option<std::num::NonZeroUsize>,
+            pub max_leases_to_acquire_per_cycle: Option<std::num::NonZeroUsize>,
             pub lease_verification_enabled_on_restart: bool,
             pub poller_count: usize,
             pub notification_capacity: usize,
             pub lease_store_kind: LeaseStoreKind,
         }
         impl ChangeFeedProcessorConfig {
+            pub fn effective_lease_acquire_interval(&self) -> Duration;
             pub fn new<impl Into<String>: Into<String>, impl Into<String>: Into<String>>(workload_name: impl Into<String>, worker_name: impl Into<String>, feed_mode: ChangeFeedProcessorMode) -> Self;
             pub fn summary(&self) -> ProcessorConfigSummary;
             pub fn validate(&self) -> crate::error::Result<()>;
             pub fn with_checkpoint_policy(self, checkpoint_policy: ChangeFeedCheckpointPolicy) -> Self;
             pub fn with_feed_poll_delay(self, feed_poll_delay: Duration) -> Self;
+            pub fn with_lease_acquire_interval(self, lease_acquire_interval: Duration) -> Self;
             pub fn with_lease_expiration_interval(self, lease_expiration_interval: Duration) -> Self;
             pub fn with_lease_renew_interval(self, lease_renew_interval: Duration) -> Self;
             pub fn with_lease_store_kind(self, lease_store_kind: LeaseStoreKind) -> Self;
             pub fn with_lease_verification_enabled_on_restart(self, enabled: bool) -> Self;
             pub fn with_max_item_count(self, max_item_count: MaxItemCountHint) -> Self;
+            pub fn with_max_leases_to_acquire_per_cycle(self, max_leases_to_acquire_per_cycle: NonZeroUsize) -> Self;
+            pub fn with_max_scale_count(self, max_scale_count: NonZeroUsize) -> Self;
+            pub fn with_min_scale_count(self, min_scale_count: usize) -> Self;
             pub fn with_notification_capacity(self, notification_capacity: usize) -> Self;
             pub fn with_poller_count(self, poller_count: usize) -> Self;
             pub fn with_start_from(self, start_from: ChangeFeedStartFrom) -> Self;
@@ -392,6 +401,10 @@ pub mod change_feed {
             pub checkpoint_policy: ChangeFeedCheckpointPolicy,
             pub lease_renew_interval: std::time::Duration,
             pub lease_expiration_interval: std::time::Duration,
+            pub lease_acquire_interval: std::time::Duration,
+            pub min_scale_count: usize,
+            pub max_scale_count: Option<std::num::NonZeroUsize>,
+            pub max_leases_to_acquire_per_cycle: Option<std::num::NonZeroUsize>,
             pub feed_poll_delay: std::time::Duration,
             pub max_item_count: crate::models::MaxItemCountHint,
             pub lease_store_kind: LeaseStoreKind,
@@ -407,6 +420,10 @@ pub mod change_feed {
             pub owned_lease_count: usize,
             pub total_leases_seen: usize,
             pub buffered_batches: usize,
+            pub active_handler_count: usize,
+            pub observed_active_workers: usize,
+            pub duplicate_worker_name_detected: bool,
+            pub unowned_leases_due_to_max_cap: usize,
             pub dropped_notifications: u64,
             pub leases: Vec<LeaseStatusSnapshot>,
         }
@@ -470,6 +487,8 @@ pub mod change_feed {
         #[non_exhaustive]
         pub enum ProcessorNotification {
             LeaseAcquired { lease_token: String },
+            LeaseStolen { lease_token: String, from_owner: String },
+            DuplicateWorkerName { peer_instance_id: String },
             LeaseLost { lease_token: String, reason: String },
             LeaseReleased { lease_token: String },
             Error { lease_token: Option<String>, phase: &'static str, is_transient: bool, message: String },
@@ -501,11 +520,13 @@ pub mod change_feed {
         pub type LeaseDiagnosticsObserver = std::sync::Arc<dyn Fn(&str, &std::sync::Arc<crate::diagnostics::DiagnosticsContext>) + Send + Sync>;
         pub const DEFAULT_DEFERRED_CHECKPOINT_INTERVAL: std::time::Duration = _;
         pub const DEFAULT_FEED_POLL_DELAY: std::time::Duration = _;
+        pub const DEFAULT_LEASE_ACQUIRE_INTERVAL: std::time::Duration = _;
         pub const DEFAULT_LEASE_EXPIRATION_INTERVAL: std::time::Duration = _;
         pub const DEFAULT_LEASE_RENEW_INTERVAL: std::time::Duration = _;
         pub const DEFAULT_MAX_ITEM_COUNT: u32 = 100;
         pub const DEFAULT_NOTIFICATION_CAPACITY: usize = 256;
         pub const DEFAULT_POLLER_COUNT: usize = 8;
+        pub const MIN_LEASE_ACQUIRE_INTERVAL: std::time::Duration = _;
         pub const MIN_LEASE_RENEW_INTERVAL: std::time::Duration = _;
     }
 }

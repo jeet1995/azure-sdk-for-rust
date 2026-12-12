@@ -154,6 +154,10 @@ pub(crate) struct LeaseDocument {
     pub feed_mode: ChangeFeedProcessorMode,
     pub feed_range: FeedRange,
     pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub splitting: bool,
     pub continuation_token: Option<String>,
     pub last_heartbeat_at: Option<String>,
     pub processed_at: Option<String>,
@@ -263,6 +267,14 @@ pub(crate) fn parse_coordination_record(
                 if lease.last_heartbeat_at.is_none() {
                     return Err(bad_request(format!(
                         "lease '{}' has owner '{owner}' without required last_heartbeat_at",
+                        lease.id
+                    )));
+                }
+            }
+            if let Some(instance_id) = &lease.owner_instance_id {
+                if instance_id.trim().is_empty() {
+                    return Err(bad_request(format!(
+                        "lease '{}' has a blank owner_instance_id string",
                         lease.id
                     )));
                 }
@@ -441,6 +453,8 @@ mod tests {
                 feed_mode: mode,
                 feed_range: range.clone(),
                 owner: Some("worker-1".to_owned()),
+                owner_instance_id: None,
+                splitting: false,
                 continuation_token: Some("tok-1".to_owned()),
                 last_heartbeat_at: Some("2026-12-09T20:00:00Z".to_owned()),
                 processed_at: Some("2026-12-09T19:59:55Z".to_owned()),

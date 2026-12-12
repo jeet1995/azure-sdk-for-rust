@@ -104,6 +104,17 @@ pub fn empty() -> ContainerProfile {
     }
 }
 
+/// An empty container partitioned on `/pk` with at least four physical
+/// partitions, suitable for multi-worker balancing and parallel-callback specs.
+pub fn multi_partition() -> ContainerProfile {
+    ContainerProfile {
+        name: "multi_partition",
+        partition_key_path: "/pk",
+        physical_partitions: 4,
+        dataset: Dataset::empty,
+    }
+}
+
 /// An empty container partitioned on `/id` with one physical partition,
 /// suitable for Cosmos DB Change Feed Processor lease storage.
 pub fn leases() -> ContainerProfile {
