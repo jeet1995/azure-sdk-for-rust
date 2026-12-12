@@ -8,25 +8,24 @@
 //! # Layout
 //!
 //! 1. `ChangeFeedProcessorBuilder<T>` (local `400 BadRequest` validation only)
-//! 2. `ChangeFeedProcessor<T>` (lifecycle `start`, `stop`, `is_started`, `status`, `Drop`)
+//! 2. `ChangeFeedProcessor<T>` (lifecycle `start`, `stop`, `is_started`, `Drop`)
 //! 3. Serial 1-permit host dispatch loop (`ChangeFeedItem<T>` decode & panic isolation)
+//! 4. Optional lease lifecycle notification loop (`catch_unwind` isolation)
 
 use crate::{
     change_feed::{
         lease_store::{resolve_driver_lease_store, LeaseStoreOptions},
         observing_source::ObservingChangeFeedSource,
-        status::{
-            mode_to_driver, ChangeFeedCheckpointPolicy, ChangeFeedProcessorContext,
-            ChangeFeedProcessorStatus,
-        },
+        status::{mode_to_driver, ChangeFeedCheckpointPolicy, ChangeFeedProcessorContext},
     },
     clients::ContainerClient,
     models::ChangeFeedItem,
     options::{ChangeFeedMode, ChangeFeedStartFrom, MaxItemCountHint},
 };
-use azure_core::{fmt::SafeDebug, time::OffsetDateTime};
+use azure_core::fmt::SafeDebug;
 use azure_data_cosmos_driver::change_feed::processor::{
-    ChangeFeedProcessorConfig as DriverConfig, DriverProcessorRuntime, ReadyBatch,
+    ChangeFeedProcessorConfig as DriverConfig, DriverProcessorRuntime, ProcessorNotification,
+    ReadyBatch,
 };
 use futures::{
     channel::oneshot,
@@ -60,6 +59,22 @@ type ErasedBatchHandler<T> = Arc<
         + 'static,
 >;
 
+type LeaseEventHandler = Arc<dyn Fn(&str) + Send + Sync + 'static>;
+type ErrorEventHandler = Arc<dyn Fn(Option<&str>, &crate::CosmosError) + Send + Sync + 'static>;
+
+#[derive(Clone, Default, SafeDebug)]
+struct LifecycleHandlers {
+    lease_acquired: Option<LeaseEventHandler>,
+    lease_released: Option<LeaseEventHandler>,
+    error: Option<ErrorEventHandler>,
+}
+
+impl LifecycleHandlers {
+    fn has_any(&self) -> bool {
+        self.lease_acquired.is_some() || self.lease_released.is_some() || self.error.is_some()
+    }
+}
+
 /// Builder for a single-worker [`ChangeFeedProcessor<T>`].
 ///
 /// [`Self::build()`] validates all options locally and returns `400 BadRequest`
@@ -73,6 +88,7 @@ where
     lease_store: LeaseStoreOptions,
     config: DriverConfig,
     handler: ErasedBatchHandler<T>,
+    lifecycle_handlers: LifecycleHandlers,
     _marker: PhantomData<fn() -> T>,
 }
 
@@ -111,32 +127,63 @@ where
             lease_store,
             config: DriverConfig::new(workload_name, worker_name, mode_to_driver(mode)),
             handler: erased,
+            lifecycle_handlers: LifecycleHandlers::default(),
             _marker: PhantomData,
         }
     }
 
     /// Sets the initial start position used only when a lease has no saved continuation.
     ///
-    /// Defaults to [`ChangeFeedStartFrom::Now`]. `Beginning` and `PointInTime`
-    /// are valid for [`ChangeFeedMode::LatestVersion`] only. Last setter wins.
+    /// Defaults to [`ChangeFeedStartFrom::Now`]. [`ChangeFeedStartFrom::Beginning`]
+    /// and [`ChangeFeedStartFrom::PointInTime`] are valid for
+    /// [`ChangeFeedMode::LatestVersion`] only.
     pub fn with_start_from(mut self, start_from: ChangeFeedStartFrom) -> Self {
         self.config.start_from = start_from;
         self
     }
 
-    /// Starts from the beginning of the container history (`LatestVersion` only).
-    pub fn with_start_from_beginning(self) -> Self {
-        self.with_start_from(ChangeFeedStartFrom::Beginning)
+    /// Registers an optional callback invoked with the canonical lease token
+    /// whenever this worker acquires ownership of a lease.
+    ///
+    /// Invoked asynchronously from a background notification loop inside
+    /// `catch_unwind` so callback panics never crash the processor or stall
+    /// lease heartbeats.
+    pub fn with_lease_acquired_handler<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        self.lifecycle_handlers.lease_acquired = Some(Arc::new(handler));
+        self
     }
 
-    /// Starts from now (default).
-    pub fn with_start_from_now(self) -> Self {
-        self.with_start_from(ChangeFeedStartFrom::Now)
+    /// Registers an optional callback invoked with the canonical lease token
+    /// whenever this worker releases or loses ownership of a lease.
+    ///
+    /// Fires on both graceful shutdown release and unexpected lease loss.
+    /// Invoked asynchronously inside `catch_unwind` so callback panics never
+    /// crash the processor or stall lease heartbeats.
+    pub fn with_lease_released_handler<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        self.lifecycle_handlers.lease_released = Some(Arc::new(handler));
+        self
     }
 
-    /// Starts from a specific UTC timestamp (`LatestVersion` only).
-    pub fn with_start_from_time(self, timestamp: OffsetDateTime) -> Self {
-        self.with_start_from(ChangeFeedStartFrom::PointInTime(timestamp))
+    /// Registers an optional callback invoked whenever an operational error
+    /// occurs during lease acquisition, source polling, checkpointing,
+    /// partition split recovery, decoding, or user handler execution.
+    ///
+    /// Receives the associated lease token (if scoped to a specific lease) and
+    /// a [`CosmosError`](crate::CosmosError). Invoked asynchronously inside
+    /// `catch_unwind` so callback panics never crash the processor or stall
+    /// lease heartbeats.
+    pub fn with_error_handler<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(Option<&str>, &crate::CosmosError) + Send + Sync + 'static,
+    {
+        self.lifecycle_handlers.error = Some(Arc::new(handler));
+        self
     }
 
     /// Sets the checkpointing policy (default: `Deferred { max_interval: 300s }`).
@@ -213,6 +260,7 @@ where
             worker_name,
             runtime: Arc::new(runtime),
             handler: self.handler,
+            lifecycle_handlers: self.lifecycle_handlers,
             host_loop: Arc::new(Mutex::new(HostLoopState::default())),
         })
     }
@@ -247,6 +295,7 @@ impl SharedStopError {
 struct ActiveHostLoop {
     generation: u64,
     cancel_tx: Option<oneshot::Sender<()>>,
+    notification_drop_cancel_tx: Option<oneshot::Sender<()>>,
     join: Shared<BoxFuture<'static, ()>>,
 }
 
@@ -269,7 +318,7 @@ struct HostLoopState {
 /// use azure_data_cosmos::{
 ///     change_feed::{ChangeFeedProcessor, LeaseStoreOptions},
 ///     clients::ContainerClient,
-///     options::ChangeFeedMode,
+///     options::{ChangeFeedMode, ChangeFeedStartFrom},
 /// };
 /// use serde::Deserialize;
 ///
@@ -293,7 +342,7 @@ struct HostLoopState {
 ///         Ok(())
 ///     },
 /// )
-/// .with_start_from_beginning()
+/// .with_start_from(ChangeFeedStartFrom::Beginning)
 /// .build()?;
 ///
 /// processor.start().await?;
@@ -311,6 +360,7 @@ where
     worker_name: String,
     runtime: Arc<DriverProcessorRuntime>,
     handler: ErasedBatchHandler<T>,
+    lifecycle_handlers: LifecycleHandlers,
     host_loop: Arc<Mutex<HostLoopState>>,
 }
 
@@ -346,9 +396,8 @@ where
     /// callback dispatch.
     ///
     /// Calling `start()` while already running is a no-op returning `Ok(())`.
-    /// On failure, the processor settles back to
-    /// [`ChangeFeedProcessorState::Stopped`](crate::change_feed::ChangeFeedProcessorState::Stopped)
-    /// before returning `Err` so an immediate retry can succeed.
+    /// On failure, the processor settles back to stopped before returning `Err`
+    /// so an immediate retry can succeed.
     ///
     /// # Errors
     ///
@@ -391,12 +440,45 @@ where
                             .await;
                         let _ = join_tx.send(());
                     }
-                    .with_subscriber(dispatch),
+                    .with_subscriber(dispatch.clone()),
                 )),
             );
 
+            let (notification_drop_cancel_tx, notification_join_rx) =
+                if self.lifecycle_handlers.has_any() {
+                    let (drop_tx, drop_rx) = oneshot::channel::<()>();
+                    let (notification_done_tx, notification_done_rx) = oneshot::channel::<()>();
+                    let notification_runtime = Arc::clone(&self.runtime);
+                    let handlers = self.lifecycle_handlers.clone();
+                    let notification_wl = self.workload_name.clone();
+                    let notification_wk = self.worker_name.clone();
+
+                    drop(
+                        azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
+                            async move {
+                                run_notification_loop(
+                                    notification_runtime,
+                                    handlers,
+                                    notification_wl,
+                                    notification_wk,
+                                    drop_rx,
+                                )
+                                .await;
+                                let _ = notification_done_tx.send(());
+                            }
+                            .with_subscriber(dispatch),
+                        )),
+                    );
+                    (Some(drop_tx), Some(notification_done_rx))
+                } else {
+                    (None, None)
+                };
+
             let join: Shared<BoxFuture<'static, ()>> = async move {
                 let _ = join_rx.await;
+                if let Some(notification_rx) = notification_join_rx {
+                    let _ = notification_rx.await;
+                }
             }
             .boxed()
             .shared();
@@ -404,6 +486,7 @@ where
             guard.active = Some(ActiveHostLoop {
                 generation,
                 cancel_tx: Some(cancel_tx),
+                notification_drop_cancel_tx,
                 join,
             });
         }
@@ -412,7 +495,8 @@ where
 
     /// Gracefully stops the processor: closes admission, cooperatively cancels
     /// pending callbacks without advancing progress, atomically flushes dirty
-    /// Deferred progress and releases every owned lease, and awaits full task join.
+    /// Deferred progress and releases every owned lease, drains pending
+    /// lifecycle notifications, and awaits full task join.
     ///
     /// Concurrent and repeated `stop()` calls share one completion future, and
     /// dropping the returned future leaves background cleanup running to completion.
@@ -428,14 +512,21 @@ where
                 existing.clone()
             } else {
                 let active = guard.active.take();
-                let (stop_gen, host_join) = match active {
+                let (stop_gen, host_join, notification_drop_guard) = match active {
                     Some(mut handle) => {
                         if let Some(tx) = handle.cancel_tx.take() {
                             let _ = tx.send(());
                         }
-                        (Some(handle.generation), Some(handle.join))
+                        // Keep `notification_drop_cancel_tx` alive until `join` completes so
+                        // `run_notification_loop` drains all `LeaseReleased` / `Error`
+                        // notifications emitted during `runtime.stop()` through `Stopped`.
+                        (
+                            Some(handle.generation),
+                            Some(handle.join),
+                            handle.notification_drop_cancel_tx.take(),
+                        )
                     }
-                    None => (None, None),
+                    None => (None, None, None),
                 };
 
                 let runtime = Arc::clone(&self.runtime);
@@ -444,8 +535,8 @@ where
                 let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
                 // Spawn teardown BEFORE awaiting so dropping `stop().await`
-                // still completes driver shutdown, joins the host loop, and
-                // clears `stopping` without touching any newer generation.
+                // still completes driver shutdown, joins the host & notification
+                // loops, and clears `stopping` without touching any newer generation.
                 drop(
                     azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
                         async move {
@@ -456,6 +547,7 @@ where
                             if let Some(join) = host_join {
                                 join.await;
                             }
+                            drop(notification_drop_guard);
                             {
                                 let mut state = host_loop.lock().unwrap_or_else(|e| e.into_inner());
                                 state.stopping = None;
@@ -493,12 +585,6 @@ where
     pub fn is_started(&self) -> bool {
         self.runtime.is_started()
     }
-
-    /// Captures a non-blocking, zero-I/O worker health snapshot safe to call
-    /// from `/healthz` probes even when callbacks or lease storage are stalled.
-    pub fn status(&self) -> ChangeFeedProcessorStatus {
-        ChangeFeedProcessorStatus::from_driver(self.runtime.status())
-    }
 }
 
 impl<T> Drop for ChangeFeedProcessor<T>
@@ -510,6 +596,9 @@ where
         if let Ok(mut guard) = self.host_loop.lock() {
             if let Some(handle) = guard.active.as_mut() {
                 if let Some(tx) = handle.cancel_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(tx) = handle.notification_drop_cancel_tx.take() {
                     let _ = tx.send(());
                 }
             }
@@ -764,4 +853,120 @@ fn sanitize_single_line(input: &str) -> String {
         .chars()
         .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
         .collect()
+}
+
+// =============================================================================
+// 4. Optional Lease Lifecycle Notification Loop
+// =============================================================================
+
+async fn run_notification_loop(
+    runtime: Arc<DriverProcessorRuntime>,
+    handlers: LifecycleHandlers,
+    workload_name: String,
+    worker_name: String,
+    drop_cancel_rx: oneshot::Receiver<()>,
+) {
+    let cancel_shared = drop_cancel_rx.shared();
+
+    loop {
+        let next = {
+            let notification_fut = runtime.next_notification();
+            let cancel_fut = cancel_shared.clone();
+            pin_mut!(notification_fut);
+            pin_mut!(cancel_fut);
+            match future::select(notification_fut, cancel_fut).await {
+                Either::Left((notification, _)) => notification,
+                Either::Right((_, _)) => return,
+            }
+        };
+
+        let Some(notification) = next else {
+            return;
+        };
+
+        match notification {
+            ProcessorNotification::LeaseAcquired { lease_token } => {
+                if let Some(cb) = &handlers.lease_acquired {
+                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| cb(&lease_token))) {
+                        let detail = sanitize_single_line(&panic_payload_message(payload));
+                        let backtrace = Backtrace::capture();
+                        tracing::error!(
+                            target: "cfp",
+                            event = "cfp.failure",
+                            workload_name = %workload_name,
+                            worker_name = %worker_name,
+                            lease_token = %lease_token,
+                            phase = "lease_acquired_handler_panic",
+                            is_transient = false,
+                            error = %detail,
+                            backtrace = %backtrace,
+                            "lease_acquired_handler panicked; isolating panic"
+                        );
+                    }
+                }
+            }
+            ProcessorNotification::LeaseReleased { lease_token }
+            | ProcessorNotification::LeaseLost { lease_token, .. } => {
+                if let Some(cb) = &handlers.lease_released {
+                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| cb(&lease_token))) {
+                        let detail = sanitize_single_line(&panic_payload_message(payload));
+                        let backtrace = Backtrace::capture();
+                        tracing::error!(
+                            target: "cfp",
+                            event = "cfp.failure",
+                            workload_name = %workload_name,
+                            worker_name = %worker_name,
+                            lease_token = %lease_token,
+                            phase = "lease_released_handler_panic",
+                            is_transient = false,
+                            error = %detail,
+                            backtrace = %backtrace,
+                            "lease_released_handler panicked; isolating panic"
+                        );
+                    }
+                }
+            }
+            ProcessorNotification::Error {
+                lease_token,
+                phase,
+                status,
+                is_transient,
+                message,
+            } => {
+                if let Some(cb) = &handlers.error {
+                    let cosmos_status = status.unwrap_or_else(|| {
+                        crate::CosmosStatus::new(if is_transient {
+                            azure_core::http::StatusCode::ServiceUnavailable
+                        } else {
+                            azure_core::http::StatusCode::InternalServerError
+                        })
+                    });
+                    let err = crate::CosmosError::builder()
+                        .with_status(cosmos_status)
+                        .with_message(format!("{phase}: {message}"))
+                        .build();
+                    if let Err(payload) =
+                        catch_unwind(AssertUnwindSafe(|| cb(lease_token.as_deref(), &err)))
+                    {
+                        let detail = sanitize_single_line(&panic_payload_message(payload));
+                        let backtrace = Backtrace::capture();
+                        tracing::error!(
+                            target: "cfp",
+                            event = "cfp.failure",
+                            workload_name = %workload_name,
+                            worker_name = %worker_name,
+                            lease_token = lease_token.as_deref().unwrap_or(""),
+                            phase = "error_handler_panic",
+                            is_transient = false,
+                            error = %detail,
+                            backtrace = %backtrace,
+                            "error_handler panicked; isolating panic"
+                        );
+                    }
+                }
+            }
+            ProcessorNotification::Stopped => return,
+            _ => {}
+        }
+    }
 }

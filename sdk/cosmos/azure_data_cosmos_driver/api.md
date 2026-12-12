@@ -296,6 +296,7 @@ pub mod change_feed {
             pub fn for_cosmos_driver_with_source(config: ChangeFeedProcessorConfig, monitored_container: ContainerReference, store: Arc<dyn ChangeFeedLeaseStore>, driver: Arc<crate::driver::CosmosDriver>, source: Arc<dyn ChangeFeedSource>) -> crate::error::Result<Self>;
             pub fn is_started(&self) -> bool;
             pub async fn next_batch(&self) -> Option<ReadyBatch>;
+            pub async fn next_notification(&self) -> Option<ProcessorNotification>;
             pub fn request_cancel(&self);
             pub async fn start(&self) -> crate::error::Result<()>;
             pub fn status(&self) -> ProcessorStatusSnapshot;
@@ -472,7 +473,7 @@ pub mod change_feed {
             LeaseAcquired { lease_token: String },
             LeaseLost { lease_token: String, reason: String },
             LeaseReleased { lease_token: String },
-            Error { lease_token: Option<String>, phase: &'static str, is_transient: bool, message: String },
+            Error { lease_token: Option<String>, phase: &'static str, status: Option<crate::error::CosmosStatus>, is_transient: bool, message: String },
             Stopped,
         }
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
