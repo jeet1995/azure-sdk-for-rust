@@ -13,7 +13,7 @@
 use std::{
     collections::HashMap,
     io,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -141,6 +141,20 @@ pub struct CosmosCfpConfig {
     /// Optional bounded poller concurrency `K`. `< 0` uses the driver default (`8`);
     /// `> 0` overrides it; `0` fails validation with `400 BadRequest`.
     pub poller_count: i32,
+    /// Optional monotonic interval between periodic lease balancing scans in milliseconds.
+    /// `-1` uses the driver default (`min(10000, lease_expiration_interval_ms / 2)`, at least
+    /// `1000` ms); `>= 0` sets an explicit interval (validated `>= 1000` and
+    /// `<= lease_expiration_interval_ms / 2`); `< -1` is rejected as an invalid option.
+    pub lease_acquire_interval_ms: i64,
+    /// Optional minimum target lease count floor for this worker.
+    /// `-1` uses the driver default (`0`); `>= 0` sets the floor; `< -1` is rejected.
+    pub min_scale_count: i32,
+    /// Optional maximum lease ownership cap for this worker.
+    /// `-1` leaves ownership unlimited; `> 0` enforces the cap; `0` or `< -1` is rejected.
+    pub max_scale_count: i32,
+    /// Optional cap on available leases acquired per scan cycle.
+    /// `-1` uses the driver non-greedy default; `> 0` sets an explicit cap; `0` or `< -1` is rejected.
+    pub max_leases_to_acquire_per_cycle: i32,
 }
 
 /// Returns a [`CosmosCfpConfig`] initialized with driver-default sentinels.
@@ -159,6 +173,10 @@ pub extern "C" fn cosmos_cfp_config_default() -> CosmosCfpConfig {
         lease_expiration_interval_ms: -1,
         max_item_count: -1,
         poller_count: -1,
+        lease_acquire_interval_ms: -1,
+        min_scale_count: -1,
+        max_scale_count: -1,
+        max_leases_to_acquire_per_cycle: -1,
     }
 }
 
@@ -212,30 +230,64 @@ unsafe fn decode_cfp_config(
         _ => return Err(invalid),
     };
 
-    let mut cfg = ChangeFeedProcessorConfig::new(workload_name, worker_name, feed_mode);
-    cfg.start_from = start_from;
-    cfg.checkpoint_policy = checkpoint_policy;
-    cfg.lease_store_kind = lease_store_kind;
+    let mut cfg = ChangeFeedProcessorConfig::new(workload_name, worker_name, feed_mode)
+        .with_start_from(start_from)
+        .with_checkpoint_policy(checkpoint_policy)
+        .with_lease_store_kind(lease_store_kind);
 
     if raw.feed_poll_delay_ms >= 0 {
-        cfg.feed_poll_delay = Duration::from_millis(raw.feed_poll_delay_ms as u64);
+        cfg = cfg.with_feed_poll_delay(Duration::from_millis(raw.feed_poll_delay_ms as u64));
     }
     if raw.lease_renew_interval_ms >= 0 {
-        cfg.lease_renew_interval = Duration::from_millis(raw.lease_renew_interval_ms as u64);
+        cfg = cfg
+            .with_lease_renew_interval(Duration::from_millis(raw.lease_renew_interval_ms as u64));
     }
     if raw.lease_expiration_interval_ms >= 0 {
-        cfg.lease_expiration_interval =
-            Duration::from_millis(raw.lease_expiration_interval_ms as u64);
+        cfg = cfg.with_lease_expiration_interval(Duration::from_millis(
+            raw.lease_expiration_interval_ms as u64,
+        ));
     }
     if raw.max_item_count >= 0 {
-        cfg.max_item_count = if raw.max_item_count == 0 {
+        let hint = if raw.max_item_count == 0 {
             MaxItemCountHint::ServerDecides
         } else {
             MaxItemCountHint::Limit(NonZeroU32::new(raw.max_item_count as u32).ok_or(invalid)?)
         };
+        cfg = cfg.with_max_item_count(hint);
     }
     if raw.poller_count >= 0 {
-        cfg.poller_count = raw.poller_count as usize;
+        cfg = cfg.with_poller_count(raw.poller_count as usize);
+    }
+
+    match raw.lease_acquire_interval_ms {
+        -1 => {}
+        v if v >= 0 => {
+            cfg = cfg.with_lease_acquire_interval(Duration::from_millis(v as u64));
+        }
+        _ => return Err(invalid),
+    }
+    match raw.min_scale_count {
+        -1 => {}
+        v if v >= 0 => {
+            cfg = cfg.with_min_scale_count(v as usize);
+        }
+        _ => return Err(invalid),
+    }
+    match raw.max_scale_count {
+        -1 => {}
+        v if v > 0 => {
+            let cap = NonZeroUsize::new(v as usize).ok_or(invalid)?;
+            cfg = cfg.with_max_scale_count(cap);
+        }
+        _ => return Err(invalid),
+    }
+    match raw.max_leases_to_acquire_per_cycle {
+        -1 => {}
+        v if v > 0 => {
+            let cap = NonZeroUsize::new(v as usize).ok_or(invalid)?;
+            cfg = cfg.with_max_leases_to_acquire_per_cycle(cap);
+        }
+        _ => return Err(invalid),
     }
 
     Ok(cfg)
@@ -1723,6 +1775,10 @@ mod tests {
 
     impl EmulatorFixture {
         fn new(with_lease_container: bool) -> Self {
+            Self::new_with_partitions(2, with_lease_container)
+        }
+
+        fn new_with_partitions(partition_count: u32, with_lease_container: bool) -> Self {
             let endpoint = Url::parse(GATEWAY_URL).unwrap();
             let config =
                 VirtualAccountConfig::new(vec![VirtualRegion::new("East US", endpoint.clone())])
@@ -1735,7 +1791,7 @@ mod tests {
                 MONITORED_COLL,
                 PartitionKeyDefinition::new(vec!["/pk".into()]),
                 ContainerConfig::new()
-                    .with_partition_count(2)
+                    .with_partition_count(partition_count)
                     .build()
                     .unwrap(),
             );
@@ -2459,6 +2515,820 @@ mod tests {
         cosmos_cfp_free(ptr::null_mut());
         cosmos_cfp_lease_store_free(ptr::null_mut());
         cosmos_cfp_lease_store_free(store);
+        cosmos_completion_queue_shutdown(queue);
+        cosmos_completion_queue_free(queue);
+    }
+
+    #[test]
+    fn multi_worker_config_fields_validate_sentinels_and_driver_bounds() {
+        let fixture = EmulatorFixture::new(true);
+
+        let defaults = cosmos_cfp_config_default();
+        assert_eq!(defaults.lease_acquire_interval_ms, -1);
+        assert_eq!(defaults.min_scale_count, -1);
+        assert_eq!(defaults.max_scale_count, -1);
+        assert_eq!(defaults.max_leases_to_acquire_per_cycle, -1);
+
+        let make_base = || {
+            let mut cfg = cosmos_cfp_config_default();
+            cfg.workload_name = view(b"mw-cfg-test");
+            cfg.worker_name = view(b"worker-1");
+            cfg.lease_renew_interval_ms = 1_000;
+            cfg.lease_expiration_interval_ms = 2_000;
+            cfg
+        };
+
+        // Pre-flight FFI sentinel rejections (< -1, or 0 for NonZero fields).
+        let invalid_cases: Vec<CosmosCfpConfig> = vec![
+            {
+                let mut c = make_base();
+                c.lease_acquire_interval_ms = -2;
+                c
+            },
+            {
+                let mut c = make_base();
+                c.min_scale_count = -2;
+                c
+            },
+            {
+                let mut c = make_base();
+                c.max_scale_count = 0;
+                c
+            },
+            {
+                let mut c = make_base();
+                c.max_scale_count = -2;
+                c
+            },
+            {
+                let mut c = make_base();
+                c.max_leases_to_acquire_per_cycle = 0;
+                c
+            },
+            {
+                let mut c = make_base();
+                c.max_leases_to_acquire_per_cycle = -2;
+                c
+            },
+        ];
+        for cfg in invalid_cases {
+            let mut cfp = ptr::null_mut();
+            let mut err = ptr::null_mut();
+            let rc = cosmos_cfp_create(
+                fixture.driver,
+                fixture.monitored,
+                fixture.driver,
+                fixture.leases,
+                &cfg,
+                &mut cfp,
+                &mut err,
+            );
+            assert_eq!(
+                rc,
+                CosmosErrorCode::CosmosErrorCodeInvalidOptionValue.as_status_code()
+            );
+            assert!(cfp.is_null());
+            assert!(err.is_null());
+        }
+
+        // Driver-level 400 validation (acquire interval bounds + min_scale_count > max_scale_count).
+        let driver_400_cases: Vec<CosmosCfpConfig> = vec![
+            {
+                let mut c = make_base();
+                c.lease_acquire_interval_ms = 500;
+                c
+            },
+            {
+                let mut c = make_base();
+                c.lease_acquire_interval_ms = 1_500; // > expiration / 2 (1000)
+                c
+            },
+            {
+                let mut c = make_base();
+                c.min_scale_count = 3;
+                c.max_scale_count = 2;
+                c
+            },
+        ];
+        for cfg in driver_400_cases {
+            let mut cfp = ptr::null_mut();
+            let mut err = ptr::null_mut();
+            let rc = cosmos_cfp_create(
+                fixture.driver,
+                fixture.monitored,
+                fixture.driver,
+                fixture.leases,
+                &cfg,
+                &mut cfp,
+                &mut err,
+            );
+            assert_eq!((rc.0 as u32) >> 16, 400);
+            assert!(cfp.is_null());
+            assert!(!err.is_null());
+            cosmos_error_free(err);
+        }
+
+        // Valid multi-worker settings propagate intact to the driver runtime.
+        let mut valid = make_base();
+        valid.lease_acquire_interval_ms = 1_000;
+        valid.min_scale_count = 1;
+        valid.max_scale_count = 2;
+        valid.max_leases_to_acquire_per_cycle = 3;
+        let mut cfp = ptr::null_mut();
+        let mut err = ptr::null_mut();
+        let rc = cosmos_cfp_create(
+            fixture.driver,
+            fixture.monitored,
+            fixture.driver,
+            fixture.leases,
+            &valid,
+            &mut cfp,
+            &mut err,
+        );
+        assert_eq!(rc, COSMOS_STATUS_SUCCESS);
+        assert!(!cfp.is_null() && err.is_null());
+
+        let snapshot = CfpHandle::inner_arc(cfp).unwrap().inner.status();
+        assert_eq!(
+            snapshot.config.lease_acquire_interval,
+            Duration::from_millis(1_000)
+        );
+        assert_eq!(snapshot.config.min_scale_count, 1);
+        assert_eq!(snapshot.config.max_scale_count, NonZeroUsize::new(2));
+        assert_eq!(
+            snapshot.config.max_leases_to_acquire_per_cycle,
+            NonZeroUsize::new(3)
+        );
+
+        cosmos_cfp_free(cfp);
+    }
+
+    /// Spawns a plain OS thread mimicking a Go host goroutine driving a
+    /// `cosmos_cfp_lease_store_t` over an in-memory map with atomic CAS.
+    fn spawn_host_map_lease_store_poller(
+        store: *const CfpLeaseStoreHandle,
+        store_queue: *mut CompletionQueue,
+        ops_handled: Arc<AtomicUsize>,
+    ) -> thread::JoinHandle<()> {
+        let store_addr = store as usize;
+        let store_queue_addr = store_queue as usize;
+
+        thread::spawn(move || {
+            let store_ptr = store_addr as *const CfpLeaseStoreHandle;
+            let queue_ptr = store_queue_addr as *mut CompletionQueue;
+            let mut records: HashMap<(String, String), (String, Vec<u8>)> = HashMap::new();
+            let mut next_etag: u64 = 1;
+
+            loop {
+                let mut pre_err = CosmosStatusCode(-1);
+                let op_handle =
+                    cosmos_cfp_lease_store_next_op(store_ptr, queue_ptr, 900, &mut pre_err);
+                assert!(!op_handle.is_null());
+                assert_eq!(pre_err, COSMOS_STATUS_SUCCESS);
+
+                let mut c = wait_one_completion(queue_ptr, 15_000);
+                assert_eq!(
+                    c.outcome,
+                    CosmosCompletionOutcome::CosmosCompletionOutcomeOk
+                );
+                let op_ptr = cosmos_completion_cfp_lease_op(&c);
+                if op_ptr.is_null() {
+                    cosmos_completion_queue_free_completions(&mut c, 1);
+                    cosmos_operation_handle_free(op_handle);
+                    break;
+                }
+
+                // SAFETY: borrowed from live completion `c`.
+                let op = unsafe { &*op_ptr };
+                ops_handled.fetch_add(1, Ordering::Relaxed);
+
+                let workload_key = copy_string_view(op.workload_key);
+                let id = copy_string_view(op.id);
+                let expected = copy_string_view(op.expected_concurrency_token);
+                let payload = if op.payload.is_null() || op.payload_len == 0 {
+                    Vec::new()
+                } else {
+                    // SAFETY: borrowed payload valid while completion is live.
+                    unsafe { std::slice::from_raw_parts(op.payload, op.payload_len) }.to_vec()
+                };
+
+                let mut res = cosmos_cfp_lease_op_result_default();
+                let owned_token: String;
+                let mut owned_entries: Vec<(String, String, Vec<u8>)> = Vec::new();
+                let mut ffi_records: Vec<CosmosCfpLeaseRecord> = Vec::new();
+
+                match op.kind {
+                    CosmosCfpLeaseOpKind::CosmosCfpLeaseOpKindValidate => {
+                        res.outcome = CosmosCfpLeaseOpOutcome::CosmosCfpLeaseOpOutcomeOk as i32;
+                    }
+                    CosmosCfpLeaseOpKind::CosmosCfpLeaseOpKindRead => {
+                        if let Some((etag, bytes)) = records.get(&(workload_key, id.clone())) {
+                            owned_entries.push((id, etag.clone(), bytes.clone()));
+                            let (eid, etok, epayload) = &owned_entries[0];
+                            ffi_records.push(CosmosCfpLeaseRecord {
+                                id: view(eid.as_bytes()),
+                                concurrency_token: view(etok.as_bytes()),
+                                payload: epayload.as_ptr(),
+                                payload_len: epayload.len(),
+                            });
+                            res.outcome = CosmosCfpLeaseOpOutcome::CosmosCfpLeaseOpOutcomeOk as i32;
+                            res.records = ffi_records.as_ptr();
+                            res.records_len = 1;
+                        } else {
+                            res.outcome =
+                                CosmosCfpLeaseOpOutcome::CosmosCfpLeaseOpOutcomeNotFound as i32;
+                        }
+                    }
+                    CosmosCfpLeaseOpKind::CosmosCfpLeaseOpKindList => {
+                        for ((wk, rec_id), (etag, bytes)) in &records {
+                            if wk == &workload_key {
+                                owned_entries.push((rec_id.clone(), etag.clone(), bytes.clone()));
+                            }
+                        }
+                        for (rec_id, etag, bytes) in &owned_entries {
+                            ffi_records.push(CosmosCfpLeaseRecord {
+                                id: view(rec_id.as_bytes()),
+                                concurrency_token: view(etag.as_bytes()),
+                                payload: bytes.as_ptr(),
+                                payload_len: bytes.len(),
+                            });
+                        }
+                        res.outcome = CosmosCfpLeaseOpOutcome::CosmosCfpLeaseOpOutcomeOk as i32;
+                        res.records = if ffi_records.is_empty() {
+                            ptr::null()
+                        } else {
+                            ffi_records.as_ptr()
+                        };
+                        res.records_len = ffi_records.len();
+                    }
+                    CosmosCfpLeaseOpKind::CosmosCfpLeaseOpKindCreate => {
+                        let key = (workload_key, id);
+                        if let std::collections::hash_map::Entry::Vacant(entry) = records.entry(key)
+                        {
+                            owned_token = format!("etag-{next_etag}");
+                            next_etag += 1;
+                            entry.insert((owned_token.clone(), payload));
+                            res.outcome = CosmosCfpLeaseOpOutcome::CosmosCfpLeaseOpOutcomeOk as i32;
+                            res.concurrency_token = view(owned_token.as_bytes());
+                        } else {
+                            res.outcome =
+                                CosmosCfpLeaseOpOutcome::CosmosCfpLeaseOpOutcomeAlreadyExists
+                                    as i32;
+                        }
+                    }
+                    CosmosCfpLeaseOpKind::CosmosCfpLeaseOpKindReplace => {
+                        let key = (workload_key, id);
+                        match records.get_mut(&key) {
+                            None => {
+                                res.outcome =
+                                    CosmosCfpLeaseOpOutcome::CosmosCfpLeaseOpOutcomeNotFound as i32;
+                            }
+                            Some((current_etag, _)) if current_etag != &expected => {
+                                res.outcome = CosmosCfpLeaseOpOutcome::CosmosCfpLeaseOpOutcomeConcurrencyMismatch as i32;
+                            }
+                            Some((current_etag, current_payload)) => {
+                                owned_token = format!("etag-{next_etag}");
+                                next_etag += 1;
+                                *current_etag = owned_token.clone();
+                                *current_payload = payload;
+                                res.outcome =
+                                    CosmosCfpLeaseOpOutcome::CosmosCfpLeaseOpOutcomeOk as i32;
+                                res.concurrency_token = view(owned_token.as_bytes());
+                            }
+                        }
+                    }
+                    CosmosCfpLeaseOpKind::CosmosCfpLeaseOpKindDelete => {
+                        let key = (workload_key, id);
+                        match records.get(&key) {
+                            None => {
+                                res.outcome =
+                                    CosmosCfpLeaseOpOutcome::CosmosCfpLeaseOpOutcomeNotFound as i32;
+                            }
+                            Some((current_etag, _)) if current_etag != &expected => {
+                                res.outcome = CosmosCfpLeaseOpOutcome::CosmosCfpLeaseOpOutcomeConcurrencyMismatch as i32;
+                            }
+                            Some(_) => {
+                                records.remove(&key);
+                                res.outcome =
+                                    CosmosCfpLeaseOpOutcome::CosmosCfpLeaseOpOutcomeOk as i32;
+                            }
+                        }
+                    }
+                }
+
+                let complete_rc = cosmos_cfp_lease_store_complete_op(store_ptr, op.op_id, &res);
+                assert_eq!(
+                    complete_rc, COSMOS_STATUS_SUCCESS,
+                    "complete_op must succeed for op_id {}",
+                    op.op_id
+                );
+
+                cosmos_completion_queue_free_completions(&mut c, 1);
+                cosmos_operation_handle_free(op_handle);
+            }
+        })
+    }
+
+    fn start_cfp_sync(cfp: *const CfpHandle, queue: *mut CompletionQueue, cookie: isize) {
+        let mut pre_err = CosmosStatusCode(-1);
+        let op = cosmos_cfp_start(cfp, queue, cookie, &mut pre_err);
+        assert!(!op.is_null() && pre_err == COSMOS_STATUS_SUCCESS);
+        let mut c = wait_one_completion(queue, 15_000);
+        assert_eq!(
+            c.outcome,
+            CosmosCompletionOutcome::CosmosCompletionOutcomeOk
+        );
+        cosmos_completion_queue_free_completions(&mut c, 1);
+        cosmos_operation_handle_free(op);
+    }
+
+    fn stop_cfp_sync(cfp: *const CfpHandle, queue: *mut CompletionQueue, cookie: isize) {
+        let mut pre_err = CosmosStatusCode(-1);
+        let op = cosmos_cfp_stop(cfp, queue, cookie, &mut pre_err);
+        assert!(!op.is_null() && pre_err == COSMOS_STATUS_SUCCESS);
+        let mut c = wait_one_completion(queue, 15_000);
+        assert_eq!(
+            c.outcome,
+            CosmosCompletionOutcome::CosmosCompletionOutcomeOk
+        );
+        cosmos_completion_queue_free_completions(&mut c, 1);
+        cosmos_operation_handle_free(op);
+    }
+
+    /// Spawns an OS thread pulling batches from `cfp` via `cosmos_cfp_next_batch`
+    /// and acknowledging them via `cosmos_cfp_batch_ack` until clean EOF.
+    fn spawn_cfp_worker_puller(
+        cfp: *const CfpHandle,
+        queue: *mut CompletionQueue,
+        delivered_ids: Arc<Mutex<HashSet<String>>>,
+        delivered_leases: Arc<Mutex<HashSet<String>>>,
+    ) -> thread::JoinHandle<()> {
+        let cfp_addr = cfp as usize;
+        let queue_addr = queue as usize;
+        thread::spawn(move || {
+            let cfp_ptr = cfp_addr as *const CfpHandle;
+            let queue_ptr = queue_addr as *mut CompletionQueue;
+            loop {
+                let mut pre_err = CosmosStatusCode(-1);
+                let batch_op = cosmos_cfp_next_batch(cfp_ptr, queue_ptr, 10, &mut pre_err);
+                assert!(!batch_op.is_null() && pre_err == COSMOS_STATUS_SUCCESS);
+                let mut batch_c = wait_one_completion(queue_ptr, 15_000);
+                assert_eq!(
+                    batch_c.outcome,
+                    CosmosCompletionOutcome::CosmosCompletionOutcomeOk
+                );
+
+                let batch_ptr = cosmos_completion_cfp_batch(&batch_c);
+                if batch_ptr.is_null() {
+                    cosmos_completion_queue_free_completions(&mut batch_c, 1);
+                    cosmos_operation_handle_free(batch_op);
+                    break;
+                }
+
+                // SAFETY: borrowed from live completion.
+                let batch = unsafe { &*batch_ptr };
+                let lease_token = copy_string_view(batch.lease_token);
+                let ids = extract_batch_item_ids(batch);
+                delivered_leases.lock().unwrap().insert(lease_token);
+                delivered_ids.lock().unwrap().extend(ids);
+
+                let ack = cosmos_completion_take_cfp_batch_ack(&mut batch_c);
+                assert!(!ack.is_null());
+                cosmos_completion_queue_free_completions(&mut batch_c, 1);
+                cosmos_operation_handle_free(batch_op);
+
+                let ack_op = cosmos_cfp_batch_ack(ack, 1, queue_ptr, 11, &mut pre_err);
+                assert!(!ack_op.is_null() && pre_err == COSMOS_STATUS_SUCCESS);
+                let mut ack_c = wait_one_completion(queue_ptr, 15_000);
+                assert_eq!(
+                    ack_c.outcome,
+                    CosmosCompletionOutcome::CosmosCompletionOutcomeOk
+                );
+                cosmos_completion_queue_free_completions(&mut ack_c, 1);
+                cosmos_operation_handle_free(ack_op);
+            }
+        })
+    }
+
+    fn wait_for_condition(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        pred()
+    }
+
+    #[test]
+    fn multi_worker_tier_a_rebalances_and_delivers_all_changes() {
+        let fixture = EmulatorFixture::new_with_partitions(4, true);
+        let control_q = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+        let w1_q = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+        let w2_q = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+
+        for i in 0..24 {
+            fixture.write_item(&format!("doc-{i}"), &format!("pk-{i}"));
+        }
+
+        let make_cfg = |worker: &'static [u8], max_scale: i32, max_per_cycle: i32| {
+            let mut cfg = cosmos_cfp_config_default();
+            cfg.workload_name = view(b"mw-tier-a");
+            cfg.worker_name = view(worker);
+            cfg.feed_mode = CosmosCfpFeedMode::CosmosCfpFeedModeLatestVersion as i32;
+            cfg.checkpoint_policy =
+                CosmosCfpCheckpointPolicy::CosmosCfpCheckpointPolicyEager as i32;
+            cfg.start_from = CosmosCfpStartFrom::CosmosCfpStartFromBeginning as i32;
+            cfg.feed_poll_delay_ms = 20;
+            cfg.lease_renew_interval_ms = 1_000;
+            cfg.lease_expiration_interval_ms = 2_000;
+            cfg.lease_acquire_interval_ms = 1_000;
+            cfg.max_scale_count = max_scale;
+            cfg.max_leases_to_acquire_per_cycle = max_per_cycle;
+            cfg.max_item_count = 4;
+            cfg
+        };
+
+        let mut cfp1 = ptr::null_mut();
+        let mut cfp2 = ptr::null_mut();
+        let mut err = ptr::null_mut();
+        let cfg1 = make_cfg(b"worker-1", -1, 4);
+        assert_eq!(
+            cosmos_cfp_create(
+                fixture.driver,
+                fixture.monitored,
+                fixture.driver,
+                fixture.leases,
+                &cfg1,
+                &mut cfp1,
+                &mut err,
+            ),
+            COSMOS_STATUS_SUCCESS
+        );
+        let cfg2 = make_cfg(b"worker-2", 2, -1);
+        assert_eq!(
+            cosmos_cfp_create(
+                fixture.driver,
+                fixture.monitored,
+                fixture.driver,
+                fixture.leases,
+                &cfg2,
+                &mut cfp2,
+                &mut err,
+            ),
+            COSMOS_STATUS_SUCCESS
+        );
+
+        let rt1 = CfpHandle::inner_arc(cfp1).unwrap();
+        let rt2 = CfpHandle::inner_arc(cfp2).unwrap();
+
+        let w1_ids = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let w2_ids = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let w1_leases = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let w2_leases = Arc::new(Mutex::new(HashSet::<String>::new()));
+
+        // Start Worker 1 alone first so it owns all 4 leases.
+        start_cfp_sync(cfp1, control_q, 1);
+        let t1 = spawn_cfp_worker_puller(cfp1, w1_q, Arc::clone(&w1_ids), Arc::clone(&w1_leases));
+        assert!(
+            wait_for_condition(Duration::from_secs(10), || {
+                rt1.inner.status().owned_lease_count == 4 && w1_ids.lock().unwrap().len() == 24
+            }),
+            "worker-1 must acquire all 4 leases and drain wave 1 (owned={}, seen={})",
+            rt1.inner.status().owned_lease_count,
+            w1_ids.lock().unwrap().len()
+        );
+
+        // Start Worker 2 with max_scale_count = 2 -> triggers active stealing to 2 + 2.
+        start_cfp_sync(cfp2, control_q, 2);
+        let t2 = spawn_cfp_worker_puller(cfp2, w2_q, Arc::clone(&w2_ids), Arc::clone(&w2_leases));
+        assert!(
+            wait_for_condition(Duration::from_secs(12), || {
+                let s1 = rt1.inner.status().owned_lease_count;
+                let s2 = rt2.inner.status().owned_lease_count;
+                assert!(s2 <= 2, "worker-2 exceeded max_scale_count=2: {s2}");
+                s1 == 2 && s2 == 2
+            }),
+            "active rebalancing must converge to 2 + 2 leases (w1={}, w2={})",
+            rt1.inner.status().owned_lease_count,
+            rt2.inner.status().owned_lease_count
+        );
+
+        // Wave 2: write 24 more items across all 4 partitions while balanced.
+        for i in 24..48 {
+            fixture.write_item(&format!("doc-{i}"), &format!("pk-{i}"));
+        }
+
+        let expected: HashSet<String> = (0..48).map(|i| format!("doc-{i}")).collect();
+        assert!(
+            wait_for_condition(Duration::from_secs(12), || {
+                let union: HashSet<String> = w1_ids
+                    .lock()
+                    .unwrap()
+                    .union(&w2_ids.lock().unwrap())
+                    .cloned()
+                    .collect();
+                union.len() == 48
+            }),
+            "all 48 items must be delivered across both workers"
+        );
+
+        let union: HashSet<String> = w1_ids
+            .lock()
+            .unwrap()
+            .union(&w2_ids.lock().unwrap())
+            .cloned()
+            .collect();
+        assert_eq!(union, expected);
+        assert!(!w1_leases.lock().unwrap().is_empty());
+        assert!(
+            !w2_leases.lock().unwrap().is_empty(),
+            "worker-2 must actively deliver batches after stealing leases"
+        );
+        assert!(rt2.inner.status().owned_lease_count <= 2);
+
+        stop_cfp_sync(cfp1, control_q, 3);
+        stop_cfp_sync(cfp2, control_q, 4);
+        t1.join().expect("worker-1 puller exits cleanly");
+        t2.join().expect("worker-2 puller exits cleanly");
+
+        drop(rt1);
+        drop(rt2);
+        cosmos_cfp_free(cfp1);
+        cosmos_cfp_free(cfp2);
+        for q in [w1_q, w2_q, control_q] {
+            cosmos_completion_queue_shutdown(q);
+            cosmos_completion_queue_free(q);
+        }
+    }
+
+    #[test]
+    fn multi_worker_tier_b_host_polled_lease_store_rebalances_with_max_scale_count() {
+        let fixture = EmulatorFixture::new_with_partitions(4, false);
+        let control_q = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+        let store_q = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+        let w1_q = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+        let w2_q = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+
+        let store = cosmos_cfp_lease_store_create();
+        assert!(!store.is_null());
+        let ops_handled = Arc::new(AtomicUsize::new(0));
+        let store_poller =
+            spawn_host_map_lease_store_poller(store, store_q, Arc::clone(&ops_handled));
+
+        for i in 0..40 {
+            fixture.write_item(&format!("item-{i}"), &format!("pk-{i}"));
+        }
+
+        let make_cfg = |worker: &'static [u8]| {
+            let mut cfg = cosmos_cfp_config_default();
+            cfg.workload_name = view(b"mw-tier-b");
+            cfg.worker_name = view(worker);
+            cfg.feed_mode = CosmosCfpFeedMode::CosmosCfpFeedModeLatestVersion as i32;
+            cfg.checkpoint_policy =
+                CosmosCfpCheckpointPolicy::CosmosCfpCheckpointPolicyEager as i32;
+            cfg.start_from = CosmosCfpStartFrom::CosmosCfpStartFromBeginning as i32;
+            cfg.feed_poll_delay_ms = 20;
+            cfg.lease_renew_interval_ms = 1_000;
+            cfg.lease_expiration_interval_ms = 2_000;
+            cfg.lease_acquire_interval_ms = 1_000;
+            cfg.max_scale_count = 2;
+            cfg.max_leases_to_acquire_per_cycle = 2;
+            cfg.max_item_count = 5;
+            cfg
+        };
+
+        let mut cfp1 = ptr::null_mut();
+        let mut cfp2 = ptr::null_mut();
+        let mut err = ptr::null_mut();
+        let cfg1 = make_cfg(b"tier-b-w1");
+        let cfg2 = make_cfg(b"tier-b-w2");
+        assert_eq!(
+            cosmos_cfp_create_with_lease_store(
+                fixture.driver,
+                fixture.monitored,
+                store,
+                &cfg1,
+                &mut cfp1,
+                &mut err,
+            ),
+            COSMOS_STATUS_SUCCESS
+        );
+        assert_eq!(
+            cosmos_cfp_create_with_lease_store(
+                fixture.driver,
+                fixture.monitored,
+                store,
+                &cfg2,
+                &mut cfp2,
+                &mut err,
+            ),
+            COSMOS_STATUS_SUCCESS
+        );
+
+        let rt1 = CfpHandle::inner_arc(cfp1).unwrap();
+        let rt2 = CfpHandle::inner_arc(cfp2).unwrap();
+
+        start_cfp_sync(cfp1, control_q, 1);
+        start_cfp_sync(cfp2, control_q, 2);
+
+        let w1_ids = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let w2_ids = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let w1_leases = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let w2_leases = Arc::new(Mutex::new(HashSet::<String>::new()));
+
+        let t1 = spawn_cfp_worker_puller(cfp1, w1_q, Arc::clone(&w1_ids), Arc::clone(&w1_leases));
+        let t2 = spawn_cfp_worker_puller(cfp2, w2_q, Arc::clone(&w2_ids), Arc::clone(&w2_leases));
+
+        let expected: HashSet<String> = (0..40).map(|i| format!("item-{i}")).collect();
+        assert!(
+            wait_for_condition(Duration::from_secs(12), || {
+                let s1 = rt1.inner.status().owned_lease_count;
+                let s2 = rt2.inner.status().owned_lease_count;
+                assert!(
+                    s1 <= 2 && s2 <= 2,
+                    "max_scale_count=2 exceeded: w1={s1}, w2={s2}"
+                );
+                let union: HashSet<String> = w1_ids
+                    .lock()
+                    .unwrap()
+                    .union(&w2_ids.lock().unwrap())
+                    .cloned()
+                    .collect();
+                s1 == 2 && s2 == 2 && union.len() == 40
+            }),
+            "both Tier B workers must balance to 2+2 leases and deliver all 40 items"
+        );
+
+        let union: HashSet<String> = w1_ids
+            .lock()
+            .unwrap()
+            .union(&w2_ids.lock().unwrap())
+            .cloned()
+            .collect();
+        assert_eq!(union, expected);
+        assert_eq!(w1_leases.lock().unwrap().len(), 2);
+        assert_eq!(w2_leases.lock().unwrap().len(), 2);
+        assert!(w1_leases
+            .lock()
+            .unwrap()
+            .is_disjoint(&w2_leases.lock().unwrap()));
+
+        stop_cfp_sync(cfp1, control_q, 3);
+        stop_cfp_sync(cfp2, control_q, 4);
+        t1.join().expect("tier-b worker-1 exits cleanly");
+        t2.join().expect("tier-b worker-2 exits cleanly");
+
+        cosmos_cfp_lease_store_close(store);
+        store_poller.join().expect("host map poller exits cleanly");
+        assert!(ops_handled.load(Ordering::Relaxed) >= 10);
+
+        drop(rt1);
+        drop(rt2);
+        cosmos_cfp_free(cfp1);
+        cosmos_cfp_free(cfp2);
+        cosmos_cfp_lease_store_free(store);
+        for q in [w1_q, w2_q, store_q, control_q] {
+            cosmos_completion_queue_shutdown(q);
+            cosmos_completion_queue_free(q);
+        }
+    }
+
+    #[test]
+    fn concurrent_next_batch_pulls_respect_k_permit_backpressure() {
+        let fixture = EmulatorFixture::new_with_partitions(4, true);
+        let queue = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+        assert!(!queue.is_null());
+
+        // Populate all 4 physical partitions with multiple items.
+        for i in 0..40 {
+            fixture.write_item(&format!("bp-{i}"), &format!("pk-{i}"));
+        }
+
+        let mut cfg = cosmos_cfp_config_default();
+        cfg.workload_name = view(b"bp-k2-wl");
+        cfg.worker_name = view(b"bp-worker");
+        cfg.feed_mode = CosmosCfpFeedMode::CosmosCfpFeedModeLatestVersion as i32;
+        cfg.checkpoint_policy = CosmosCfpCheckpointPolicy::CosmosCfpCheckpointPolicyEager as i32;
+        cfg.start_from = CosmosCfpStartFrom::CosmosCfpStartFromBeginning as i32;
+        cfg.feed_poll_delay_ms = 20;
+        cfg.lease_renew_interval_ms = 1_000;
+        cfg.lease_expiration_interval_ms = 2_000;
+        cfg.lease_acquire_interval_ms = 1_000;
+        cfg.max_leases_to_acquire_per_cycle = 4;
+        cfg.max_item_count = 1;
+        cfg.poller_count = 2; // K = 2 permits
+
+        let mut cfp = ptr::null_mut();
+        let mut err = ptr::null_mut();
+        assert_eq!(
+            cosmos_cfp_create(
+                fixture.driver,
+                fixture.monitored,
+                fixture.driver,
+                fixture.leases,
+                &cfg,
+                &mut cfp,
+                &mut err,
+            ),
+            COSMOS_STATUS_SUCCESS
+        );
+        let rt = CfpHandle::inner_arc(cfp).unwrap();
+
+        start_cfp_sync(cfp, queue, 1);
+
+        // Submit 3 concurrent `cosmos_cfp_next_batch` pulls while K = 2.
+        let mut pre_err = CosmosStatusCode(-1);
+        let op1 = cosmos_cfp_next_batch(cfp, queue, 101, &mut pre_err);
+        let op2 = cosmos_cfp_next_batch(cfp, queue, 102, &mut pre_err);
+        let op3 = cosmos_cfp_next_batch(cfp, queue, 103, &mut pre_err);
+        assert!(!op1.is_null() && !op2.is_null() && !op3.is_null());
+
+        // First 2 pulls deliver 2 distinct leases and hold both K = 2 permits un-acked.
+        let mut held_acks = Vec::new();
+        let mut held_leases = HashSet::new();
+        for _ in 0..2 {
+            let mut c = wait_one_completion(queue, 10_000);
+            assert_eq!(
+                c.outcome,
+                CosmosCompletionOutcome::CosmosCompletionOutcomeOk
+            );
+            let batch_ptr = cosmos_completion_cfp_batch(&c);
+            assert!(!batch_ptr.is_null());
+            // SAFETY: borrowed from live completion.
+            held_leases.insert(copy_string_view(unsafe { (*batch_ptr).lease_token }));
+            let ack = cosmos_completion_take_cfp_batch_ack(&mut c);
+            assert!(!ack.is_null());
+            held_acks.push(ack);
+            cosmos_completion_queue_free_completions(&mut c, 1);
+        }
+        assert_eq!(
+            held_leases.len(),
+            2,
+            "parallel pulls must deliver 2 distinct leases concurrently"
+        );
+        let snap = rt.inner.status();
+        assert_eq!(snap.active_handler_count, 2);
+        assert_eq!(snap.buffered_batches, 0);
+
+        // Backpressure check: while both K = 2 BatchAckHandles are held, the 3rd pull must block.
+        let mut probe = MaybeUninit::<CosmosCompletion>::uninit();
+        let ready = cosmos_completion_queue_wait(queue, probe.as_mut_ptr(), 1, 250);
+        assert_eq!(
+            ready, 0,
+            "3rd next_batch must remain blocked while all K=2 BatchAckHandle permits are held"
+        );
+        let snap_after = rt.inner.status();
+        assert_eq!(snap_after.active_handler_count, 2);
+        assert_eq!(snap_after.buffered_batches, 0);
+
+        // Ack one held batch -> frees 1 permit -> unblocks the 3rd pending next_batch.
+        let ack_op_1 = cosmos_cfp_batch_ack(held_acks.remove(0), 5, queue, 201, &mut pre_err);
+        assert!(!ack_op_1.is_null() && pre_err == COSMOS_STATUS_SUCCESS);
+
+        let mut saw_ack_1 = false;
+        let mut third_ack = ptr::null_mut();
+        for _ in 0..2 {
+            let mut c = wait_one_completion(queue, 10_000);
+            assert_eq!(
+                c.outcome,
+                CosmosCompletionOutcome::CosmosCompletionOutcomeOk
+            );
+            if c.user_data == 201 {
+                saw_ack_1 = true;
+            } else {
+                assert!(!cosmos_completion_cfp_batch(&c).is_null());
+                third_ack = cosmos_completion_take_cfp_batch_ack(&mut c);
+                assert!(!third_ack.is_null());
+            }
+            cosmos_completion_queue_free_completions(&mut c, 1);
+        }
+        assert!(saw_ack_1 && !third_ack.is_null());
+        held_acks.push(third_ack);
+
+        // Release remaining held acks cleanly before stopping.
+        let mut ack_ops = vec![ack_op_1];
+        for (idx, ack) in held_acks.into_iter().enumerate() {
+            let a_op = cosmos_cfp_batch_ack(ack, 2, queue, 300 + idx as isize, &mut pre_err);
+            assert!(!a_op.is_null());
+            let mut c = wait_one_completion(queue, 10_000);
+            assert_eq!(
+                c.outcome,
+                CosmosCompletionOutcome::CosmosCompletionOutcomeOk
+            );
+            cosmos_completion_queue_free_completions(&mut c, 1);
+            ack_ops.push(a_op);
+        }
+
+        stop_cfp_sync(cfp, queue, 400);
+        assert_eq!(rt.inner.status().active_handler_count, 0);
+
+        for op in [op1, op2, op3].into_iter().chain(ack_ops) {
+            cosmos_operation_handle_free(op);
+        }
+        drop(rt);
+        cosmos_cfp_free(cfp);
         cosmos_completion_queue_shutdown(queue);
         cosmos_completion_queue_free(queue);
     }

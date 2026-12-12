@@ -1479,6 +1479,28 @@ typedef struct cosmos_cfp_config_t {
    * `> 0` overrides it; `0` fails validation with `400 BadRequest`.
    */
   int32_t poller_count;
+  /**
+   * Optional monotonic interval between periodic lease balancing scans in milliseconds.
+   * `-1` uses the driver default (`min(10000, lease_expiration_interval_ms / 2)`, at least
+   * `1000` ms); `>= 0` sets an explicit interval (validated `>= 1000` and
+   * `<= lease_expiration_interval_ms / 2`); `< -1` is rejected as an invalid option.
+   */
+  int64_t lease_acquire_interval_ms;
+  /**
+   * Optional minimum target lease count floor for this worker.
+   * `-1` uses the driver default (`0`); `>= 0` sets the floor; `< -1` is rejected.
+   */
+  int32_t min_scale_count;
+  /**
+   * Optional maximum lease ownership cap for this worker.
+   * `-1` leaves ownership unlimited; `> 0` enforces the cap; `0` or `< -1` is rejected.
+   */
+  int32_t max_scale_count;
+  /**
+   * Optional cap on available leases acquired per scan cycle.
+   * `-1` uses the driver non-greedy default; `> 0` sets an explicit cap; `0` or `< -1` is rejected.
+   */
+  int32_t max_leases_to_acquire_per_cycle;
 } cosmos_cfp_config_t;
 
 /**
