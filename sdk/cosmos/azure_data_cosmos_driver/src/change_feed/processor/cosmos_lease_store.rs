@@ -56,7 +56,7 @@ impl std::fmt::Debug for CosmosDbLeaseStore {
                 "has_diagnostics_observer",
                 &self.diagnostics_observer.is_some(),
             )
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -389,7 +389,7 @@ fn all_attempts_proven_not_applied(error: &CosmosError) -> bool {
     requests.iter().all(attempt_proven_not_applied)
 }
 
-/// Maps a [`CosmosError`] to [`LeaseStoreError`] per Spec 0034 §4.
+/// Maps a [`CosmosError`] to [`LeaseStoreError`] per Spec 0034: Change feed processor.
 pub(crate) fn classify_cosmos_error(error: CosmosError) -> LeaseStoreError {
     let status = error.status();
     let code = u16::from(status.status_code());

@@ -1,11 +1,5 @@
 # Release History
 
-## 1.1.2 (Unreleased)
-
-### Features Added
-
-- Added the single-worker `change_feed::ChangeFeedProcessor`, `ChangeFeedProcessorBuilder`, `ChangeFeedProcessorMonitor`, `ChangeFeedLeaseStore`, `CosmosDbLeaseStore`, `LeaseStoreOptions`, and non-blocking `ChangeFeedProcessorStatus` APIs behind the off-by-default `unstable_change_feed_processor` feature.
-
 ## 1.1.1 (2026-12-07)
 
 ### Bugs Fixed

@@ -2,10 +2,9 @@
 // Licensed under the MIT License.
 
 //! SDK-owned read-only [`ChangeFeedProcessorMonitor`] for inspecting whole-workload
-//! lease state (`leases()`, zero source RUs) and estimating per-partition `u64`
-//! GLSN lag (`estimate_lag()`).
+//! lease state and estimating per-partition lag.
 //!
-//! Implements Spec 0034 §3.
+//! Implements Spec 0034: Change feed processor.
 //!
 //! # Layout
 //!
@@ -21,19 +20,18 @@ use crate::{
     clients::ContainerClient,
     options::ChangeFeedMode,
 };
-use azure_core::fmt::SafeDebug;
+use azure_core::{fmt::SafeDebug, time::OffsetDateTime};
 use azure_data_cosmos_driver::change_feed::processor::{
     DriverLagEstimate, DriverLeaseState, DriverPartitionLag, DriverProcessorMonitor,
 };
 use std::sync::Arc;
-use time::OffsetDateTime;
 
 // =============================================================================
 // 1. Public Snapshot Types
 // =============================================================================
 
 /// Zero-source-RU per-lease ownership and freshness snapshot returned by
-/// [`ChangeFeedProcessorMonitor::leases`] and embedded in [`ChangeFeedPartitionLag`].
+/// [`ChangeFeedProcessorMonitor::leases()`] and embedded in [`ChangeFeedPartitionLag`].
 #[derive(Clone, SafeDebug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ChangeFeedLeaseState {
@@ -108,7 +106,7 @@ impl ChangeFeedPartitionLag {
     }
 }
 
-/// Whole-workload lag snapshot returned by [`ChangeFeedProcessorMonitor::estimate_lag`].
+/// Whole-workload lag snapshot returned by [`ChangeFeedProcessorMonitor::estimate_lag()`].
 #[derive(Clone, SafeDebug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ChangeFeedLagEstimate {
@@ -143,10 +141,42 @@ impl ChangeFeedLagEstimate {
 // 2. ChangeFeedProcessorMonitor
 // =============================================================================
 
-/// Read-only whole-workload monitoring handle (Hop 1 of live-site triage).
+/// Read-only whole-workload monitoring handle for inspecting lease ownership
+/// and estimating partition lag.
 ///
 /// Only invokes read-only lease store operations (`validate`, `read`, `list`),
-/// allowing monitoring and autoscaler pods to run with read-only RBAC.
+/// allowing monitoring and autoscaling services to run with read-only RBAC.
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// use azure_data_cosmos::{
+///     change_feed::{ChangeFeedProcessorMonitor, LeaseStoreOptions},
+///     clients::ContainerClient,
+///     options::ChangeFeedMode,
+/// };
+///
+/// # async fn example(
+/// #     monitored: ContainerClient,
+/// #     leases: ContainerClient,
+/// # ) -> Result<(), Box<dyn std::error::Error>> {
+/// let monitor = ChangeFeedProcessorMonitor::new(
+///     monitored,
+///     LeaseStoreOptions::cosmos_db(leases),
+///     "orders",
+///     ChangeFeedMode::LatestVersion,
+/// )?;
+///
+/// // Inspect lease ownership without sending requests to the monitored container.
+/// let lease_states = monitor.leases().await?;
+/// println!("active leases: {}", lease_states.len());
+///
+/// // Estimate pending items across all partitions.
+/// let lag = monitor.estimate_lag().await?;
+/// println!("total estimated lag: {}", lag.total_estimated_lag());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, SafeDebug)]
 pub struct ChangeFeedProcessorMonitor {
     inner: DriverProcessorMonitor,
@@ -156,6 +186,12 @@ impl ChangeFeedProcessorMonitor {
     /// Creates a new read-only monitor for a Change Feed Processor workload.
     ///
     /// Validates `workload_name` locally without performing network I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns `400 BadRequest` if `workload_name` is empty, has leading or
+    /// trailing whitespace, exceeds 512 bytes, or contains control characters
+    /// or forbidden delimiters (`/`, `\`, `?`, `#`, `:`).
     pub fn new(
         monitored_container: ContainerClient,
         lease_store: LeaseStoreOptions,
@@ -181,11 +217,16 @@ impl ChangeFeedProcessorMonitor {
         Ok(Self { inner })
     }
 
-    /// Lists all workload leases using **zero source-container HTTP requests**
-    /// (`0` source RUs).
+    /// Lists all workload leases using zero source-container HTTP requests.
     ///
     /// Returns an empty `Vec` if the workload has not been initialized yet.
-    /// Safe to run even during a source-container `429` storm.
+    /// Safe to run even when the monitored container is throttled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if lease store validation fails, if the stored records
+    /// fail schema or mode validation, or if the lease store or container
+    /// metadata lookup returns a service error.
     pub async fn leases(&self) -> crate::Result<Vec<ChangeFeedLeaseState>> {
         let states = self.inner.leases().await?;
         Ok(states
@@ -198,6 +239,11 @@ impl ChangeFeedProcessorMonitor {
     ///
     /// Returns `total_estimated_lag() == 0` with an empty `partitions()` slice
     /// if the workload has not been initialized yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if listing leases fails or if probing the monitored
+    /// container's change feed fails.
     pub async fn estimate_lag(&self) -> crate::Result<ChangeFeedLagEstimate> {
         let est = self.inner.estimate_lag().await?;
         Ok(ChangeFeedLagEstimate::from_driver(est))

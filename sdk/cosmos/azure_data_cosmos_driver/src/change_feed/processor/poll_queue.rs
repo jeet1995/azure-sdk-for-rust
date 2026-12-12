@@ -1,15 +1,15 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Deduplicated Ready-Lease `PollQueue`, bounded Ready-Batch handoff, and `K`
+//! Deduplicated ready-lease scheduler, bounded batch handoff, and `K`
 //! reserve-before-poll driver poller workers.
 //!
-//! Implements Spec 0034 §6 and `U-ERR-06` in Spec 0035 §3.3.
+//! Implements Spec 0034: Change feed processor.
 //!
 //! # Layout
 //!
-//! 1. Deduplicated Ready-Lease `PollQueue` (FIFO + monotonic delay heap)
-//! 2. Ready-Batch channel handoff (`ReadyBatch`, `BatchAckHandle`)
+//! 1. Deduplicated ready-lease `PollQueue` (FIFO + monotonic delay heap)
+//! 2. Bounded batch handoff (`ReadyBatch`, `BatchAckHandle`)
 //! 3. `K` bounded reserve-before-poll driver poller loop
 
 use crate::{
@@ -366,11 +366,10 @@ impl PollQueue {
 // 2. Ready-Batch Channel Handoff
 // =============================================================================
 
-/// A non-empty change feed page ready for the SDK host loop (`next_batch()`).
+/// A non-empty change feed page ready for host callback dispatch.
 ///
-/// Holds one of the `K` poller buffer permits until [`BatchAckHandle::ack`],
-/// [`BatchAckHandle::abandon`], or [`Drop`] completes, mathematically bounding
-/// buffered pages in RAM to `<= K`.
+/// Holds one of the bounded poller buffer permits until [`BatchAckHandle::ack()`],
+/// [`BatchAckHandle::abandon()`], or [`Drop`] completes.
 pub struct ReadyBatch {
     /// Canonical lease ID (`<min>-<max>`).
     pub lease_token: String,
@@ -378,9 +377,18 @@ pub struct ReadyBatch {
     pub items: Vec<Bytes>,
     /// Source-read diagnostics captured for this page.
     pub diagnostics: Arc<DiagnosticsContext>,
-    /// Completion handle used to `ack()` or `abandon()` this batch.
+    /// Completion handle used to acknowledge or abandon this batch.
     pub ack_handle: BatchAckHandle,
     buffered_guard: Option<BufferedBatchGuard>,
+}
+
+impl std::fmt::Debug for ReadyBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadyBatch")
+            .field("lease_token", &self.lease_token)
+            .field("item_count", &self.items.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ReadyBatch {
@@ -427,9 +435,9 @@ impl Drop for BufferedBatchGuard {
 
 /// Exclusive completion handle for one [`ReadyBatch`].
 ///
-/// Releasing this handle (via [`ack`](Self::ack), [`abandon`](Self::abandon), or
-/// [`Drop`]) frees its `K`-bounded buffer permit and returns the lease to the
-/// back of `PollQueue` when still owned and open.
+/// Releasing this handle via [`ack()`](Self::ack), [`abandon()`](Self::abandon),
+/// [`abandon_with_failure()`](Self::abandon_with_failure), or [`Drop`] frees its
+/// buffer permit and schedules the lease for its next poll when still owned.
 pub struct BatchAckHandle {
     lease_id: String,
     next_continuation: Option<String>,
@@ -442,6 +450,16 @@ pub struct BatchAckHandle {
     clock: Clock,
     permit: Option<SemaphoreGuardArc>,
     completed: bool,
+}
+
+impl std::fmt::Debug for BatchAckHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchAckHandle")
+            .field("lease_id", &self.lease_id)
+            .field("item_count", &self.item_count)
+            .field("completed", &self.completed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BatchAckHandle {

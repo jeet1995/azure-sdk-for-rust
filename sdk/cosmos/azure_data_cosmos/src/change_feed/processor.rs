@@ -3,7 +3,7 @@
 
 //! Public [`ChangeFeedProcessorBuilder`] and [`ChangeFeedProcessor`] host loop.
 //!
-//! Implements Spec 0034 §§3, 6, 9, and 10.
+//! Implements Spec 0034: Change feed processor.
 //!
 //! # Layout
 //!
@@ -24,7 +24,7 @@ use crate::{
     models::ChangeFeedItem,
     options::{ChangeFeedMode, ChangeFeedStartFrom, MaxItemCountHint},
 };
-use azure_core::fmt::SafeDebug;
+use azure_core::{fmt::SafeDebug, time::OffsetDateTime};
 use azure_data_cosmos_driver::change_feed::processor::{
     ChangeFeedProcessorConfig as DriverConfig, DriverProcessorRuntime, ReadyBatch,
 };
@@ -44,7 +44,6 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use time::OffsetDateTime;
 use tracing::instrument::WithSubscriber;
 
 // =============================================================================
@@ -63,7 +62,7 @@ type ErasedBatchHandler<T> = Arc<
 
 /// Builder for a single-worker [`ChangeFeedProcessor<T>`].
 ///
-/// [`build`](Self::build) validates all options locally and returns `400 BadRequest`
+/// [`Self::build()`] validates all options locally and returns `400 BadRequest`
 /// on invalid configuration without performing any network I/O or panicking.
 #[derive(SafeDebug)]
 pub struct ChangeFeedProcessorBuilder<T>
@@ -181,7 +180,14 @@ where
 
     /// Validates all options locally and constructs the [`ChangeFeedProcessor<T>`].
     ///
-    /// Performs zero network I/O and returns `400 BadRequest` on invalid configuration.
+    /// Performs zero network I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns `400 BadRequest` if `workload_name` or `worker_name` is invalid,
+    /// if `start_from` is incompatible with `mode`, if `max_item_count` is zero,
+    /// or if lease renewal, expiration, or deferred checkpoint intervals fail
+    /// validation.
     pub fn build(mut self) -> crate::Result<ChangeFeedProcessor<T>> {
         let (driver_store, store_kind) = resolve_driver_lease_store(&self.lease_store);
         self.config.lease_store_kind = store_kind;
@@ -256,6 +262,46 @@ struct HostLoopState {
 /// Manages lease bootstrap, ownership acquisition, monotonic heartbeats,
 /// partition split/merge recovery, checkpointing, and serial host callback
 /// dispatch for one monitored container.
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// use azure_data_cosmos::{
+///     change_feed::{ChangeFeedProcessor, LeaseStoreOptions},
+///     clients::ContainerClient,
+///     options::ChangeFeedMode,
+/// };
+/// use serde::Deserialize;
+///
+/// #[derive(Debug, Deserialize)]
+/// struct Order {
+///     id: String,
+/// }
+///
+/// # async fn example(
+/// #     monitored: ContainerClient,
+/// #     leases: ContainerClient,
+/// # ) -> Result<(), Box<dyn std::error::Error>> {
+/// let processor = ChangeFeedProcessor::<Order>::builder(
+///     monitored,
+///     LeaseStoreOptions::cosmos_db(leases),
+///     "orders",
+///     "worker-1",
+///     ChangeFeedMode::LatestVersion,
+///     |ctx, items| async move {
+///         println!("lease {} delivered {} items", ctx.lease_token(), items.len());
+///         Ok(())
+///     },
+/// )
+/// .with_start_from_beginning()
+/// .build()?;
+///
+/// processor.start().await?;
+/// // Run until shutdown is signaled, then flush checkpoints and release leases.
+/// processor.stop().await?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(SafeDebug)]
 pub struct ChangeFeedProcessor<T>
 where
@@ -272,7 +318,7 @@ impl<T> ChangeFeedProcessor<T>
 where
     T: DeserializeOwned + Send + 'static,
 {
-    /// Convenience alias for [`ChangeFeedProcessorBuilder::new`].
+    /// Convenience alias for [`ChangeFeedProcessorBuilder::new()`].
     pub fn builder<F, Fut>(
         monitored_container: ContainerClient,
         lease_store: LeaseStoreOptions,
@@ -295,14 +341,20 @@ where
         )
     }
 
-    /// Starts the processor (validating the lease store, bootstrapping workload
-    /// leases if needed, and launching background polling and callback dispatch).
+    /// Starts the processor by validating the lease store, bootstrapping
+    /// workload leases if needed, and launching background polling and
+    /// callback dispatch.
     ///
-    /// - No-op `Ok(())` if already running.
-    /// - Returns `500 InternalServerError` if a `start()` or `stop()` transition
-    ///   is already in progress.
-    /// - Settles back to `Stopped` before returning `Err` so an immediate retry
-    ///   can start cleanly.
+    /// Calling `start()` while already running is a no-op returning `Ok(())`.
+    /// On failure, the processor settles back to
+    /// [`ChangeFeedProcessorState::Stopped`](crate::change_feed::ChangeFeedProcessorState::Stopped)
+    /// before returning `Err` so an immediate retry can succeed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `500 InternalServerError` if a `start()` or `stop()` transition
+    /// is already in progress, `408 RequestTimeout` if cancelled by `stop()`,
+    /// or the underlying lease store or service error if bootstrap fails.
     pub async fn start(&self) -> crate::Result<()> {
         {
             let guard = self.host_loop.lock().unwrap_or_else(|e| e.into_inner());
@@ -360,10 +412,15 @@ where
 
     /// Gracefully stops the processor: closes admission, cooperatively cancels
     /// pending callbacks without advancing progress, atomically flushes dirty
-    /// Deferred progress + releases every owned lease, and awaits full task join.
+    /// Deferred progress and releases every owned lease, and awaits full task join.
     ///
     /// Concurrent and repeated `stop()` calls share one completion future, and
     /// dropping the returned future leaves background cleanup running to completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if flushing dirty Deferred progress or releasing the
+    /// bootstrap lock fails during shutdown.
     pub async fn stop(&self) -> crate::Result<()> {
         let stop_shared = {
             let mut guard = self.host_loop.lock().unwrap_or_else(|e| e.into_inner());

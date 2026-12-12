@@ -4,11 +4,10 @@
 //! Single-owner `LeaseActor` managing one owned change feed lease.
 //!
 //! Exclusively owns the persisted [`LeaseDocument`], ETag `concurrency_token`,
-//! monotonic heartbeat/expiry deadlines, Deferred in-memory progress, 3-step
+//! monotonic heartbeat/expiry deadlines, Deferred in-memory progress, partition
 //! split/merge recovery, and 1-write atomic Flush + Release on `stop()`.
 //!
-//! Implements Spec 0034 §§6–9 and `U-CLK-01`, `U-CLK-04`, `U-CLK-05`,
-//! `U-CLK-06` in Spec 0035 §3.2.
+//! Implements Spec 0034: Change feed processor.
 //!
 //! # Layout
 //!
@@ -17,7 +16,7 @@
 //! 3. Shared `commit_mutation` helper (Gray & Cheriton pre-RPC monotonic anchor)
 //! 4. Heartbeat renewal (`NotApplied` no-spin scheduling)
 //! 5. Checkpointing (`Eager` / `Deferred` + `processed_at` single source of truth)
-//! 6. 3-step Split & Physical Merge recovery with stage-boundary hygiene
+//! 6. Partition split & merge recovery with stage-boundary hygiene
 //! 7. Graceful shutdown (1-write atomic Flush + Release)
 
 use crate::{

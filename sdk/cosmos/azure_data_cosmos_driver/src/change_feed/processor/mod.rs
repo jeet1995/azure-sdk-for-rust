@@ -25,7 +25,7 @@ pub use config::{
     DEFAULT_MAX_ITEM_COUNT, DEFAULT_NOTIFICATION_CAPACITY, DEFAULT_POLLER_COUNT,
     MIN_LEASE_RENEW_INTERVAL,
 };
-pub use cosmos_lease_store::CosmosDbLeaseStore;
+pub use cosmos_lease_store::{CosmosDbLeaseStore, LeaseDiagnosticsObserver};
 pub use lease_store::{
     ChangeFeedLeaseStore, ConditionalOutcome, CreateOutcome, LeaseStoreContext, LeaseStoreError,
     LeaseStoreListPage, LeaseStoreRecord,

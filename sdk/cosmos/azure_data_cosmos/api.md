@@ -448,9 +448,13 @@ pub mod change_feed {
     pub struct LeaseStoreContext {
     }
     impl LeaseStoreContext {
+        pub fn background() -> Self;
         pub async fn cancelled(&self);
         pub fn is_cancelled(&self) -> bool;
         pub fn remaining_budget(&self) -> Option<Duration>;
+    }
+    impl Default for LeaseStoreContext {
+        fn default() -> Self;
     }
     #[derive(Clone)]
     pub struct LeaseStoreError {
@@ -473,7 +477,7 @@ pub mod change_feed {
     impl Error for LeaseStoreError {
         fn source(&self) -> Option<&dyn StdError + 'static>;
     }
-    #[derive(Clone, Debug, Eq, PartialEq)]
+    #[derive(Clone, Debug, Default, Eq, PartialEq)]
     #[non_exhaustive]
     pub struct LeaseStoreListPage {
         pub records: Vec<LeaseStoreRecord>,
@@ -490,7 +494,7 @@ pub mod change_feed {
         pub payload: Vec<u8>,
     }
     impl LeaseStoreRecord {
-        pub fn new<impl Into<String>: Into<String>, impl Into<String>: Into<String>>(id: impl Into<String>, concurrency_token: impl Into<String>, payload: Vec<u8>) -> Self;
+        pub fn new<impl Into<String>: Into<String>, impl Into<String>: Into<String>, impl Into<Vec<u8>>: Into<Vec<u8>>>(id: impl Into<String>, concurrency_token: impl Into<String>, payload: impl Into<Vec<u8>>) -> Self;
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
@@ -527,14 +531,12 @@ pub mod change_feed {
         Stopping,
     }
     #[derive(Clone, Debug, Eq, PartialEq)]
-    #[non_exhaustive]
     pub enum ConditionalOutcome<T> {
         Applied(T),
         ConcurrencyMismatch,
         NotFound,
     }
     #[derive(Clone, Debug, Eq, PartialEq)]
-    #[non_exhaustive]
     pub enum CreateOutcome {
         Applied(String),
         AlreadyExists,

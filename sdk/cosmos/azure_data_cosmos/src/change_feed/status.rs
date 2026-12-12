@@ -4,7 +4,7 @@
 //! SDK-owned Change Feed Processor checkpoint policy, callback context, and
 //! non-blocking worker status snapshot types.
 //!
-//! Implements Spec 0034 §§3 and 10.
+//! Implements Spec 0034: Change feed processor.
 //!
 //! # Layout
 //!
@@ -157,19 +157,19 @@ impl ChangeFeedProcessorState {
 #[safe(true)]
 #[non_exhaustive]
 pub enum ChangeFeedLeaseActivity {
-    /// Waiting in `PollQueue` or between polls.
+    /// Waiting between polls.
     Idle,
     /// Executing a source container change feed read.
     PollingSource,
-    /// Non-empty batch queued in the bounded Ready-Batch channel awaiting host pickup.
+    /// Buffered awaiting callback dispatch.
     BufferedForHost,
-    /// Host is deserializing and running the user callback.
+    /// Deserializing and running the user callback.
     WaitingOnHostCallback,
     /// Persisting a checkpoint update to the lease store.
     Checkpointing,
-    /// Executing 3-step split or merge topology recovery.
+    /// Recovering from a partition split or merge.
     RecoveringSplit,
-    /// Executing graceful shutdown flush + release.
+    /// Flushing progress and releasing the lease during shutdown.
     Releasing,
 }
 
@@ -413,7 +413,7 @@ impl ChangeFeedLeaseStatus {
 }
 
 /// Non-blocking, zero-I/O per-worker health snapshot returned by
-/// [`ChangeFeedProcessor::status`](crate::change_feed::ChangeFeedProcessor::status).
+/// [`ChangeFeedProcessor::status()`](crate::change_feed::ChangeFeedProcessor::status).
 #[derive(Clone, SafeDebug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ChangeFeedProcessorStatus {

@@ -8,7 +8,7 @@ use crate::{
     error::{CosmosError, CosmosStatus},
     models::{effective_partition_key::EffectivePartitionKey, FeedRange},
 };
-use azure_core::http::StatusCode;
+use azure_core::{fmt::SafeDebug, http::StatusCode};
 use serde::{Deserialize, Serialize};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 
@@ -22,7 +22,8 @@ pub(crate) const LOCK_RECORD_ID: &str = ".lock";
 pub(crate) const MAX_WORKLOAD_NAME_BYTES: usize = 512;
 
 /// Change feed mode processed by a Change Feed Processor workload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, SafeDebug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[safe(true)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ChangeFeedProcessorMode {

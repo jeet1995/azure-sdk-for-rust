@@ -4,9 +4,9 @@
 //! Single-range change feed source seam for the Change Feed Processor.
 //!
 //! Preserves partition topology signals (`410/1002`, `410/1007`, `410/1008`, and
-//! planning-time multi-range fan-out) directly for `LeaseActor`'s 3-step split
-//! and merge recovery instead of letting pull-reader `UnorderedMerge` silently
-//! swap partition nodes (Spec 0034 §8).
+//! planning-time multi-range fan-out) directly for partition split and merge
+//! recovery instead of silently swapping partition nodes (Spec 0034: Change
+//! feed processor).
 //!
 //! # Layout
 //!
@@ -31,7 +31,7 @@ use crate::{
     options::OperationOptions,
 };
 use async_trait::async_trait;
-use azure_core::http::StatusCode;
+use azure_core::{fmt::SafeDebug, http::StatusCode};
 use bytes::Bytes;
 use std::sync::Arc;
 
@@ -40,9 +40,11 @@ use std::sync::Arc;
 // =============================================================================
 
 /// Single-range change feed page returned by a [`ChangeFeedSource`] poll.
-#[derive(Debug, Clone)]
+#[derive(Clone, SafeDebug)]
+#[non_exhaustive]
 pub struct ChangeFeedPage {
     /// HTTP status code (`200 OK` or `304 Not Modified`).
+    #[safe(true)]
     pub status: StatusCode,
     /// Per-document raw JSON slices (empty for `304` or empty `200`).
     pub items: Vec<Bytes>,
@@ -54,17 +56,36 @@ pub struct ChangeFeedPage {
     pub session_token: Option<SessionToken>,
 }
 
+impl ChangeFeedPage {
+    /// Creates a new change feed page.
+    pub fn new(
+        status: StatusCode,
+        items: Vec<Bytes>,
+        continuation_token: Option<String>,
+        diagnostics: Arc<DiagnosticsContext>,
+        session_token: Option<SessionToken>,
+    ) -> Self {
+        Self {
+            status,
+            items,
+            continuation_token,
+            diagnostics,
+            session_token,
+        }
+    }
+}
+
 /// Abstract single-range source feed and topology lookup boundary.
 ///
 /// Implemented directly on [`CosmosDriver`] for production execution and by
-/// deterministic simulated feeds in unit and DST tests.
+/// deterministic simulated feeds in unit and simulation tests.
 #[async_trait]
 pub trait ChangeFeedSource: Send + Sync {
     /// Polls one page of the change feed for a single lease's `feed_range`.
     ///
-    /// Must surface `410/1002`, `410/1007`, `410/1008`, or planning-time
-    /// multi-range fan-out (synthetic `410/1002`) rather than silently fanning
-    /// out across split children.
+    /// Surfaces `410/1002`, `410/1007`, `410/1008`, or planning-time
+    /// multi-range fan-out (synthetic `410/1002`) so the runtime can execute
+    /// partition split and merge recovery rather than fanning out silently.
     async fn poll_range(
         &self,
         container: &ContainerReference,
@@ -80,7 +101,7 @@ pub trait ChangeFeedSource: Send + Sync {
     /// `feed_range` contiguously without gaps.
     ///
     /// Propagates transient (`429`/`5xx`/non-online convergence) errors rather
-    /// than flattening them so Stage 1 of split recovery can retry cleanly.
+    /// than flattening them so split recovery can retry cleanly.
     async fn resolve_overlapping_online_ranges(
         &self,
         container: &ContainerReference,

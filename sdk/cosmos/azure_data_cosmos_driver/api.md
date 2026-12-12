@@ -186,10 +186,14 @@ pub mod change_feed {
             pub fn abandon_with_failure(self, phase: &'static str, status_code: Option<u16>, sub_status: Option<u32>, activity_id: Option<String>, is_transient: bool, message: String);
             pub async fn ack(self, callback_duration: Duration);
         }
+        impl Debug for BatchAckHandle {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
+        }
         impl Drop for BatchAckHandle {
             fn drop(&mut self);
         }
         #[derive(Clone, Debug)]
+        #[non_exhaustive]
         pub struct ChangeFeedPage {
             pub status: azure_core::http::StatusCode,
             pub items: Vec<bytes::Bytes>,
@@ -197,7 +201,11 @@ pub mod change_feed {
             pub diagnostics: std::sync::Arc<crate::diagnostics::DiagnosticsContext>,
             pub session_token: Option<crate::models::SessionToken>,
         }
+        impl ChangeFeedPage {
+            pub fn new(status: StatusCode, items: Vec<Bytes>, continuation_token: Option<String>, diagnostics: Arc<DiagnosticsContext>, session_token: Option<SessionToken>) -> Self;
+        }
         #[derive(Clone, Debug)]
+        #[non_exhaustive]
         pub struct ChangeFeedProcessorConfig {
             pub workload_name: String,
             pub worker_name: String,
@@ -217,6 +225,16 @@ pub mod change_feed {
             pub fn new<impl Into<String>: Into<String>, impl Into<String>: Into<String>>(workload_name: impl Into<String>, worker_name: impl Into<String>, feed_mode: ChangeFeedProcessorMode) -> Self;
             pub fn summary(&self) -> ProcessorConfigSummary;
             pub fn validate(&self) -> crate::error::Result<()>;
+            pub fn with_checkpoint_policy(self, checkpoint_policy: ChangeFeedCheckpointPolicy) -> Self;
+            pub fn with_feed_poll_delay(self, feed_poll_delay: Duration) -> Self;
+            pub fn with_lease_expiration_interval(self, lease_expiration_interval: Duration) -> Self;
+            pub fn with_lease_renew_interval(self, lease_renew_interval: Duration) -> Self;
+            pub fn with_lease_store_kind(self, lease_store_kind: LeaseStoreKind) -> Self;
+            pub fn with_lease_verification_enabled_on_restart(self, enabled: bool) -> Self;
+            pub fn with_max_item_count(self, max_item_count: MaxItemCountHint) -> Self;
+            pub fn with_notification_capacity(self, notification_capacity: usize) -> Self;
+            pub fn with_poller_count(self, poller_count: usize) -> Self;
+            pub fn with_start_from(self, start_from: ChangeFeedStartFrom) -> Self;
         }
         #[derive(Clone)]
         pub struct CosmosDbLeaseStore {
@@ -224,7 +242,7 @@ pub mod change_feed {
         impl CosmosDbLeaseStore {
             pub fn container(&self) -> &ContainerReference;
             pub fn new(driver: Arc<CosmosDriver>, container: ContainerReference) -> Self;
-            pub fn with_diagnostics_observer(self, observer: std::sync::Arc<dyn Fn(&str, &std::sync::Arc<crate::diagnostics::DiagnosticsContext>) + Send + Sync>) -> Self;
+            pub fn with_diagnostics_observer(self, observer: LeaseDiagnosticsObserver) -> Self;
         }
         #[async_trait]
         impl ChangeFeedLeaseStore for CosmosDbLeaseStore {
@@ -239,11 +257,13 @@ pub mod change_feed {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
         }
         #[derive(Clone, Debug, Eq, PartialEq)]
+        #[non_exhaustive]
         pub struct DriverLagEstimate {
             pub total_estimated_lag: u64,
             pub partitions: Vec<DriverPartitionLag>,
         }
         #[derive(Clone, Debug, Eq, PartialEq)]
+        #[non_exhaustive]
         pub struct DriverLeaseState {
             pub lease_token: String,
             pub owner: Option<String>,
@@ -252,6 +272,7 @@ pub mod change_feed {
             pub has_checkpoint: bool,
         }
         #[derive(Clone, Debug, Eq, PartialEq)]
+        #[non_exhaustive]
         pub struct DriverPartitionLag {
             pub lease: DriverLeaseState,
             pub estimated_lag: u64,
@@ -263,6 +284,9 @@ pub mod change_feed {
             pub async fn estimate_lag(&self) -> crate::error::Result<DriverLagEstimate>;
             pub fn for_cosmos_driver_with_source<impl Into<String>: Into<String>>(monitored_container: ContainerReference, workload_name: impl Into<String>, feed_mode: ChangeFeedProcessorMode, store: Arc<dyn ChangeFeedLeaseStore>, driver: Arc<CosmosDriver>, source: Arc<dyn ChangeFeedSource>) -> crate::error::Result<Self>;
             pub async fn leases(&self) -> crate::error::Result<Vec<DriverLeaseState>>;
+        }
+        impl Debug for DriverProcessorMonitor {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
         }
         pub struct DriverProcessorRuntime {
         }
@@ -277,10 +301,14 @@ pub mod change_feed {
             pub fn status(&self) -> ProcessorStatusSnapshot;
             pub async fn stop(&self) -> crate::error::Result<()>;
         }
+        impl Debug for DriverProcessorRuntime {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
+        }
         impl Drop for DriverProcessorRuntime {
             fn drop(&mut self);
         }
         #[derive(Clone, Debug, Eq, PartialEq)]
+        #[non_exhaustive]
         pub struct LeaseFailureSummary {
             pub phase: &'static str,
             pub status_code: Option<u16>,
@@ -291,6 +319,7 @@ pub mod change_feed {
             pub occurred_ago: std::time::Duration,
         }
         #[derive(Clone, Debug, Eq, PartialEq)]
+        #[non_exhaustive]
         pub struct LeaseStatusSnapshot {
             pub lease_token: String,
             pub activity: LeaseActivity,
@@ -357,6 +386,7 @@ pub mod change_feed {
             pub fn new<impl Into<String>: Into<String>, impl Into<String>: Into<String>, impl Into<Vec<u8>>: Into<Vec<u8>>>(id: impl Into<String>, concurrency_token: impl Into<String>, payload: impl Into<Vec<u8>>) -> Self;
         }
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        #[non_exhaustive]
         pub struct ProcessorConfigSummary {
             pub feed_mode: crate::change_feed::processor::records::ChangeFeedProcessorMode,
             pub checkpoint_policy: ChangeFeedCheckpointPolicy,
@@ -367,6 +397,7 @@ pub mod change_feed {
             pub lease_store_kind: LeaseStoreKind,
         }
         #[derive(Clone, Debug, Eq, PartialEq)]
+        #[non_exhaustive]
         pub struct ProcessorStatusSnapshot {
             pub workload_name: String,
             pub worker_name: String,
@@ -384,6 +415,9 @@ pub mod change_feed {
             pub items: Vec<bytes::Bytes>,
             pub diagnostics: std::sync::Arc<crate::diagnostics::DiagnosticsContext>,
             pub ack_handle: BatchAckHandle,
+        }
+        impl Debug for ReadyBatch {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
         }
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         #[non_exhaustive]
@@ -464,6 +498,7 @@ pub mod change_feed {
             async fn resolve_overlapping_online_ranges(&self, container: &ContainerReference, feed_range: &FeedRange, force_refresh: bool) -> crate::error::Result<Vec<FeedRange>>;
             fn scope_continuation_for_child(&self, parent_continuation: Option<&str>, child_range: &FeedRange) -> Option<String>;
         }
+        pub type LeaseDiagnosticsObserver = std::sync::Arc<dyn Fn(&str, &std::sync::Arc<crate::diagnostics::DiagnosticsContext>) + Send + Sync>;
         pub const DEFAULT_DEFERRED_CHECKPOINT_INTERVAL: std::time::Duration = _;
         pub const DEFAULT_FEED_POLL_DELAY: std::time::Duration = _;
         pub const DEFAULT_LEASE_EXPIRATION_INTERVAL: std::time::Duration = _;

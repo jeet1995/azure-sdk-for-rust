@@ -4,7 +4,7 @@
 //! Runtime configuration, non-blocking status snapshots, notification ring
 //! buffer, and structured `cfp.*` observability helpers.
 //!
-//! Implements Spec 0034 §§3 and 10.
+//! Implements Spec 0034: Change feed processor.
 //!
 //! # Layout
 //!
@@ -25,6 +25,7 @@ use crate::{
     error::CosmosError,
     models::{ChangeFeedStartFrom, MaxItemCountHint},
 };
+use azure_core::fmt::SafeDebug;
 use std::{
     collections::{HashMap, VecDeque},
     error::Error as StdError,
@@ -62,7 +63,8 @@ pub const DEFAULT_POLLER_COUNT: usize = 8;
 pub const DEFAULT_NOTIFICATION_CAPACITY: usize = 256;
 
 /// Controls when accepted change feed progress flushes to the lease store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(SafeDebug, Clone, Copy, PartialEq, Eq)]
+#[safe(true)]
 #[non_exhaustive]
 pub enum ChangeFeedCheckpointPolicy {
     /// Writes `continuation_token` and `processed_at` on every accepted batch.
@@ -85,8 +87,9 @@ impl Default for ChangeFeedCheckpointPolicy {
     }
 }
 
-/// Identifies the lease-store backend in diagnostic snapshots and `cfp.run_started`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Identifies the lease-store backend in diagnostic snapshots and startup logs.
+#[derive(SafeDebug, Clone, Copy, PartialEq, Eq)]
+#[safe(true)]
 #[non_exhaustive]
 pub enum LeaseStoreKind {
     /// Built-in Cosmos DB lease store (`CosmosDbLeaseStore`).
@@ -106,7 +109,8 @@ impl LeaseStoreKind {
 }
 
 /// Validated runtime configuration for the driver's Change Feed Processor.
-#[derive(Debug, Clone)]
+#[derive(SafeDebug, Clone)]
+#[non_exhaustive]
 pub struct ChangeFeedProcessorConfig {
     /// Logical workload identifier shared by workers processing the same stream.
     pub workload_name: String,
@@ -137,7 +141,7 @@ pub struct ChangeFeedProcessorConfig {
 }
 
 impl ChangeFeedProcessorConfig {
-    /// Creates a configuration with spec defaults for the required fields.
+    /// Creates a configuration with default settings for the required fields.
     pub fn new(
         workload_name: impl Into<String>,
         worker_name: impl Into<String>,
@@ -163,9 +167,72 @@ impl ChangeFeedProcessorConfig {
         }
     }
 
+    /// Sets the initial start position used when a lease has no saved continuation.
+    pub fn with_start_from(mut self, start_from: ChangeFeedStartFrom) -> Self {
+        self.start_from = start_from;
+        self
+    }
+
+    /// Sets the checkpointing cadence policy.
+    pub fn with_checkpoint_policy(mut self, checkpoint_policy: ChangeFeedCheckpointPolicy) -> Self {
+        self.checkpoint_policy = checkpoint_policy;
+        self
+    }
+
+    /// Sets the page-size hint sent via `x-ms-max-item-count`.
+    pub fn with_max_item_count(mut self, max_item_count: MaxItemCountHint) -> Self {
+        self.max_item_count = max_item_count;
+        self
+    }
+
+    /// Sets the monotonic delay between empty (`304`) polls of a lease.
+    pub fn with_feed_poll_delay(mut self, feed_poll_delay: Duration) -> Self {
+        self.feed_poll_delay = feed_poll_delay;
+        self
+    }
+
+    /// Sets the monotonic lease heartbeat renewal interval (`>= 1s`).
+    pub fn with_lease_renew_interval(mut self, lease_renew_interval: Duration) -> Self {
+        self.lease_renew_interval = lease_renew_interval;
+        self
+    }
+
+    /// Sets the monotonic lease expiration interval (`>= 2 * lease_renew_interval`).
+    pub fn with_lease_expiration_interval(mut self, lease_expiration_interval: Duration) -> Self {
+        self.lease_expiration_interval = lease_expiration_interval;
+        self
+    }
+
+    /// Sets whether restart re-verifies full keyspace coverage even if `.info` exists.
+    pub fn with_lease_verification_enabled_on_restart(mut self, enabled: bool) -> Self {
+        self.lease_verification_enabled_on_restart = enabled;
+        self
+    }
+
+    /// Sets the bounded number of concurrent driver poller tasks (`>= 1`).
+    pub fn with_poller_count(mut self, poller_count: usize) -> Self {
+        self.poller_count = poller_count;
+        self
+    }
+
+    /// Sets the drop-oldest notification ring buffer capacity (`>= 1`).
+    pub fn with_notification_capacity(mut self, notification_capacity: usize) -> Self {
+        self.notification_capacity = notification_capacity;
+        self
+    }
+
+    /// Sets the lease store kind surfaced in status snapshots and startup logs.
+    pub fn with_lease_store_kind(mut self, lease_store_kind: LeaseStoreKind) -> Self {
+        self.lease_store_kind = lease_store_kind;
+        self
+    }
+
     /// Validates all configuration invariants locally without performing I/O.
     ///
-    /// Any invalid value fails fast with `400 BadRequest` (`U-CFG-01`, `U-CFG-02`).
+    /// # Errors
+    ///
+    /// Returns `400 BadRequest` when any name, start position, interval,
+    /// poller count, or notification capacity is invalid.
     pub fn validate(&self) -> crate::error::Result<()> {
         validate_workload_name(&self.workload_name)?;
         validate_worker_name(&self.worker_name)?;
@@ -248,7 +315,8 @@ fn validate_monotonic_duration(field: &str, value: Duration) -> crate::error::Re
 // =============================================================================
 
 /// Lifecycle state of a Change Feed Processor instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(SafeDebug, Clone, Copy, PartialEq, Eq)]
+#[safe(true)]
 #[non_exhaustive]
 pub enum ProcessorState {
     /// Processor is stopped and holds no active leases or background tasks.
@@ -262,27 +330,30 @@ pub enum ProcessorState {
 }
 
 /// Current execution phase of a single owned lease.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(SafeDebug, Clone, Copy, PartialEq, Eq)]
+#[safe(true)]
 #[non_exhaustive]
 pub enum LeaseActivity {
-    /// Waiting in `PollQueue` or between polls.
+    /// Waiting between source polls.
     Idle,
     /// Executing a source container change feed read.
     PollingSource,
-    /// Non-empty batch queued in the bounded Ready-Batch channel awaiting host pickup.
+    /// Buffered awaiting callback dispatch.
     BufferedForHost,
     /// Host is deserializing and executing the user callback.
     WaitingOnHostCallback,
     /// Persisting a checkpoint update to the lease store.
     Checkpointing,
-    /// Executing the 3-step split or merge topology recovery protocol.
+    /// Executing partition split or merge recovery.
     RecoveringSplit,
-    /// Executing graceful shutdown flush + release.
+    /// Executing graceful shutdown flush and release.
     Releasing,
 }
 
 /// Compact configuration summary exposed via [`ProcessorStatusSnapshot`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(SafeDebug, Clone, Copy, PartialEq, Eq)]
+#[safe(true)]
+#[non_exhaustive]
 pub struct ProcessorConfigSummary {
     /// Change feed delivery mode.
     pub feed_mode: ChangeFeedProcessorMode,
@@ -300,8 +371,9 @@ pub struct ProcessorConfigSummary {
     pub lease_store_kind: LeaseStoreKind,
 }
 
-/// Bounded in-memory failure summary retained per lease (never retains `Box<dyn Error>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Bounded in-memory failure summary retained per lease.
+#[derive(SafeDebug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LeaseFailureSummary {
     /// Processing phase where the error occurred (e.g., `"heartbeat"`, `"checkpoint"`).
     pub phase: &'static str,
@@ -309,7 +381,7 @@ pub struct LeaseFailureSummary {
     pub status_code: Option<u16>,
     /// Optional Cosmos sub-status code associated with the error.
     pub sub_status: Option<u32>,
-    /// Optional Cosmos `x-ms-activity-id` for Kusto lookup.
+    /// Optional Cosmos `x-ms-activity-id` for service-side log correlation.
     pub activity_id: Option<String>,
     /// Whether the failure is classified as transient.
     pub is_transient: bool,
@@ -383,7 +455,8 @@ impl StoredFailureSummary {
 }
 
 /// Per-lease health snapshot returned inside [`ProcessorStatusSnapshot`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(SafeDebug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LeaseStatusSnapshot {
     /// Canonical lease ID (`<min>-<max>`).
     pub lease_token: String,
@@ -405,8 +478,9 @@ pub struct LeaseStatusSnapshot {
     pub last_error: Option<LeaseFailureSummary>,
 }
 
-/// Non-blocking, zero-I/O worker health snapshot (`processor.status()`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Non-blocking, zero-I/O worker health snapshot.
+#[derive(SafeDebug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ProcessorStatusSnapshot {
     /// Configured workload name.
     pub workload_name: String,
@@ -422,7 +496,7 @@ pub struct ProcessorStatusSnapshot {
     pub owned_lease_count: usize,
     /// Total number of leases observed in the most recent scan.
     pub total_leases_seen: usize,
-    /// Number of non-empty pages currently buffered in the Ready-Batch channel (`0..=K`).
+    /// Number of non-empty pages currently buffered awaiting callback dispatch.
     pub buffered_batches: usize,
     /// Number of notifications dropped due to a full ring buffer.
     pub dropped_notifications: u64,
@@ -721,7 +795,7 @@ impl StatusRegistry {
 // =============================================================================
 
 /// Non-blocking operational notifications emitted by the processor runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(SafeDebug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProcessorNotification {
     /// Worker acquired ownership of a lease.

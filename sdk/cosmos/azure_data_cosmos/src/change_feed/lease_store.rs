@@ -4,7 +4,7 @@
 //! SDK-owned Change Feed Processor lease storage boundary and Cosmos DB backend.
 //!
 //! All public types here are owned by `azure_data_cosmos` and adapted internally
-//! to the driver's `ChangeFeedLeaseStore` trait (Spec 0034 §§3–4).
+//! to the driver's lease store interface. Implements Spec 0034: Change feed processor.
 //!
 //! # Layout
 //!
@@ -32,9 +32,8 @@ use std::{error::Error as StdError, fmt, sync::Arc, time::Duration};
 // 1. Public OCC Outcomes, Records, Context, & Fail-Safe Error
 // =============================================================================
 
-/// Result of an atomic [`ChangeFeedLeaseStore::create`] call.
+/// Result of an atomic [`ChangeFeedLeaseStore::create()`] call.
 #[derive(Clone, SafeDebug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum CreateOutcome {
     /// Record did not exist and was created; carries the new concurrency token.
     Applied(String),
@@ -42,9 +41,9 @@ pub enum CreateOutcome {
     AlreadyExists,
 }
 
-/// Result of an atomic concurrency-checked `replace` or `delete` call.
+/// Result of an atomic concurrency-checked [`ChangeFeedLeaseStore::replace()`]
+/// or [`ChangeFeedLeaseStore::delete()`] call.
 #[derive(Clone, SafeDebug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum ConditionalOutcome<T> {
     /// Precondition matched and the mutation succeeded.
     Applied(T),
@@ -54,8 +53,8 @@ pub enum ConditionalOutcome<T> {
     NotFound,
 }
 
-/// One stored coordination record returned by [`ChangeFeedLeaseStore::read`] or
-/// [`ChangeFeedLeaseStore::list`].
+/// One stored coordination record returned by [`ChangeFeedLeaseStore::read()`] or
+/// [`ChangeFeedLeaseStore::list()`].
 #[derive(Clone, SafeDebug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LeaseStoreRecord {
@@ -72,18 +71,18 @@ impl LeaseStoreRecord {
     pub fn new(
         id: impl Into<String>,
         concurrency_token: impl Into<String>,
-        payload: Vec<u8>,
+        payload: impl Into<Vec<u8>>,
     ) -> Self {
         Self {
             id: id.into(),
             concurrency_token: concurrency_token.into(),
-            payload,
+            payload: payload.into(),
         }
     }
 }
 
-/// One page returned by [`ChangeFeedLeaseStore::list`].
-#[derive(Clone, SafeDebug, PartialEq, Eq)]
+/// One page returned by [`ChangeFeedLeaseStore::list()`].
+#[derive(Clone, Default, SafeDebug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LeaseStoreListPage {
     /// Records returned in this page.
@@ -104,14 +103,22 @@ impl LeaseStoreListPage {
 
 /// Per-call context passed to every [`ChangeFeedLeaseStore`] method.
 ///
-/// Carries the driver's monotonic remaining budget and cooperative cancellation
-/// signal so custom storage implementations can bound I/O cleanly.
+/// Carries the remaining monotonic budget and cooperative cancellation signal
+/// so custom storage implementations can bound I/O cleanly.
 #[derive(Clone, SafeDebug)]
 pub struct LeaseStoreContext {
     inner: DriverLeaseStoreContext,
 }
 
 impl LeaseStoreContext {
+    /// Creates an unbounded, non-cancellable context suitable for standalone
+    /// calls and unit tests.
+    pub fn background() -> Self {
+        Self {
+            inner: DriverLeaseStoreContext::background(),
+        }
+    }
+
     fn from_driver(inner: DriverLeaseStoreContext) -> Self {
         Self { inner }
     }
@@ -132,11 +139,17 @@ impl LeaseStoreContext {
     }
 }
 
+impl Default for LeaseStoreContext {
+    fn default() -> Self {
+        Self::background()
+    }
+}
+
 /// Error returned by a [`ChangeFeedLeaseStore`] implementation.
 ///
 /// Errors are **fail-safe by default**: failed mutations are treated as having
 /// an unknown write outcome unless explicitly marked with
-/// [`Self::with_write_not_applied`].
+/// [`Self::with_write_not_applied()`].
 #[derive(Clone)]
 pub struct LeaseStoreError {
     inner: DriverLeaseStoreError,
@@ -205,7 +218,7 @@ impl fmt::Debug for LeaseStoreError {
             .field("transient", &self.inner.is_transient())
             .field("write_not_applied", &self.inner.is_write_not_applied())
             .field("retry_after", &self.inner.retry_after())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

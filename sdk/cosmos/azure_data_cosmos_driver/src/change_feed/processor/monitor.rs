@@ -5,7 +5,7 @@
 //! ownership/freshness (`leases()`, zero source container HTTP requests) and
 //! estimating per-partition `u64` GLSN lag (`estimate_lag()`).
 //!
-//! Implements Spec 0034 §3 and `E-MON-01`..`E-MON-03` in Spec 0035 §5.4.
+//! Implements Spec 0034: Change feed processor.
 //!
 //! # Layout
 //!
@@ -35,9 +35,9 @@ use crate::{
     },
     timeout::with_timeout,
 };
-use azure_core::http::StatusCode;
+use azure_core::{fmt::SafeDebug, http::StatusCode};
 use futures::stream::{self, StreamExt, TryStreamExt};
-use std::{num::NonZeroU32, sync::Arc};
+use std::{fmt, num::NonZeroU32, sync::Arc};
 use time::OffsetDateTime;
 
 // =============================================================================
@@ -52,7 +52,8 @@ const LAG_ESTIMATION_CONCURRENCY: usize = 8;
 const MAX_EMPTY_200_PAGES: usize = 5;
 
 /// Zero-source-RU per-lease ownership and freshness snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(SafeDebug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DriverLeaseState {
     /// Canonical lease token (`<min>-<max>`).
     pub lease_token: String,
@@ -67,7 +68,8 @@ pub struct DriverLeaseState {
 }
 
 /// Per-partition lag estimate pairing lease state with estimated pending items.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(SafeDebug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DriverPartitionLag {
     /// Ownership and freshness snapshot for this lease.
     pub lease: DriverLeaseState,
@@ -75,8 +77,9 @@ pub struct DriverPartitionLag {
     pub estimated_lag: u64,
 }
 
-/// Whole-workload lag snapshot returned by [`DriverProcessorMonitor::estimate_lag`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Whole-workload lag snapshot returned by [`DriverProcessorMonitor::estimate_lag()`].
+#[derive(SafeDebug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DriverLagEstimate {
     /// Saturating aggregate estimated lag across all partitions.
     pub total_estimated_lag: u64,
@@ -99,6 +102,14 @@ pub struct DriverProcessorMonitor {
     topology: Arc<dyn BootstrapTopologySource>,
     source: Arc<dyn ChangeFeedSource>,
     clock: Clock,
+}
+
+impl fmt::Debug for DriverProcessorMonitor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DriverProcessorMonitor")
+            .field("feed_mode", &self.feed_mode)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DriverProcessorMonitor {

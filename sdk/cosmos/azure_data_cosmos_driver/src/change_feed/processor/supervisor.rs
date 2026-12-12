@@ -7,7 +7,7 @@
 //! acquisition scan scheduling, `K` bounded poller workers, and cooperative
 //! full-join shutdown.
 //!
-//! Implements Spec 0034 §§3, 6, 9 and `U-CLK-02`, `U-ERR-05` in Spec 0035 §3.
+//! Implements Spec 0034: Change feed processor.
 //!
 //! # Layout
 //!
@@ -18,8 +18,8 @@
 use crate::{
     change_feed::processor::{
         bootstrap::{
-            uncovered_sub_ranges, BootstrapConfig, BootstrapTopologySource, BootstrappedWorkload,
-            Bootstrapper,
+            uncovered_sub_ranges, BootstrapConfig, BootstrapFailure, BootstrapTopologySource,
+            BootstrappedWorkload, Bootstrapper,
         },
         config::{
             log_store_failure, ChangeFeedProcessorConfig, NotificationRingBuffer,
@@ -967,8 +967,8 @@ impl Drop for StartFutureCancelGuard {
     }
 }
 
-/// Driver-level runtime coordinating bootstrap, the supervisor actor, `K`
-/// bounded pollers, Ready-Batch delivery, non-blocking status, and notifications.
+/// Driver-level runtime coordinating bootstrap, lease ownership, bounded
+/// polling, batch delivery, non-blocking status snapshots, and notifications.
 pub struct DriverProcessorRuntime {
     config: Arc<ChangeFeedProcessorConfig>,
     monitored_container: ContainerReference,
@@ -979,6 +979,15 @@ pub struct DriverProcessorRuntime {
     status: StatusRegistry,
     notifications: NotificationRingBuffer,
     lifecycle: Arc<Mutex<RuntimeLifecycle>>,
+}
+
+impl std::fmt::Debug for DriverProcessorRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DriverProcessorRuntime")
+            .field("config", &self.config.summary())
+            .field("state", &self.status.snapshot().state)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DriverProcessorRuntime {
@@ -1057,12 +1066,18 @@ impl DriverProcessorRuntime {
         self.notifications.drain()
     }
 
-    /// Starts the processor (validating store, bootstrapping workload leases,
-    /// spawning `SupervisorActor` and `K` bounded pollers).
+    /// Starts the processor by validating the lease store, bootstrapping
+    /// workload leases if needed, and launching background polling tasks.
     ///
-    /// - `Running` → no-op `Ok(())`
-    /// - `Starting` or `Stopping` → `500 InternalServerError` (`U-ERR-05`)
-    /// - Failure settles back to `Stopped` **before** returning `Err` (`U-ERR-05`)
+    /// Calling `start()` while already running is a no-op returning `Ok(())`.
+    /// On failure, the runtime settles back to [`ProcessorState::Stopped`]
+    /// before returning `Err` so an immediate retry can succeed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `500 InternalServerError` if a `start()` or `stop()` transition
+    /// is already in progress, `408 RequestTimeout` if cancelled by `stop()`,
+    /// or the underlying lease store or service error if bootstrap fails.
     pub async fn start(&self) -> crate::error::Result<()> {
         let (start_cancel, result_rx) = {
             let mut guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
@@ -1125,7 +1140,9 @@ impl DriverProcessorRuntime {
                                 .lease_verification_enabled_on_restart,
                         };
 
-                        let boot_res = bootstrapper.bootstrap(&boot_cfg, Some(&cancel_sig)).await;
+                        let boot_res = bootstrapper
+                            .bootstrap_with_outcome(&boot_cfg, Some(&cancel_sig))
+                            .await;
 
                         match boot_res {
                             Ok(bootstrapped) if !cancel_sig.is_cancelled() => {
@@ -1201,9 +1218,24 @@ impl DriverProcessorRuntime {
                                     .with_message("change feed processor startup cancelled")
                                     .build()));
                             }
-                            Err(err) => {
+                            Err(BootstrapFailure::CancelledCleanly(err)) => {
+                                // Clean cooperative cancellation (`.lock` released or never
+                                // acquired): `stop().await` succeeds cleanly (`done_tx: Ok(())`)
+                                // while `start().await` receives `Err(408 RequestTimeout)`.
+                                {
+                                    let mut lc =
+                                        lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                                    if matches!(*lc, RuntimeLifecycle::Starting { .. }) {
+                                        *lc = RuntimeLifecycle::Stopped;
+                                        status.set_state(ProcessorState::Stopped);
+                                    }
+                                }
+                                let _ = done_tx.send(Ok(()));
+                                let _ = result_tx.send(Err(err));
+                            }
+                            Err(BootstrapFailure::Failed(err)) => {
                                 let shared_err = SharedStopError::from_cosmos_error(&err);
-                                // Settle to `Stopped` BEFORE sending Err to `start().await` (U-ERR-05).
+                                // Settle to `Stopped` BEFORE sending Err to `start().await`.
                                 {
                                     let mut lc =
                                         lifecycle.lock().unwrap_or_else(|e| e.into_inner());
@@ -1240,6 +1272,11 @@ impl DriverProcessorRuntime {
 
     /// Gracefully stops the processor, sharing one completion future across
     /// concurrent or repeated `stop()` calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if dirty Deferred progress could not be flushed or
+    /// bootstrap lock cleanup failed during shutdown.
     pub async fn stop(&self) -> crate::error::Result<()> {
         let shared_done = {
             let mut guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
@@ -1262,6 +1299,7 @@ impl DriverProcessorRuntime {
                     let lifecycle = Arc::clone(&self.lifecycle);
                     let status = self.status.clone();
                     let (stop_tx, stop_rx) = oneshot::channel::<Result<(), SharedStopError>>();
+                    let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
                     drop(
                         azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
@@ -1274,7 +1312,8 @@ impl DriverProcessorRuntime {
                                     status.set_state(ProcessorState::Stopped);
                                 }
                                 let _ = stop_tx.send(res);
-                            },
+                            }
+                            .with_subscriber(dispatch),
                         )),
                     );
 
@@ -1579,7 +1618,10 @@ mod tests {
         next_etag: AtomicUsize,
         fail_validate: AtomicBool,
         validate_gate: Arc<async_lock::RwLock<()>>,
+        list_gate: Arc<async_lock::RwLock<()>>,
+        list_entered: AtomicBool,
         fail_replace_id: Mutex<Option<String>>,
+        fail_delete_id: Mutex<Option<String>>,
     }
 
     impl InMemStore {
@@ -1589,7 +1631,10 @@ mod tests {
                 next_etag: AtomicUsize::new(1),
                 fail_validate: AtomicBool::new(false),
                 validate_gate: Arc::new(async_lock::RwLock::new(())),
+                list_gate: Arc::new(async_lock::RwLock::new(())),
+                list_entered: AtomicBool::new(false),
                 fail_replace_id: Mutex::new(None),
+                fail_delete_id: Mutex::new(None),
             }
         }
 
@@ -1671,6 +1716,8 @@ mod tests {
             _continuation: Option<&str>,
             _limit: Option<u32>,
         ) -> Result<LeaseStoreListPage, LeaseStoreError> {
+            self.list_entered.store(true, Ordering::SeqCst);
+            let _gate = self.list_gate.read().await;
             let guard = self.records.lock().unwrap();
             let mut records: Vec<_> = guard
                 .iter()
@@ -1740,6 +1787,12 @@ mod tests {
             record_id: &str,
             expected_concurrency_token: &str,
         ) -> Result<ConditionalOutcome<()>, LeaseStoreError> {
+            if self.fail_delete_id.lock().unwrap().as_deref() == Some(record_id) {
+                return Err(LeaseStoreError::permanent(io::Error::other(
+                    "scripted delete failure",
+                ))
+                .with_write_not_applied());
+            }
             let mut guard = self.records.lock().unwrap();
             let key = (workload_key.to_owned(), record_id.to_owned());
             let Some((_, stored_etag)) = guard.get(&key) else {
@@ -2106,5 +2159,122 @@ mod tests {
             .expect("start after dropped start succeeds");
         assert!(runtime.is_started());
         drop(runtime);
+    }
+
+    /// Invoking `stop()` mid-bootstrap cancels startup cleanly: `.lock` is
+    /// deleted, `stop().await` returns `Ok(())`, `start().await` returns
+    /// `Err(408 RequestTimeout)`, and a real `.lock` cleanup failure still
+    /// propagates to `stop().await`.
+    #[tokio::test]
+    async fn stop_during_starting_returns_ok_on_clean_cancel_and_propagates_cleanup_error() {
+        use crate::change_feed::processor::records::LOCK_RECORD_ID;
+
+        // 1. Clean cancel while holding `.lock` in Step 4c `list()`.
+        let clock = Clock::new_test();
+        let cfg = ChangeFeedProcessorConfig::new(
+            "orders",
+            "worker-1",
+            ChangeFeedProcessorMode::LatestVersion,
+        );
+        let store = Arc::new(InMemStore::new());
+        let list_guard = store.list_gate.write().await;
+
+        let runtime = Arc::new(
+            DriverProcessorRuntime::new(
+                cfg.clone(),
+                test_container(),
+                store.clone(),
+                Arc::new(StaticTopology {
+                    ranges: vec![range("", "FF")],
+                }),
+                Arc::new(EmptySource),
+                clock.clone(),
+            )
+            .unwrap(),
+        );
+
+        let rt_start = Arc::clone(&runtime);
+        let start_handle = tokio::spawn(async move { rt_start.start().await });
+        for _ in 0..80 {
+            if store.list_entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(store.list_entered.load(Ordering::SeqCst));
+        assert_eq!(runtime.status().state, ProcessorState::Starting);
+
+        let workload_key = test_identity().workload_key();
+        assert!(
+            store
+                .records
+                .lock()
+                .unwrap()
+                .contains_key(&(workload_key.clone(), LOCK_RECORD_ID.to_owned())),
+            "bootstrap must hold .lock before Step 4c list"
+        );
+
+        // Call stop() mid-bootstrap and release the list gate.
+        let rt_stop = Arc::clone(&runtime);
+        let stop_handle = tokio::spawn(async move { rt_stop.stop().await });
+        for _ in 0..30 {
+            if runtime.status().state == ProcessorState::Stopping {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(list_guard);
+
+        let stop_res = stop_handle.await.unwrap();
+        assert!(
+            stop_res.is_ok(),
+            "clean cancel during Starting must return Ok(()) from stop(), got {stop_res:?}"
+        );
+        let start_err = start_handle
+            .await
+            .unwrap()
+            .expect_err("cancelled start() must return Err(408)");
+        assert_eq!(start_err.status().status_code(), StatusCode::RequestTimeout);
+        assert_eq!(runtime.status().state, ProcessorState::Stopped);
+        assert!(
+            !store
+                .records
+                .lock()
+                .unwrap()
+                .contains_key(&(workload_key.clone(), LOCK_RECORD_ID.to_owned())),
+            "bootstrap .lock must be cleanly released on stop()"
+        );
+
+        // 2. Real `.lock` cleanup failure during mid-bootstrap stop() MUST propagate Err.
+        store.list_entered.store(false, Ordering::SeqCst);
+        *store.fail_delete_id.lock().unwrap() = Some(LOCK_RECORD_ID.to_owned());
+        let list_guard = store.list_gate.write().await;
+
+        let rt_start2 = Arc::clone(&runtime);
+        let start_handle2 = tokio::spawn(async move { rt_start2.start().await });
+        for _ in 0..80 {
+            if store.list_entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(store.list_entered.load(Ordering::SeqCst));
+
+        let rt_stop2 = Arc::clone(&runtime);
+        let stop_handle2 = tokio::spawn(async move { rt_stop2.stop().await });
+        for _ in 0..30 {
+            if runtime.status().state == ProcessorState::Stopping {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(list_guard);
+
+        assert!(
+            stop_handle2.await.unwrap().is_err(),
+            "real .lock cleanup failure must propagate Err from stop()"
+        );
+        assert!(start_handle2.await.unwrap().is_err());
+        assert_eq!(runtime.status().state, ProcessorState::Stopped);
     }
 }
