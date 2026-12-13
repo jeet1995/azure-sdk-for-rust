@@ -455,7 +455,7 @@ impl SupervisorActor {
                 }) {
                     self.last_max_cap_warn_at = Some(now);
                     tracing::warn!(
-                        target: "cfp",
+                        target: "azure_data_cosmos::change_feed",
                         event = "cfp.leases_unowned_due_to_max_cap",
                         workload_name = %self.ctx.config.workload_name,
                         worker_name = %self.ctx.config.worker_name,
@@ -572,7 +572,7 @@ impl SupervisorActor {
         self.last_duplicate_warn_at = Some(now);
         let peer_id = peer_instance_id.unwrap_or("<legacy>");
         tracing::error!(
-            target: "cfp",
+            target: "azure_data_cosmos::change_feed",
             event = "cfp.duplicate_worker_name_detected",
             workload_name = %self.ctx.config.workload_name,
             worker_name = %self.ctx.config.worker_name,
@@ -778,7 +778,7 @@ impl SupervisorActor {
             Ok(ConditionalOutcome::Applied(()) | ConditionalOutcome::NotFound) => {
                 self.observed_tokens.remove(&parent.id);
                 tracing::info!(
-                    target: "cfp",
+                    target: "azure_data_cosmos::change_feed",
                     event = "cfp.split_completed",
                     workload_name = %self.ctx.config.workload_name,
                     worker_name = %self.ctx.config.worker_name,
@@ -951,7 +951,7 @@ impl SupervisorActor {
                 self.spawn_lease_actor(lease, new_token, pre_rpc_anchor, steal_info.is_none());
                 if let Some(steal) = steal_info {
                     tracing::info!(
-                        target: "cfp",
+                        target: "azure_data_cosmos::change_feed",
                         event = "cfp.lease_stolen",
                         workload_name = %self.ctx.config.workload_name,
                         worker_name = %self.ctx.config.worker_name,
@@ -1045,10 +1045,10 @@ impl SupervisorActor {
 
         drop(
             azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                async move {
+                tracing::Instrument::in_current_span(async move {
                     let exit = actor.run(cmd_rx, exit_tx).await;
                     let _ = join_tx.send(exit);
-                }
+                })
                 .with_subscriber(dispatch),
             )),
         );
@@ -1074,7 +1074,7 @@ impl SupervisorActor {
         }
 
         tracing::info!(
-            target: "cfp",
+            target: "azure_data_cosmos::change_feed",
             event = "cfp.lease_acquired",
             workload_name = %self.ctx.config.workload_name,
             worker_name = %self.ctx.config.worker_name,
@@ -1208,7 +1208,7 @@ impl SupervisorActor {
         self.ctx.notifications.close();
 
         tracing::info!(
-            target: "cfp",
+            target: "azure_data_cosmos::change_feed",
             event = "cfp.run_stopped",
             workload_name = %self.ctx.config.workload_name,
             worker_name = %self.ctx.config.worker_name,
@@ -1517,7 +1517,7 @@ impl DriverProcessorRuntime {
 
             drop(
                 azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                    async move {
+                    tracing::Instrument::in_current_span(async move {
                         let bootstrapper = Bootstrapper::new(
                             Arc::clone(&store),
                             Arc::clone(&topology),
@@ -1641,7 +1641,7 @@ impl DriverProcessorRuntime {
                                 let _ = result_tx.send(Err(err));
                             }
                         }
-                    }
+                    })
                     .with_subscriber(dispatch),
                 )),
             );
@@ -1682,7 +1682,7 @@ impl DriverProcessorRuntime {
                 }
                 RuntimeLifecycle::Starting { cancel, done } => {
                     tracing::info!(
-                        target: "cfp",
+                        target: "azure_data_cosmos::change_feed",
                         event = "cfp.stop_requested",
                         workload_name = %self.config.workload_name,
                         worker_name = %self.config.worker_name,
@@ -1697,7 +1697,7 @@ impl DriverProcessorRuntime {
 
                     drop(
                         azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                            async move {
+                            tracing::Instrument::in_current_span(async move {
                                 let res = done.await;
                                 {
                                     let mut lc =
@@ -1707,7 +1707,7 @@ impl DriverProcessorRuntime {
                                 }
                                 notifications.close();
                                 let _ = stop_tx.send(res);
-                            }
+                            })
                             .with_subscriber(dispatch),
                         )),
                     );
@@ -1724,7 +1724,7 @@ impl DriverProcessorRuntime {
                 }
                 RuntimeLifecycle::Running(running) => {
                     tracing::info!(
-                        target: "cfp",
+                        target: "azure_data_cosmos::change_feed",
                         event = "cfp.stop_requested",
                         workload_name = %self.config.workload_name,
                         worker_name = %self.config.worker_name,
@@ -1738,7 +1738,7 @@ impl DriverProcessorRuntime {
 
                     drop(
                         azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                            async move {
+                            tracing::Instrument::in_current_span(async move {
                                 let res = execute_running_shutdown(running)
                                     .await
                                     .map_err(|e| SharedStopError::from_cosmos_error(&e));
@@ -1750,7 +1750,7 @@ impl DriverProcessorRuntime {
                                 }
                                 notifications.close();
                                 let _ = stop_tx.send(res);
-                            }
+                            })
                             .with_subscriber(dispatch),
                         )),
                     );
@@ -1835,7 +1835,7 @@ fn spawn_running_runtime(
     status.set_container_rid(Some(container.rid().to_owned()));
 
     tracing::info!(
-        target: "cfp",
+        target: "azure_data_cosmos::change_feed",
         event = "cfp.run_started",
         workload_name = %config.workload_name,
         worker_name = %config.worker_name,
@@ -1879,10 +1879,10 @@ fn spawn_running_runtime(
         let poller_dispatch = dispatch.clone();
         drop(
             azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                async move {
+                tracing::Instrument::in_current_span(async move {
                     run_poller_worker(ctx).await;
                     let _ = tx.send(());
-                }
+                })
                 .with_subscriber(poller_dispatch),
             )),
         );
@@ -1910,10 +1910,10 @@ fn spawn_running_runtime(
 
     drop(
         azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-            async move {
+            tracing::Instrument::in_current_span(async move {
                 supervisor.run(supervisor_rx).await;
                 let _ = supervisor_join_tx.send(());
-            }
+            })
             .with_subscriber(dispatch),
         )),
     );

@@ -122,7 +122,7 @@ where
         let err = match result {
             Ok(value) => {
                 tracing::debug!(
-                    target: "cfp",
+                    target: "azure_data_cosmos::change_feed",
                     event = "cfp.lease_store_op",
                     operation,
                     attempt,
@@ -147,7 +147,7 @@ where
                 "error_unknown"
             };
             tracing::debug!(
-                target: "cfp",
+                target: "azure_data_cosmos::change_feed",
                 event = "cfp.lease_store_op",
                 operation,
                 attempt,
@@ -175,7 +175,7 @@ where
         let wait = err.retry_after().unwrap_or(default_delay).min(remaining);
 
         tracing::debug!(
-            target: "cfp",
+            target: "azure_data_cosmos::change_feed",
             event = "cfp.retry_scheduled",
             operation,
             attempt,
@@ -250,7 +250,7 @@ where
 fn store_panic_error(operation: &str, payload: Box<dyn Any + Send>) -> LeaseStoreError {
     let detail = panic_payload_message(payload);
     tracing::error!(
-        target: "cfp",
+        target: "azure_data_cosmos::change_feed",
         event = "cfp.store_panic",
         operation,
         panic = %detail,
@@ -325,7 +325,7 @@ where
         };
 
         tracing::debug!(
-            target: "cfp",
+            target: "azure_data_cosmos::change_feed",
             event = "cfp.retry_scheduled",
             operation = "source_read",
             attempt,

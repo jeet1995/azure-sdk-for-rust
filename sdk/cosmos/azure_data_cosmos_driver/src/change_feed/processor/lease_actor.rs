@@ -349,7 +349,7 @@ impl LeaseActor {
         self.ctx.poll_queue.remove(&self.doc.id);
         self.ctx.status.remove_lease(&self.doc.id);
         tracing::warn!(
-            target: "cfp",
+            target: "azure_data_cosmos::change_feed",
             event = "cfp.lease_lost",
             workload_name = %self.ctx.config.workload_name,
             worker_name = %self.ctx.config.worker_name,
@@ -557,7 +557,7 @@ impl LeaseActor {
                 }
             }
             tracing::trace!(
-                target: "cfp",
+                target: "azure_data_cosmos::change_feed",
                 event = "cfp.checkpoint_skipped",
                 lease_token = %self.doc.id,
                 reason = "empty_unchanged",
@@ -626,7 +626,7 @@ impl LeaseActor {
 
                 if !first_checkpoint && !interval_elapsed {
                     tracing::trace!(
-                        target: "cfp",
+                        target: "azure_data_cosmos::change_feed",
                         event = "cfp.checkpoint_skipped",
                         lease_token = %self.doc.id,
                         reason = "deferred_window_open",
@@ -793,7 +793,7 @@ impl LeaseActor {
                         .status
                         .set_lease_activity(&self.doc.id, LeaseActivity::RecoveringSplit);
                     tracing::info!(
-                        target: "cfp",
+                        target: "azure_data_cosmos::change_feed",
                         event = "cfp.pre_split_fenced",
                         workload_name = %self.ctx.config.workload_name,
                         worker_name = %self.ctx.config.worker_name,
@@ -948,7 +948,7 @@ impl LeaseActor {
                 self.ctx.poll_queue.remove(&self.doc.id);
                 self.ctx.status.remove_lease(&self.doc.id);
                 tracing::info!(
-                    target: "cfp",
+                    target: "azure_data_cosmos::change_feed",
                     event = "cfp.split_completed",
                     workload_name = %self.ctx.config.workload_name,
                     worker_name = %self.ctx.config.worker_name,
@@ -1322,7 +1322,7 @@ impl LeaseActor {
                 }
                 self.ctx.status.remove_lease(&self.doc.id);
                 tracing::info!(
-                    target: "cfp",
+                    target: "azure_data_cosmos::change_feed",
                     event = "cfp.lease_released",
                     workload_name = %self.ctx.config.workload_name,
                     worker_name = %self.ctx.config.worker_name,
