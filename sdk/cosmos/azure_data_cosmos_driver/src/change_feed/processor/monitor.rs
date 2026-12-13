@@ -451,7 +451,7 @@ fn warn_on_coverage_anomalies(workload_name: &str, container_rid: &str, leases: 
     let ranges: Vec<_> = leases.iter().map(|l| l.feed_range.clone()).collect();
     if !union_covers_full_keyspace(&ranges) {
         tracing::warn!(
-            target: "cfp",
+            target: "azure_data_cosmos::change_feed",
             event = "cfp.monitor_coverage_anomaly",
             workload_name,
             container_rid,
@@ -475,7 +475,7 @@ fn warn_on_coverage_anomalies(workload_name: &str, container_rid: &str, leases: 
     for pair in sorted.windows(2) {
         if pair[0].feed_range.overlaps(&pair[1].feed_range) {
             tracing::warn!(
-                target: "cfp",
+                target: "azure_data_cosmos::change_feed",
                 event = "cfp.monitor_coverage_anomaly",
                 workload_name,
                 container_rid,

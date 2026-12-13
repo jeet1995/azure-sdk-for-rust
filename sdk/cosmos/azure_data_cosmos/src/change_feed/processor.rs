@@ -435,11 +435,11 @@ where
 
             drop(
                 azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                    async move {
+                    tracing::Instrument::in_current_span(async move {
                         run_host_loop(runtime, handler, workload_name, worker_name, cancel_rx)
                             .await;
                         let _ = join_tx.send(());
-                    }
+                    })
                     .with_subscriber(dispatch.clone()),
                 )),
             );
@@ -455,7 +455,7 @@ where
 
                     drop(
                         azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                            async move {
+                            tracing::Instrument::in_current_span(async move {
                                 run_notification_loop(
                                     notification_runtime,
                                     handlers,
@@ -465,7 +465,7 @@ where
                                 )
                                 .await;
                                 let _ = notification_done_tx.send(());
-                            }
+                            })
                             .with_subscriber(dispatch),
                         )),
                     );
@@ -539,7 +539,7 @@ where
                 // loops, and clears `stopping` without touching any newer generation.
                 drop(
                     azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                        async move {
+                        tracing::Instrument::in_current_span(async move {
                             let stop_result = runtime
                                 .stop()
                                 .await
@@ -562,7 +562,7 @@ where
                                 }
                             }
                             let _ = done_tx.send(stop_result);
-                        }
+                        })
                         .with_subscriber(dispatch),
                     )),
                 );
@@ -666,7 +666,7 @@ async fn run_host_loop<T>(
                     err.column()
                 );
                 tracing::warn!(
-                    target: "cfp",
+                    target: "azure_data_cosmos::change_feed",
                     event = "cfp.failure",
                     workload_name = %workload_name,
                     worker_name = %worker_name,
@@ -700,7 +700,7 @@ async fn run_host_loop<T>(
                 let detail = sanitize_single_line(&panic_payload_message(payload));
                 let backtrace = Backtrace::capture();
                 tracing::error!(
-                    target: "cfp",
+                    target: "azure_data_cosmos::change_feed",
                     event = "cfp.failure",
                     workload_name = %workload_name,
                     worker_name = %worker_name,
@@ -761,7 +761,7 @@ async fn run_host_loop<T>(
                 let is_transient = status.is_transient();
                 let chain = format_error_chain(&err);
                 tracing::warn!(
-                    target: "cfp",
+                    target: "azure_data_cosmos::change_feed",
                     event = "cfp.failure",
                     workload_name = %workload_name,
                     worker_name = %worker_name,
@@ -789,7 +789,7 @@ async fn run_host_loop<T>(
                 let detail = sanitize_single_line(&panic_payload_message(payload));
                 let backtrace = Backtrace::capture();
                 tracing::error!(
-                    target: "cfp",
+                    target: "azure_data_cosmos::change_feed",
                     event = "cfp.failure",
                     workload_name = %workload_name,
                     worker_name = %worker_name,
@@ -891,7 +891,7 @@ async fn run_notification_loop(
                         let detail = sanitize_single_line(&panic_payload_message(payload));
                         let backtrace = Backtrace::capture();
                         tracing::error!(
-                            target: "cfp",
+                            target: "azure_data_cosmos::change_feed",
                             event = "cfp.failure",
                             workload_name = %workload_name,
                             worker_name = %worker_name,
@@ -912,7 +912,7 @@ async fn run_notification_loop(
                         let detail = sanitize_single_line(&panic_payload_message(payload));
                         let backtrace = Backtrace::capture();
                         tracing::error!(
-                            target: "cfp",
+                            target: "azure_data_cosmos::change_feed",
                             event = "cfp.failure",
                             workload_name = %workload_name,
                             worker_name = %worker_name,
@@ -951,7 +951,7 @@ async fn run_notification_loop(
                         let detail = sanitize_single_line(&panic_payload_message(payload));
                         let backtrace = Backtrace::capture();
                         tracing::error!(
-                            target: "cfp",
+                            target: "azure_data_cosmos::change_feed",
                             event = "cfp.failure",
                             workload_name = %workload_name,
                             worker_name = %worker_name,

@@ -148,7 +148,7 @@ impl PollQueue {
         if guard.leases.remove(lease_id).is_some() {
             guard.in_ready_set.remove(lease_id);
             tracing::trace!(
-                target: "cfp",
+                target: "azure_data_cosmos::change_feed",
                 event = "cfp.poll_queue_event",
                 lease_token = lease_id,
                 action = "removed",
@@ -205,7 +205,7 @@ impl PollQueue {
         }
 
         tracing::trace!(
-            target: "cfp",
+            target: "azure_data_cosmos::change_feed",
             event = "cfp.poll_queue_event",
             lease_token = lease_id,
             delay_ms = delay.as_millis() as u64,
@@ -488,7 +488,7 @@ impl BatchAckHandle {
         };
 
         tracing::debug!(
-            target: "cfp",
+            target: "azure_data_cosmos::change_feed",
             event = "cfp.batch_completed",
             lease_token = %self.lease_id,
             items = self.item_count,
@@ -567,7 +567,7 @@ impl BatchAckHandle {
     pub fn abandon(mut self, reason: &str) {
         self.completed = true;
         tracing::debug!(
-            target: "cfp",
+            target: "azure_data_cosmos::change_feed",
             event = "cfp.batch_abandoned",
             lease_token = %self.lease_id,
             items = self.item_count,
@@ -684,7 +684,7 @@ pub(crate) async fn run_poller_worker(ctx: PollerContext) {
                     let advanced = next_cont != lease.continuation;
 
                     tracing::trace!(
-                        target: "cfp",
+                        target: "azure_data_cosmos::change_feed",
                         event = "cfp.poll_empty",
                         lease_token = %lease.lease_id,
                         status = u16::from(page.status),

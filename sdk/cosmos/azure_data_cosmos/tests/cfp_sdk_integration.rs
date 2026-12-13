@@ -475,6 +475,8 @@ async fn e_wire_05_and_e_mon_01_02_monitor_and_dual_client_diagnostics() {
 #[derive(Clone, Debug)]
 struct CapturedEvent {
     level: Level,
+    target: String,
+    spans: Vec<String>,
     fields: BTreeMap<String, String>,
 }
 
@@ -521,15 +523,24 @@ impl Visit for FieldCollector {
     }
 }
 
-impl<S: Subscriber> Layer<S> for CfpLogCapture {
-    fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
-        if event.metadata().target() != "cfp" {
+impl<S> Layer<S> for CfpLogCapture
+where
+    S: Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fn on_event(&self, event: &Event<'_>, ctx: LayerContext<'_, S>) {
+        if event.metadata().target() != "azure_data_cosmos::change_feed" {
             return;
         }
         let mut collector = FieldCollector::default();
         event.record(&mut collector);
+        let spans = ctx
+            .event_scope(event)
+            .map(|scope| scope.map(|span| span.name().to_owned()).collect())
+            .unwrap_or_default();
         self.events.lock().unwrap().push(CapturedEvent {
             level: *event.metadata().level(),
+            target: event.metadata().target().to_owned(),
+            spans,
             fields: collector.fields,
         });
     }
@@ -629,95 +640,120 @@ async fn e_obs_01_lifecycle_hooks_handler_replay_and_structured_logs() {
     .build()
     .unwrap();
 
-    processor.start().await.expect("start succeeds");
-    assert!(processor.is_started());
+    let caller_span = tracing::info_span!("cfp_caller_span");
+    tracing::Instrument::instrument(
+        async {
+            processor.start().await.expect("start succeeds");
+            assert!(processor.is_started());
 
-    // Wait until attempt 2 blocks inside the callback.
-    tokio::time::timeout(Duration::from_secs(10), callback_entered.notified())
-        .await
-        .expect("callback reached attempt 2 after error + panic replays");
+            // Wait until attempt 2 blocks inside the callback.
+            tokio::time::timeout(Duration::from_secs(10), callback_entered.notified())
+                .await
+                .expect("callback reached attempt 2 after error + panic replays");
 
-    // Hop 1: non-blocking ChangeFeedProcessorMonitor stays responsive while callback is stuck.
-    let monitor = ChangeFeedProcessorMonitor::new(
-        harness.monitored.clone(),
-        LeaseStoreOptions::cosmos_db(harness.leases.clone()),
-        "obs-wl",
-        ChangeFeedMode::LatestVersion,
+            // Hop 1: non-blocking ChangeFeedProcessorMonitor stays responsive while callback is stuck.
+            let monitor = ChangeFeedProcessorMonitor::new(
+                harness.monitored.clone(),
+                LeaseStoreOptions::cosmos_db(harness.leases.clone()),
+                "obs-wl",
+                ChangeFeedMode::LatestVersion,
+            )
+            .unwrap();
+            let monitor_leases = monitor.leases().await.expect("monitor leases succeeds");
+            assert_eq!(monitor_leases.len(), 4);
+            assert!(monitor_leases
+                .iter()
+                .all(|l| l.owner() == Some("worker-obs-1") && l.last_heartbeat_at().is_some()));
+
+            // Lifecycle hooks already observed acquisition (despite first hook panicking) and both handler errors.
+            assert!(
+                wait_until(Duration::from_secs(10), || {
+                    acquired.lock().unwrap().len() == 4 && hook_errors.lock().unwrap().len() >= 2
+                })
+                .await,
+                "expected 4 acquired leases and >= 2 error hook invocations; acquired={:?}, errors={:?}",
+                *acquired.lock().unwrap(),
+                *hook_errors.lock().unwrap()
+            );
+            assert!(acquire_panicked.load(Ordering::SeqCst));
+            assert!(error_panicked.load(Ordering::SeqCst));
+            {
+                let errs = hook_errors.lock().unwrap();
+                assert!(
+                    errs.iter().any(|(lt, code, msg)| {
+                        lt.is_some()
+                            && *code == StatusCode::InternalServerError
+                            && msg.contains("simulated handler error")
+                    }),
+                    "expected handler error in error_handler: {errs:?}"
+                );
+                assert!(
+                    errs.iter().any(|(lt, code, msg)| {
+                        lt.is_some()
+                            && *code == StatusCode::InternalServerError
+                            && msg.contains("simulated handler panic")
+                    }),
+                    "expected handler panic in error_handler: {errs:?}"
+                );
+            }
+
+            // Release callback -> batch completes and checkpoints cleanly!
+            callback_release.notify_one();
+            assert!(
+                wait_until(Duration::from_secs(10), || {
+                    delivered.load(Ordering::SeqCst) >= 1
+                })
+                .await,
+                "replayed batch should complete"
+            );
+
+            processor.stop().await.expect("clean stop");
+            assert!(!processor.is_started());
+        },
+        caller_span,
     )
-    .unwrap();
-    let monitor_leases = monitor.leases().await.expect("monitor leases succeeds");
-    assert_eq!(monitor_leases.len(), 4);
-    assert!(monitor_leases
-        .iter()
-        .all(|l| l.owner() == Some("worker-obs-1") && l.last_heartbeat_at().is_some()));
-
-    // Lifecycle hooks already observed acquisition (despite first hook panicking) and both handler errors.
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            acquired.lock().unwrap().len() == 4 && hook_errors.lock().unwrap().len() >= 2
-        })
-        .await,
-        "expected 4 acquired leases and >= 2 error hook invocations; acquired={:?}, errors={:?}",
-        *acquired.lock().unwrap(),
-        *hook_errors.lock().unwrap()
-    );
-    assert!(acquire_panicked.load(Ordering::SeqCst));
-    assert!(error_panicked.load(Ordering::SeqCst));
-    {
-        let errs = hook_errors.lock().unwrap();
-        assert!(
-            errs.iter().any(|(lt, code, msg)| {
-                lt.is_some()
-                    && *code == StatusCode::InternalServerError
-                    && msg.contains("simulated handler error")
-            }),
-            "expected handler error in error_handler: {errs:?}"
-        );
-        assert!(
-            errs.iter().any(|(lt, code, msg)| {
-                lt.is_some()
-                    && *code == StatusCode::InternalServerError
-                    && msg.contains("simulated handler panic")
-            }),
-            "expected handler panic in error_handler: {errs:?}"
-        );
-    }
-
-    // Release callback -> batch completes and checkpoints cleanly!
-    callback_release.notify_one();
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            delivered.load(Ordering::SeqCst) >= 1
-        })
-        .await,
-        "replayed batch should complete"
-    );
-
-    processor.stop().await.expect("clean stop");
-    assert!(!processor.is_started());
+    .await;
 
     // After stop() returns, every acquired lease must have triggered lease_released_handler.
     assert_eq!(*released.lock().unwrap(), *acquired.lock().unwrap());
 
-    // Verify structured `cfp.*` log contract!
+    // Verify structured `cfp.*` log contract, target, and caller span propagation!
     let events = capture.events();
     let for_obs = |ev: &CapturedEvent, name: &str| {
-        ev.fields.get("event").map(String::as_str) == Some(name)
+        ev.target == "azure_data_cosmos::change_feed"
+            && ev.fields.get("event").map(String::as_str) == Some(name)
             && ev.fields.get("workload_name").map(String::as_str) == Some("obs-wl")
     };
+    let in_caller_span = |ev: &CapturedEvent| ev.spans.iter().any(|s| s == "cfp_caller_span");
     assert!(
-        events.iter().any(|e| for_obs(e, "cfp.run_started")),
-        "expected cfp.run_started for obs-wl"
+        events
+            .iter()
+            .any(|e| for_obs(e, "cfp.run_started") && in_caller_span(e)),
+        "expected cfp.run_started for obs-wl inside cfp_caller_span"
     );
-    assert!(events.iter().any(|e| for_obs(e, "cfp.lease_acquired")));
-    assert!(events
-        .iter()
-        .any(|e| e.fields.get("event").map(String::as_str) == Some("cfp.lease_store_op")));
+    assert!(
+        events
+            .iter()
+            .any(|e| for_obs(e, "cfp.lease_acquired") && in_caller_span(e)),
+        "expected cfp.lease_acquired for obs-wl inside cfp_caller_span"
+    );
     assert!(events.iter().any(|e| {
-        e.fields.get("event").map(String::as_str) == Some("cfp.batch_completed")
-            && e.fields.contains_key("callback_duration_ms")
+        e.target == "azure_data_cosmos::change_feed"
+            && e.fields.get("event").map(String::as_str) == Some("cfp.lease_store_op")
+            && in_caller_span(e)
     }));
-    assert!(events.iter().any(|e| for_obs(e, "cfp.run_stopped")));
+    assert!(events.iter().any(|e| {
+        e.target == "azure_data_cosmos::change_feed"
+            && e.fields.get("event").map(String::as_str) == Some("cfp.batch_completed")
+            && e.fields.contains_key("callback_duration_ms")
+            && in_caller_span(e)
+    }));
+    assert!(
+        events
+            .iter()
+            .any(|e| for_obs(e, "cfp.run_stopped") && in_caller_span(e)),
+        "expected cfp.run_stopped for obs-wl inside cfp_caller_span"
+    );
 
     // Verify compact single-line WARN cfp.failure (no embedded newlines!).
     let warn_failure = events
