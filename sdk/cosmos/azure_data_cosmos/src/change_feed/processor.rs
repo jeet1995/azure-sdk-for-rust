@@ -344,6 +344,24 @@ fn lock_state(state: &Mutex<ProcessorState>) -> MutexGuard<'_, ProcessorState> {
     state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn stop_in_progress_error() -> crate::CosmosError {
+    crate::CosmosError::builder()
+        .with_status(crate::CosmosStatus::new(
+            azure_core::http::StatusCode::InternalServerError,
+        ))
+        .with_message("cannot start change feed processor while a stop transition is in progress")
+        .build()
+}
+
+fn spawn_traced(future: impl Future<Output = ()> + Send + 'static) {
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    drop(
+        azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
+            tracing::Instrument::in_current_span(future).with_subscriber(dispatch),
+        )),
+    );
+}
+
 /// Azure Cosmos DB Change Feed Processor.
 ///
 /// Manages lease bootstrap, ownership acquisition and load balancing, monotonic
@@ -443,18 +461,8 @@ where
     /// is already in progress, `408 RequestTimeout` if cancelled by `stop()`,
     /// or the underlying lease store or service error if bootstrap fails.
     pub async fn start(&self) -> crate::Result<()> {
-        {
-            let guard = lock_state(&self.dispatch_state);
-            if guard.stopping.is_some() {
-                return Err(crate::CosmosError::builder()
-                    .with_status(crate::CosmosStatus::new(
-                        azure_core::http::StatusCode::InternalServerError,
-                    ))
-                    .with_message(
-                        "cannot start change feed processor while a stop transition is in progress",
-                    )
-                    .build());
-            }
+        if lock_state(&self.dispatch_state).stopping.is_some() {
+            return Err(stop_in_progress_error());
         }
 
         self.runtime.start().await?;
@@ -463,82 +471,7 @@ where
         if guard.active.is_none() && guard.stopping.is_none() && self.runtime.is_started() {
             guard.generation = guard.generation.wrapping_add(1);
             let generation = guard.generation;
-            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-            let (join_tx, join_rx) = oneshot::channel::<()>();
-            let runtime = Arc::clone(&self.runtime);
-            let change_feed_handler = Arc::clone(&self.change_feed_handler);
-            let workload_name = self.workload_name.clone();
-            let worker_name = self.worker_name.clone();
-            let dispatch = tracing::dispatcher::get_default(Clone::clone);
-
-            drop(
-                azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                    tracing::Instrument::in_current_span(async move {
-                        run_dispatch_loop(
-                            runtime,
-                            change_feed_handler,
-                            workload_name,
-                            worker_name,
-                            cancel_rx,
-                        )
-                        .await;
-                        let _ = join_tx.send(());
-                    })
-                    .with_subscriber(dispatch.clone()),
-                )),
-            );
-
-            let (notification_drop_cancel_tx, notification_join_rx) =
-                if self.lease_lifecycle_handlers.has_any() {
-                    let (drop_tx, drop_rx) = oneshot::channel::<()>();
-                    let (notification_done_tx, notification_done_rx) = oneshot::channel::<()>();
-                    let notification_runtime = Arc::clone(&self.runtime);
-                    let lease_lifecycle_handlers = self.lease_lifecycle_handlers.clone();
-                    let notification_wl = self.workload_name.clone();
-                    let notification_wk = self.worker_name.clone();
-
-                    drop(
-                        azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                            tracing::Instrument::in_current_span(async move {
-                                run_notification_loop(
-                                    notification_runtime,
-                                    lease_lifecycle_handlers,
-                                    notification_wl,
-                                    notification_wk,
-                                    drop_rx,
-                                )
-                                .await;
-                                let _ = notification_done_tx.send(());
-                            })
-                            .with_subscriber(dispatch),
-                        )),
-                    );
-                    (Some(drop_tx), Some(notification_done_rx))
-                } else {
-                    (None, None)
-                };
-
-            let batch_join: Shared<BoxFuture<'static, ()>> = async move {
-                let _ = join_rx.await;
-            }
-            .boxed()
-            .shared();
-
-            let notification_join = notification_join_rx.map(|rx| {
-                async move {
-                    let _ = rx.await;
-                }
-                .boxed()
-                .shared()
-            });
-
-            guard.active = Some(ActiveDispatch {
-                generation,
-                cancel_tx: Some(cancel_tx),
-                notification_drop_cancel_tx,
-                batch_join,
-                notification_join,
-            });
+            guard.active = Some(self.launch_background_loops(generation));
         }
         Ok(())
     }
@@ -584,51 +517,45 @@ where
                 let runtime = Arc::clone(&self.runtime);
                 let dispatch_state = Arc::clone(&self.dispatch_state);
                 let (done_tx, done_rx) = oneshot::channel::<Result<(), SharedStopError>>();
-                let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
                 // Spawn teardown BEFORE awaiting so dropping `stop().await`
                 // still joins all in-flight callbacks, completes driver
                 // shutdown, drains lifecycle notifications, and clears
                 // `stopping` without touching any newer generation.
-                drop(
-                    azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                        tracing::Instrument::in_current_span(async move {
-                            // 1. Join the dispatch loop and all <= K active callback
-                            //    wrappers FIRST so zero user callbacks remain running and
-                            //    no racing callback can ack() during lease release.
-                            if let Some(join) = batch_join {
-                                join.await;
-                            }
-                            // 2. Shut down driver runtime (flushes+releases leases and
-                            //    emits LeaseReleased + Stopped into NotificationRingBuffer).
-                            let stop_result = runtime
-                                .stop()
-                                .await
-                                .map_err(|e| SharedStopError::from_cosmos_error(&e));
-                            // 3. Join the notification loop AFTER runtime.stop() so it
-                            //    drains every shutdown notification cleanly through Stopped.
-                            if let Some(join) = notification_join {
-                                join.await;
-                            }
-                            drop(notification_drop_guard);
+                spawn_traced(async move {
+                    // 1. Join the dispatch loop and all <= K active callback
+                    //    wrappers FIRST so zero user callbacks remain running and
+                    //    no racing callback can ack() during lease release.
+                    if let Some(join) = batch_join {
+                        join.await;
+                    }
+                    // 2. Shut down driver runtime (flushes+releases leases and
+                    //    emits LeaseReleased + Stopped into NotificationRingBuffer).
+                    let stop_result = runtime
+                        .stop()
+                        .await
+                        .map_err(|e| SharedStopError::from_cosmos_error(&e));
+                    // 3. Join the notification loop AFTER runtime.stop() so it
+                    //    drains every shutdown notification cleanly through Stopped.
+                    if let Some(join) = notification_join {
+                        join.await;
+                    }
+                    drop(notification_drop_guard);
+                    {
+                        let mut state = lock_state(&dispatch_state);
+                        state.stopping = None;
+                        if let Some(target_gen) = stop_gen {
+                            if state
+                                .active
+                                .as_ref()
+                                .is_some_and(|a| a.generation == target_gen)
                             {
-                                let mut state = lock_state(&dispatch_state);
-                                state.stopping = None;
-                                if let Some(target_gen) = stop_gen {
-                                    if state
-                                        .active
-                                        .as_ref()
-                                        .is_some_and(|a| a.generation == target_gen)
-                                    {
-                                        state.active = None;
-                                    }
-                                }
+                                state.active = None;
                             }
-                            let _ = done_tx.send(stop_result);
-                        })
-                        .with_subscriber(dispatch),
-                    )),
-                );
+                        }
+                    }
+                    let _ = done_tx.send(stop_result);
+                });
 
                 let shared: Shared<BoxFuture<'static, Result<(), SharedStopError>>> =
                     async move { done_rx.await.unwrap_or(Ok(())) }
@@ -647,6 +574,85 @@ where
     /// Returns `true` when the processor is currently running.
     pub fn is_started(&self) -> bool {
         self.runtime.is_started()
+    }
+
+    fn launch_background_loops(&self, generation: u64) -> ActiveDispatch {
+        let (cancel_tx, dispatch_join_rx) = self.spawn_dispatch_loop();
+        let (notification_drop_cancel_tx, notification_join_rx) = self.spawn_notification_loop();
+
+        let batch_join: Shared<BoxFuture<'static, ()>> = async move {
+            let _ = dispatch_join_rx.await;
+        }
+        .boxed()
+        .shared();
+
+        let notification_join = notification_join_rx.map(|rx| {
+            async move {
+                let _ = rx.await;
+            }
+            .boxed()
+            .shared()
+        });
+
+        ActiveDispatch {
+            generation,
+            cancel_tx: Some(cancel_tx),
+            notification_drop_cancel_tx,
+            batch_join,
+            notification_join,
+        }
+    }
+
+    fn spawn_dispatch_loop(&self) -> (oneshot::Sender<()>, oneshot::Receiver<()>) {
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let (join_tx, join_rx) = oneshot::channel::<()>();
+        let runtime = Arc::clone(&self.runtime);
+        let change_feed_handler = Arc::clone(&self.change_feed_handler);
+        let workload_name = self.workload_name.clone();
+        let worker_name = self.worker_name.clone();
+
+        spawn_traced(async move {
+            run_dispatch_loop(
+                runtime,
+                change_feed_handler,
+                workload_name,
+                worker_name,
+                cancel_rx,
+            )
+            .await;
+            let _ = join_tx.send(());
+        });
+
+        (cancel_tx, join_rx)
+    }
+
+    fn spawn_notification_loop(
+        &self,
+    ) -> (Option<oneshot::Sender<()>>, Option<oneshot::Receiver<()>>) {
+        if !self.lease_lifecycle_handlers.has_any() {
+            return (None, None);
+        }
+
+        let (drop_tx, drop_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let runtime = Arc::clone(&self.runtime);
+        let lease_lifecycle_handlers = self.lease_lifecycle_handlers.clone();
+        let workload_name = self.workload_name.clone();
+        let worker_name = self.worker_name.clone();
+
+        spawn_traced(async move {
+            run_notification_loop(
+                runtime,
+                lease_lifecycle_handlers,
+                workload_name,
+                worker_name,
+                drop_rx,
+            )
+            .await;
+            let _ = done_tx.send(());
+        });
+
+        (Some(drop_tx), Some(done_rx))
     }
 }
 
@@ -716,25 +722,19 @@ async fn run_dispatch_loop<T>(
         let worker_name = worker_name.clone();
         let cancel_shared = cancel_shared.clone();
         let (done_tx, done_rx) = oneshot::channel::<()>();
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
-        drop(
-            azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                tracing::Instrument::in_current_span(async move {
-                    execute_batch_callback(
-                        batch,
-                        change_feed_handler,
-                        workload_name,
-                        worker_name,
-                        container_rid,
-                        cancel_shared,
-                    )
-                    .await;
-                    let _ = done_tx.send(());
-                })
-                .with_subscriber(dispatch),
-            )),
-        );
+        spawn_traced(async move {
+            execute_batch_callback(
+                batch,
+                change_feed_handler,
+                workload_name,
+                worker_name,
+                container_rid,
+                cancel_shared,
+            )
+            .await;
+            let _ = done_tx.send(());
+        });
 
         in_flight.push(done_rx);
     }
