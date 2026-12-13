@@ -233,7 +233,7 @@ impl Bootstrapper {
                 .is_some()
         {
             tracing::info!(
-                target: "cfp",
+                target: "azure_data_cosmos::change_feed",
                 event = "cfp.bootstrap_completed",
                 workload_name = %session.workload_identity.workload_name,
                 worker_name = %session.worker_name,
@@ -320,7 +320,7 @@ impl Bootstrapper {
         match (primary_result, cleanup_result) {
             (Ok(()), Ok(())) => {
                 tracing::info!(
-                    target: "cfp",
+                    target: "azure_data_cosmos::change_feed",
                     event = "cfp.bootstrap_completed",
                     workload_name = %session.workload_identity.workload_name,
                     worker_name = %session.worker_name,
@@ -347,7 +347,7 @@ impl Bootstrapper {
             }
             (Err((primary_err, _)), Err(cleanup_err)) => {
                 tracing::warn!(
-                    target: "cfp",
+                    target: "azure_data_cosmos::change_feed",
                     event = "cfp.failure",
                     phase = "bootstrap_lock_cleanup",
                     workload_name = %session.workload_identity.workload_name,
@@ -911,7 +911,7 @@ impl Bootstrapper {
                         return (current_token, Some(map_store_error("renew_lock", err)));
                     }
                     tracing::warn!(
-                        target: "cfp",
+                        target: "azure_data_cosmos::change_feed",
                         event = "cfp.failure",
                         phase = "bootstrap_lock_renew",
                         workload_name = %session.workload_identity.workload_name,

@@ -471,11 +471,11 @@ where
 
             drop(
                 azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                    async move {
+                    tracing::Instrument::in_current_span(async move {
                         run_host_loop(runtime, handler, workload_name, worker_name, cancel_rx)
                             .await;
                         let _ = join_tx.send(());
-                    }
+                    })
                     .with_subscriber(dispatch.clone()),
                 )),
             );
@@ -491,7 +491,7 @@ where
 
                     drop(
                         azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                            async move {
+                            tracing::Instrument::in_current_span(async move {
                                 run_notification_loop(
                                     notification_runtime,
                                     handlers,
@@ -501,7 +501,7 @@ where
                                 )
                                 .await;
                                 let _ = notification_done_tx.send(());
-                            }
+                            })
                             .with_subscriber(dispatch),
                         )),
                     );
@@ -584,7 +584,7 @@ where
                 // `stopping` without touching any newer generation.
                 drop(
                     azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                        async move {
+                        tracing::Instrument::in_current_span(async move {
                             // 1. Join the host dispatcher and all <= K active callback
                             //    wrappers FIRST so zero user callbacks remain running and
                             //    no racing callback can ack() during lease release.
@@ -617,7 +617,7 @@ where
                                 }
                             }
                             let _ = done_tx.send(stop_result);
-                        }
+                        })
                         .with_subscriber(dispatch),
                     )),
                 );
@@ -713,7 +713,7 @@ async fn run_host_loop<T>(
 
         drop(
             azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
-                async move {
+                tracing::Instrument::in_current_span(async move {
                     execute_batch_callback(
                         batch,
                         handler,
@@ -724,7 +724,7 @@ async fn run_host_loop<T>(
                     )
                     .await;
                     let _ = done_tx.send(());
-                }
+                })
                 .with_subscriber(dispatch),
             )),
         );
@@ -768,6 +768,8 @@ async fn execute_batch_callback<T>(
     let decoded = match decoded {
         Ok(items) => items,
         Err(err) => {
+            // Redact raw JSON token fragments from decode errors (privacy boundary):
+            // log error classification and line/column only.
             let safe_msg = format!(
                 "JSON {:?} error at line {}, column {}",
                 err.classify(),
@@ -775,7 +777,7 @@ async fn execute_batch_callback<T>(
                 err.column()
             );
             tracing::warn!(
-                target: "cfp",
+                target: "azure_data_cosmos::change_feed",
                 event = "cfp.failure",
                 workload_name = %workload_name,
                 worker_name = %worker_name,
@@ -809,7 +811,7 @@ async fn execute_batch_callback<T>(
             let detail = sanitize_single_line(&panic_payload_message(payload));
             let backtrace = Backtrace::capture();
             tracing::error!(
-                target: "cfp",
+                target: "azure_data_cosmos::change_feed",
                 event = "cfp.failure",
                 workload_name = %workload_name,
                 worker_name = %worker_name,
@@ -869,7 +871,7 @@ async fn execute_batch_callback<T>(
             let is_transient = status.is_transient();
             let chain = format_error_chain(&err);
             tracing::warn!(
-                target: "cfp",
+                target: "azure_data_cosmos::change_feed",
                 event = "cfp.failure",
                 workload_name = %workload_name,
                 worker_name = %worker_name,
@@ -897,7 +899,7 @@ async fn execute_batch_callback<T>(
             let detail = sanitize_single_line(&panic_payload_message(payload));
             let backtrace = Backtrace::capture();
             tracing::error!(
-                target: "cfp",
+                target: "azure_data_cosmos::change_feed",
                 event = "cfp.failure",
                 workload_name = %workload_name,
                 worker_name = %worker_name,
@@ -999,7 +1001,7 @@ async fn run_notification_loop(
                         let detail = sanitize_single_line(&panic_payload_message(payload));
                         let backtrace = Backtrace::capture();
                         tracing::error!(
-                            target: "cfp",
+                            target: "azure_data_cosmos::change_feed",
                             event = "cfp.failure",
                             workload_name = %workload_name,
                             worker_name = %worker_name,
@@ -1020,7 +1022,7 @@ async fn run_notification_loop(
                         let detail = sanitize_single_line(&panic_payload_message(payload));
                         let backtrace = Backtrace::capture();
                         tracing::error!(
-                            target: "cfp",
+                            target: "azure_data_cosmos::change_feed",
                             event = "cfp.failure",
                             workload_name = %workload_name,
                             worker_name = %worker_name,
@@ -1059,7 +1061,7 @@ async fn run_notification_loop(
                         let detail = sanitize_single_line(&panic_payload_message(payload));
                         let backtrace = Backtrace::capture();
                         tracing::error!(
-                            target: "cfp",
+                            target: "azure_data_cosmos::change_feed",
                             event = "cfp.failure",
                             workload_name = %workload_name,
                             worker_name = %worker_name,
@@ -1087,7 +1089,7 @@ async fn run_notification_loop(
                         let detail = sanitize_single_line(&panic_payload_message(payload));
                         let backtrace = Backtrace::capture();
                         tracing::error!(
-                            target: "cfp",
+                            target: "azure_data_cosmos::change_feed",
                             event = "cfp.failure",
                             workload_name = %workload_name,
                             worker_name = %worker_name,

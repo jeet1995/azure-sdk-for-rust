@@ -1070,7 +1070,7 @@ impl NotificationRingBuffer {
         if let Some(total_dropped) = dropped_now {
             self.status.set_dropped_notifications(total_dropped);
             tracing::warn!(
-                target: "cfp",
+                target: "azure_data_cosmos::change_feed",
                 event = "cfp.notification_dropped",
                 dropped_notifications = total_dropped,
                 "notification ring buffer full; dropped oldest notification"
@@ -1178,7 +1178,7 @@ pub(crate) fn log_store_failure(
 
     if terminal || !error.is_transient() {
         tracing::error!(
-            target: "cfp",
+            target: "azure_data_cosmos::change_feed",
             event = "cfp.failure",
             workload_name,
             worker_name,
@@ -1195,7 +1195,7 @@ pub(crate) fn log_store_failure(
         );
     } else {
         tracing::warn!(
-            target: "cfp",
+            target: "azure_data_cosmos::change_feed",
             event = "cfp.failure",
             workload_name,
             worker_name,
@@ -1235,7 +1235,7 @@ pub(crate) fn log_cosmos_failure(
 
     if terminal || !status.is_transient() {
         tracing::error!(
-            target: "cfp",
+            target: "azure_data_cosmos::change_feed",
             event = "cfp.failure",
             workload_name,
             worker_name,
@@ -1251,7 +1251,7 @@ pub(crate) fn log_cosmos_failure(
         );
     } else {
         tracing::warn!(
-            target: "cfp",
+            target: "azure_data_cosmos::change_feed",
             event = "cfp.failure",
             workload_name,
             worker_name,
