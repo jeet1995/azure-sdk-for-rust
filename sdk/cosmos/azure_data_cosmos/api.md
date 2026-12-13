@@ -348,12 +348,16 @@ pub mod change_feed {
         pub fn with_checkpoint_policy(self, policy: ChangeFeedCheckpointPolicy) -> Self;
         pub fn with_error_handler<F>(self, handler: F) -> Self where F: Fn(Option<&str>, &crate::CosmosError) + Send + Sync + 'static;
         pub fn with_feed_poll_delay(self, delay: Duration) -> Self;
+        pub fn with_lease_acquire_interval(self, interval: Duration) -> Self;
         pub fn with_lease_acquired_handler<F>(self, handler: F) -> Self where F: Fn(&str) + Send + Sync + 'static;
         pub fn with_lease_expiration_interval(self, interval: Duration) -> Self;
         pub fn with_lease_released_handler<F>(self, handler: F) -> Self where F: Fn(&str) + Send + Sync + 'static;
         pub fn with_lease_renew_interval(self, interval: Duration) -> Self;
         pub fn with_lease_verification_enabled_on_restart(self, enabled: bool) -> Self;
         pub fn with_max_item_count(self, max_item_count: MaxItemCountHint) -> Self;
+        pub fn with_max_leases_to_acquire_per_cycle(self, max: NonZeroUsize) -> Self;
+        pub fn with_max_scale_count(self, max: NonZeroUsize) -> Self;
+        pub fn with_min_scale_count(self, min: usize) -> Self;
         pub fn with_start_from(self, start_from: ChangeFeedStartFrom) -> Self;
     }
     #[derive(Clone, Debug)]

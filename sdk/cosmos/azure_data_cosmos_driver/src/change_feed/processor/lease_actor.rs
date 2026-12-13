@@ -217,6 +217,7 @@ impl LeaseActor {
         let now = ctx.clock.now();
         let next_renewal = now + ctx.config.lease_renew_interval;
         let deferred = DeferredProgress::from_doc(&doc);
+        let is_splitting = doc.splitting;
         Self {
             ctx,
             doc,
@@ -225,7 +226,7 @@ impl LeaseActor {
             next_renewal,
             last_checkpoint_monotonic: now,
             deferred,
-            is_splitting: false,
+            is_splitting,
             lease_cancel,
             stop_requested: false,
         }
@@ -533,6 +534,12 @@ impl LeaseActor {
         is_non_empty: bool,
         callback_completed_utc: OffsetDateTime,
     ) -> (AckOutcome, ActorLoopState) {
+        // Once the parent lease is fenced for splitting (`splitting == true`),
+        // its durable continuation is frozen and may never advance again.
+        if self.is_splitting || self.doc.splitting {
+            return (AckOutcome::LeaseEnded, ActorLoopState::Continue);
+        }
+
         let current_continuation = match self.ctx.config.checkpoint_policy {
             ChangeFeedCheckpointPolicy::Eager => self.doc.continuation_token.as_ref(),
             ChangeFeedCheckpointPolicy::Deferred { .. } => {
@@ -727,7 +734,7 @@ impl LeaseActor {
     }
 
     // =========================================================================
-    // 6. 3-Step Split & Physical Merge Recovery
+    // 6. 4-Step Fenced Split & Physical Merge Recovery
     // =========================================================================
 
     async fn handle_recover_topology(&mut self) -> (TopologyOutcome, ActorLoopState) {
@@ -747,11 +754,10 @@ impl LeaseActor {
         };
 
         // 1 intersection: physical merge or migration remap — keep logical bounds,
-        // continuation, and ownership intact (Spec 0034 §8, E-REC-05), UNLESS
-        // an earlier interrupted split already created partial sub-leases for
-        // this parent (in which case we finish the uncovered gaps and delete the parent).
+        // continuation, and ownership intact, UNLESS an earlier interrupted split
+        // already created partial sub-leases for this parent.
         let existing_split_subleases = if overlapping.len() == 1 {
-            if !self.is_splitting {
+            if !self.is_splitting && !self.doc.splitting {
                 return (TopologyOutcome::Merged, ActorLoopState::Continue);
             }
             let subleases = match self.list_strict_sublease_ranges().await {
@@ -764,6 +770,30 @@ impl LeaseActor {
                 }
             };
             if subleases.is_empty() {
+                if self.doc.splitting {
+                    // Rare split -> fence -> merge-back before any child was created:
+                    // clear `splitting` so this lease resumes cleanly without self-deleting.
+                    let mut clear_fence = self.doc.clone();
+                    clear_fence.splitting = false;
+                    clear_fence.last_heartbeat_at =
+                        Some(format_rfc3339_utc(self.ctx.clock.utc_now()));
+                    match self
+                        .commit_mutation("split_clear_fence_merged", clear_fence)
+                        .await
+                    {
+                        CommitOutcome::Applied => {}
+                        CommitOutcome::NotApplied => {
+                            return (TopologyOutcome::RetryLater, ActorLoopState::Continue);
+                        }
+                        CommitOutcome::Lost(reason) => {
+                            self.terminate_as_lost(&reason);
+                            return (
+                                TopologyOutcome::LeaseEnded,
+                                ActorLoopState::Exit(LeaseExitReason::Lost),
+                            );
+                        }
+                    }
+                }
                 self.is_splitting = false;
                 self.ctx
                     .status
@@ -775,7 +805,7 @@ impl LeaseActor {
             None
         };
 
-        // Stage-boundary hygiene before admitting Stage 2.
+        // Stage-boundary hygiene before admitting Stage 2 Pre-Split CAS Fence.
         match self.stage_boundary_hygiene().await {
             BoundaryCheck::Proceed => {}
             BoundaryCheck::StopRequested => {
@@ -787,6 +817,48 @@ impl LeaseActor {
                     ActorLoopState::Exit(LeaseExitReason::Lost),
                 );
             }
+        }
+
+        // Stage 2: Pre-Split CAS Fence (`splitting = true`) using ONLY the
+        // durably confirmed `self.doc` continuation before creating any child.
+        // If another worker stole this lease, CAS fails with 412 and zero
+        // children are created, preventing stale-child checkpoint rewinds.
+        if !self.doc.splitting {
+            let mut fence_doc = self.doc.clone();
+            fence_doc.splitting = true;
+            fence_doc.last_heartbeat_at = Some(format_rfc3339_utc(self.ctx.clock.utc_now()));
+            match self.commit_mutation("pre_split_fence", fence_doc).await {
+                CommitOutcome::Applied => {
+                    self.is_splitting = true;
+                    self.ctx.status.set_dirty_deferred(&self.doc.id, false);
+                    self.ctx
+                        .status
+                        .set_lease_activity(&self.doc.id, LeaseActivity::RecoveringSplit);
+                    tracing::info!(
+                        target: "azure_data_cosmos::change_feed",
+                        event = "cfp.pre_split_fenced",
+                        workload_name = %self.ctx.config.workload_name,
+                        worker_name = %self.ctx.config.worker_name,
+                        container_rid = %self.ctx.container.rid(),
+                        lease_token = %self.doc.id,
+                        child_count = overlapping.len(),
+                        "fenced parent lease (splitting=true) before creating split children"
+                    );
+                }
+                CommitOutcome::NotApplied => {
+                    return (TopologyOutcome::RetryLater, ActorLoopState::Continue);
+                }
+                CommitOutcome::Lost(reason) => {
+                    self.terminate_as_lost(&reason);
+                    return (
+                        TopologyOutcome::LeaseEnded,
+                        ActorLoopState::Exit(LeaseExitReason::Lost),
+                    );
+                }
+            }
+        } else {
+            self.is_splitting = true;
+            self.ctx.status.set_dirty_deferred(&self.doc.id, false);
         }
 
         // Snapshot existing strictly narrower sub-leases so an interrupted split
@@ -805,12 +877,7 @@ impl LeaseActor {
             },
         };
 
-        if !existing_subleases.is_empty() {
-            self.is_splitting = true;
-            self.ctx.status.set_dirty_deferred(&self.doc.id, false);
-        }
-
-        // Subtract already-existing strictly narrower sub-leases from each target
+        // Stage 3: Subtract already-existing strictly narrower sub-leases from each target
         // physical child so an interrupted partial split followed by a physical
         // merge creates ONLY the uncovered gaps without overlapping or rewinding
         // already-progressed sub-leases.
@@ -844,6 +911,8 @@ impl LeaseActor {
                 feed_mode: self.ctx.config.feed_mode,
                 feed_range: child_range.clone(),
                 owner: None,
+                owner_instance_id: None,
+                splitting: false,
                 continuation_token: child_continuation,
                 last_heartbeat_at: None,
                 processed_at: self.doc.processed_at.clone(),
@@ -1222,7 +1291,7 @@ impl LeaseActor {
             .set_lease_activity(&self.doc.id, LeaseActivity::Releasing);
 
         let deadline = self.authority_deadline();
-        let dirty_deferred = self.deferred.is_dirty() && !self.is_splitting;
+        let dirty_deferred = self.deferred.is_dirty() && !self.is_splitting && !self.doc.splitting;
 
         if self.ctx.clock.now() >= deadline {
             self.terminate_as_lost("lease authority expired before shutdown release");
@@ -1240,15 +1309,17 @@ impl LeaseActor {
             return (result, LeaseExitReason::Lost);
         }
 
-        // Spec 0034 §9: execute ONE atomic conditional replace:
+        // Execute ONE atomic conditional replace:
         // - Dirty Deferred & !is_splitting: flush checkpoint + owner = null in 1 write.
-        // - Clean or is_splitting: clear owner = null only (preserving persisted parent continuation).
+        // - Clean or is_splitting: clear owner/owner_instance_id only (preserving persisted
+        //   parent continuation and `splitting = true` if already fenced).
         let mut candidate = self.doc.clone();
         if dirty_deferred {
             candidate.continuation_token = self.deferred.pending_continuation.clone();
             candidate.processed_at = self.deferred.pending_processed_at.clone();
         }
         candidate.owner = None;
+        candidate.owner_instance_id = None;
         candidate.last_heartbeat_at = None;
 
         let payload = match CoordinationRecord::Lease(candidate.clone()).to_json_bytes() {
@@ -1421,6 +1492,8 @@ mod tests {
             feed_mode: ChangeFeedProcessorMode::LatestVersion,
             feed_range,
             owner: owner.map(str::to_owned),
+            owner_instance_id: None,
+            splitting: false,
             continuation_token: continuation_token.map(str::to_owned),
             last_heartbeat_at,
             processed_at,
@@ -2389,5 +2462,167 @@ mod tests {
             .unwrap();
         stop_rx.await.unwrap().unwrap();
         handle.await.unwrap();
+    }
+
+    /// MW-ACT-07: Pre-Split CAS Fence prevents a stolen victim with a stale ETag
+    /// from creating rewound children; thief fences parent and creates children
+    /// at its advanced continuation (`LSN = 6`).
+    #[tokio::test]
+    async fn pre_split_cas_fence_prevents_stolen_victim_from_rewinding_children() {
+        let clock = Clock::new_test();
+        let cfg = ChangeFeedProcessorConfig::new(
+            "orders",
+            "worker-victim",
+            ChangeFeedProcessorMode::LatestVersion,
+        );
+        let store = Arc::new(ScriptedLeaseStore::new(clock.clone()));
+        let source = Arc::new(ScriptedSource {
+            overlapping: Mutex::new(vec![range("", "80"), range("80", "FF")]),
+        });
+        let doc = test_doc(
+            "-FF",
+            range("", "FF"),
+            Some("worker-victim"),
+            Some("\"5\""),
+            Some(format_rfc3339_utc(clock.utc_now())),
+            Some(format_rfc3339_utc(clock.utc_now())),
+        );
+
+        let (victim_tx, mut victim_exit, _stop, victim_handle) =
+            spawn_test_actor(&clock, cfg, Arc::clone(&store), Arc::clone(&source), doc);
+        tokio::task::yield_now().await;
+
+        // Thief steals `-FF` and advances its durable continuation to LSN "6" with a fresh ETag.
+        let mut thief_doc = test_doc(
+            "-FF",
+            range("", "FF"),
+            Some("worker-thief"),
+            Some("\"6\""),
+            Some(format_rfc3339_utc(clock.utc_now())),
+            Some(format_rfc3339_utc(clock.utc_now())),
+        );
+        thief_doc.owner_instance_id = Some("inst-thief".to_owned());
+        let thief_cfg = ChangeFeedProcessorConfig::new(
+            "orders",
+            "worker-thief",
+            ChangeFeedProcessorMode::LatestVersion,
+        );
+        let (thief_tx, mut thief_exit, _stop2, thief_handle) =
+            spawn_test_actor(&clock, thief_cfg, Arc::clone(&store), source, thief_doc);
+        tokio::task::yield_now().await;
+
+        // Victim hits 410 -> Stage 2 Pre-Split CAS Fence MUST fail with 412,
+        // create 0 children, and exit LeaseLost!
+        let (v_tx, v_rx) = oneshot::channel();
+        victim_tx
+            .unbounded_send(LeaseCommand::RecoverTopology { reply: v_tx })
+            .unwrap();
+        assert_eq!(v_rx.await.unwrap(), TopologyOutcome::LeaseEnded);
+        assert_eq!(
+            victim_exit.next().await.unwrap().reason,
+            LeaseExitReason::Lost
+        );
+        victim_handle.await.unwrap();
+        assert!(
+            store.read_doc("-80").is_none() && store.read_doc("80-FF").is_none(),
+            "stolen victim must create ZERO children when pre-split fence hits 412"
+        );
+
+        // Thief hits 410 -> Stage 2 fences parent (splitting=true) and creates children at LSN "6".
+        let (t_tx, t_rx) = oneshot::channel();
+        thief_tx
+            .unbounded_send(LeaseCommand::RecoverTopology { reply: t_tx })
+            .unwrap();
+        assert_eq!(t_rx.await.unwrap(), TopologyOutcome::SplitDeleted);
+        assert_eq!(
+            thief_exit.next().await.unwrap().reason,
+            LeaseExitReason::SplitDeleted
+        );
+        thief_handle.await.unwrap();
+
+        assert!(store.read_doc("-FF").is_none());
+        assert_eq!(
+            store.read_doc("-80").unwrap().continuation_token.as_deref(),
+            Some("\"6\"")
+        );
+        assert_eq!(
+            store
+                .read_doc("80-FF")
+                .unwrap()
+                .continuation_token
+                .as_deref(),
+            Some("\"6\"")
+        );
+    }
+
+    /// MW-ACT-09: Split still validates and deletes obsolete parent when another
+    /// host already created both children, without rewinding child continuations.
+    #[tokio::test]
+    async fn split_still_deletes_parent_when_peer_already_created_children() {
+        let clock = Clock::new_test();
+        let cfg = ChangeFeedProcessorConfig::new(
+            "orders",
+            "worker-1",
+            ChangeFeedProcessorMode::LatestVersion,
+        );
+        let store = Arc::new(ScriptedLeaseStore::new(clock.clone()));
+        let source = Arc::new(ScriptedSource {
+            overlapping: Mutex::new(vec![range("", "80"), range("80", "FF")]),
+        });
+
+        // Pre-populate BOTH children already progressed by a peer.
+        store.insert_doc(&test_doc(
+            "-80",
+            range("", "80"),
+            Some("worker-peer"),
+            Some("\"child-L-99\""),
+            Some(format_rfc3339_utc(clock.utc_now())),
+            None,
+        ));
+        store.insert_doc(&test_doc(
+            "80-FF",
+            range("80", "FF"),
+            Some("worker-peer"),
+            Some("\"child-R-99\""),
+            Some(format_rfc3339_utc(clock.utc_now())),
+            None,
+        ));
+
+        let parent = test_doc(
+            "-FF",
+            range("", "FF"),
+            Some("worker-1"),
+            Some("\"parent-0\""),
+            Some(format_rfc3339_utc(clock.utc_now())),
+            None,
+        );
+        let (cmd_tx, mut exit_rx, _stop, handle) =
+            spawn_test_actor(&clock, cfg, Arc::clone(&store), source, parent);
+        tokio::task::yield_now().await;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .unbounded_send(LeaseCommand::RecoverTopology { reply: reply_tx })
+            .unwrap();
+        assert_eq!(reply_rx.await.unwrap(), TopologyOutcome::SplitDeleted);
+        assert_eq!(
+            exit_rx.next().await.unwrap().reason,
+            LeaseExitReason::SplitDeleted
+        );
+        handle.await.unwrap();
+
+        assert!(store.read_doc("-FF").is_none(), "obsolete parent deleted");
+        assert_eq!(
+            store.read_doc("-80").unwrap().continuation_token.as_deref(),
+            Some("\"child-L-99\"")
+        );
+        assert_eq!(
+            store
+                .read_doc("80-FF")
+                .unwrap()
+                .continuation_token
+                .as_deref(),
+            Some("\"child-R-99\"")
+        );
     }
 }

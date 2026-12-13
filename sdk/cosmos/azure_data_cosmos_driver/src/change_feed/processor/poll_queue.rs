@@ -394,16 +394,36 @@ impl std::fmt::Debug for ReadyBatch {
 
 impl ReadyBatch {
     /// Marks the batch as picked up by the host callback, transitioning its
-    /// status from `BufferedForHost` to `WaitingOnHostCallback` and decrementing
-    /// `buffered_batches`.
+    /// status from `BufferedForHost` to `WaitingOnHostCallback`, decrementing
+    /// `buffered_batches`, and arming `active_handler_count` tracking on the
+    /// accompanying [`BatchAckHandle`].
     pub(crate) fn mark_picked_up_by_host(&mut self) {
         if let Some(mut guard) = self.buffered_guard.take() {
             guard.disarm();
             guard.status.decrement_buffered_batches();
+            self.ack_handle.active_handler_guard =
+                Some(ActiveHandlerGuard::arm(guard.status.clone()));
             guard
                 .status
                 .set_lease_activity(&self.lease_token, LeaseActivity::WaitingOnHostCallback);
         }
+    }
+}
+
+struct ActiveHandlerGuard {
+    status: StatusRegistry,
+}
+
+impl ActiveHandlerGuard {
+    fn arm(status: StatusRegistry) -> Self {
+        status.increment_active_handlers();
+        Self { status }
+    }
+}
+
+impl Drop for ActiveHandlerGuard {
+    fn drop(&mut self) {
+        self.status.decrement_active_handlers();
     }
 }
 
@@ -452,6 +472,7 @@ pub struct BatchAckHandle {
     notifications: NotificationRingBuffer,
     clock: Clock,
     permit: Option<SemaphoreGuardArc>,
+    active_handler_guard: Option<ActiveHandlerGuard>,
     completed: bool,
 }
 
@@ -470,6 +491,7 @@ impl BatchAckHandle {
     /// progress according to its configured checkpoint policy.
     pub async fn ack(mut self, callback_duration: Duration) {
         self.completed = true;
+        self.active_handler_guard.take();
         let callback_completed_utc = self.clock.utc_now();
         let (reply_tx, reply_rx) = oneshot::channel();
         let send_ok = self
@@ -569,6 +591,7 @@ impl BatchAckHandle {
     /// at-least-once replay.
     pub fn abandon(mut self, reason: &str) {
         self.completed = true;
+        self.active_handler_guard.take();
         tracing::debug!(
             target: "azure_data_cosmos::change_feed",
             event = "cfp.batch_abandoned",
@@ -591,6 +614,7 @@ impl BatchAckHandle {
 
 impl Drop for BatchAckHandle {
     fn drop(&mut self) {
+        self.active_handler_guard.take();
         self.permit.take();
         if !self.completed {
             // Untouched batch dropped (e.g. shutdown drain or dropped future):
@@ -769,6 +793,7 @@ pub(crate) async fn run_poller_worker(ctx: PollerContext) {
                         notifications: ctx.notifications.clone(),
                         clock: ctx.clock.clone(),
                         permit: Some(permit),
+                        active_handler_guard: None,
                         completed: false,
                     };
 
