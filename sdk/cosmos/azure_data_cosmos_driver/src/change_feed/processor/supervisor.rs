@@ -282,8 +282,11 @@ impl SupervisorActor {
             }
         }
 
+        let total_leases = listed.len();
         let mut scan_had_errors = false;
         let mut earliest_takeover: Option<Instant> = None;
+        let mut interrupted_to_finish: Vec<(LeaseDocument, String)> = Vec::new();
+        let mut leases_to_take: Vec<(LeaseDocument, String)> = Vec::new();
 
         for (lease, concurrency_token) in listed {
             if self.ctx.stop_signal.is_cancelled() {
@@ -308,6 +311,30 @@ impl SupervisorActor {
                 continue;
             }
 
+            if interrupted_parents.contains_key(&lease.id) {
+                interrupted_to_finish.push((lease, concurrency_token));
+            } else {
+                leases_to_take.push((lease, concurrency_token));
+            }
+        }
+
+        if !self.ctx.stop_signal.is_cancelled() && !leases_to_take.is_empty() {
+            tracing::info!(
+                target: "azure_data_cosmos::change_feed",
+                event = "cfp.rebalance_cycle",
+                workload_name = %self.ctx.config.workload_name,
+                worker_name = %self.ctx.config.worker_name,
+                container_rid = %self.ctx.container.rid(),
+                total_leases,
+                leases_to_take = leases_to_take.len(),
+                "acquisition scan selected leases to acquire"
+            );
+        }
+
+        for (lease, concurrency_token) in interrupted_to_finish {
+            if self.ctx.stop_signal.is_cancelled() {
+                break;
+            }
             if let Some(gaps) = interrupted_parents.get(&lease.id) {
                 match self
                     .try_finish_interrupted_parent(&lease, concurrency_token, gaps)
@@ -324,9 +351,13 @@ impl SupervisorActor {
                         }
                     }
                 }
-                continue;
             }
+        }
 
+        for (lease, concurrency_token) in leases_to_take {
+            if self.ctx.stop_signal.is_cancelled() {
+                break;
+            }
             match self.try_acquire_lease(lease, concurrency_token).await {
                 AcquireOutcome::Acquired => {}
                 AcquireOutcome::Contention => {

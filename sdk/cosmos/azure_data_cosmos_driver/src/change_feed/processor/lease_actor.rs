@@ -497,7 +497,18 @@ impl LeaseActor {
         candidate.last_heartbeat_at = Some(format_rfc3339_utc(self.ctx.clock.utc_now()));
 
         match self.commit_mutation("heartbeat", candidate).await {
-            CommitOutcome::Applied => ActorLoopState::Continue,
+            CommitOutcome::Applied => {
+                tracing::info!(
+                    target: "azure_data_cosmos::change_feed",
+                    event = "cfp.lease_renewed",
+                    workload_name = %self.ctx.config.workload_name,
+                    worker_name = %self.ctx.config.worker_name,
+                    container_rid = %self.ctx.container.rid(),
+                    lease_token = %self.doc.id,
+                    "renewed lease heartbeat"
+                );
+                ActorLoopState::Continue
+            }
             CommitOutcome::NotApplied => {
                 // No-spin scheduling: advance to min(now + renew, authority_deadline) (U-CLK-06).
                 let deadline = self.authority_deadline();
@@ -540,13 +551,19 @@ impl LeaseActor {
                 self.ctx.config.checkpoint_policy
             {
                 let now = self.ctx.clock.now();
+                let is_baseline = self.doc.processed_at.is_none();
                 let flush_due = self.deferred.is_dirty()
                     && !self.is_splitting
-                    && (self.doc.processed_at.is_none()
+                    && (is_baseline
                         || now.saturating_duration_since(self.last_checkpoint_monotonic)
                             >= max_interval);
                 if flush_due {
-                    return self.flush_dirty_deferred().await;
+                    let reason = if is_baseline {
+                        "baseline"
+                    } else {
+                        "deferred_interval"
+                    };
+                    return self.flush_dirty_deferred(reason).await;
                 }
             }
             tracing::trace!(
@@ -588,6 +605,16 @@ impl LeaseActor {
                         self.ctx
                             .status
                             .record_checkpoint_confirmed(&self.doc.id, now, false);
+                        tracing::info!(
+                            target: "azure_data_cosmos::change_feed",
+                            event = "cfp.checkpoint_committed",
+                            workload_name = %self.ctx.config.workload_name,
+                            worker_name = %self.ctx.config.worker_name,
+                            container_rid = %self.ctx.container.rid(),
+                            lease_token = %self.doc.id,
+                            reason = "eager",
+                            "committed change feed checkpoint"
+                        );
                         (
                             AckOutcome::Accepted {
                                 cursor: self.doc.continuation_token.clone(),
@@ -633,12 +660,17 @@ impl LeaseActor {
                     );
                 }
 
-                self.flush_dirty_deferred().await
+                let reason = if first_checkpoint {
+                    "baseline"
+                } else {
+                    "deferred_interval"
+                };
+                self.flush_dirty_deferred(reason).await
             }
         }
     }
 
-    async fn flush_dirty_deferred(&mut self) -> (AckOutcome, ActorLoopState) {
+    async fn flush_dirty_deferred(&mut self, reason: &'static str) -> (AckOutcome, ActorLoopState) {
         self.ctx
             .status
             .set_lease_activity(&self.doc.id, LeaseActivity::Checkpointing);
@@ -655,6 +687,16 @@ impl LeaseActor {
                 self.ctx
                     .status
                     .record_checkpoint_confirmed(&self.doc.id, confirmed_at, false);
+                tracing::info!(
+                    target: "azure_data_cosmos::change_feed",
+                    event = "cfp.checkpoint_committed",
+                    workload_name = %self.ctx.config.workload_name,
+                    worker_name = %self.ctx.config.worker_name,
+                    container_rid = %self.ctx.container.rid(),
+                    lease_token = %self.doc.id,
+                    reason,
+                    "committed change feed checkpoint"
+                );
                 (
                     AckOutcome::Accepted {
                         cursor: self.deferred.pending_continuation.clone(),
@@ -1248,6 +1290,16 @@ impl LeaseActor {
                 self.concurrency_token = new_token;
                 if dirty_deferred {
                     self.deferred.durable_sequence = self.deferred.sequence;
+                    tracing::info!(
+                        target: "azure_data_cosmos::change_feed",
+                        event = "cfp.checkpoint_committed",
+                        workload_name = %self.ctx.config.workload_name,
+                        worker_name = %self.ctx.config.worker_name,
+                        container_rid = %self.ctx.container.rid(),
+                        lease_token = %self.doc.id,
+                        reason = "shutdown",
+                        "committed change feed checkpoint"
+                    );
                 }
                 self.ctx.status.remove_lease(&self.doc.id);
                 tracing::info!(
