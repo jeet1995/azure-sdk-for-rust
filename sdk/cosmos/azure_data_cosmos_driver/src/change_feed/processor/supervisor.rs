@@ -316,6 +316,7 @@ impl SupervisorActor {
             }
         }
 
+        let total_leases = listed.len();
         let mut earliest_takeover: Option<Instant> = None;
         let mut balance_entries: Vec<LeaseBalanceEntry> = Vec::with_capacity(listed.len());
         let mut lease_lookup: HashMap<String, (LeaseDocument, String)> =
@@ -466,6 +467,24 @@ impl SupervisorActor {
                         "available leases left unowned because max_scale_count cap is reached"
                     );
                 }
+            }
+
+            let leases_to_take = match &decision.action {
+                BalanceAction::None => 0,
+                BalanceAction::AcquireAvailable(candidate_ids) => candidate_ids.len(),
+                BalanceAction::StealActive { .. } => 1,
+            };
+            if leases_to_take > 0 {
+                tracing::info!(
+                    target: "azure_data_cosmos::change_feed",
+                    event = "cfp.rebalance_cycle",
+                    workload_name = %self.ctx.config.workload_name,
+                    worker_name = %self.ctx.config.worker_name,
+                    container_rid = %self.ctx.container.rid(),
+                    total_leases,
+                    leases_to_take,
+                    "acquisition scan selected leases to acquire"
+                );
             }
 
             let my_count_before = self.active_leases.len();

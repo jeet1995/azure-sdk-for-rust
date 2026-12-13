@@ -828,10 +828,10 @@ flowchart LR
 
    | Level | Events | Error / Cause Detail |
    | --- | --- | --- |
-   | **`INFO`** | `cfp.run_started` *(includes config summary & `container_rid`)*, `cfp.bootstrap_completed`, `cfp.lease_acquired`, `cfp.lease_released`, `cfp.split_completed`, `cfp.stop_requested`, `cfp.run_stopped` | Low-frequency lifecycle & ownership transitions (safe at 1,000+ leases). |
+   | **`INFO`** | `cfp.run_started` *(includes config summary & `container_rid`)*, `cfp.bootstrap_completed`, `cfp.rebalance_cycle` (`total_leases`, `leases_to_take`), `cfp.lease_acquired`, `cfp.lease_renewed`, `cfp.batch_completed` (`items`, `callback_duration_ms`), `cfp.checkpoint_committed` (`reason`: `baseline` \| `eager` \| `deferred_interval` \| `shutdown`), `cfp.lease_released`, `cfp.split_completed`, `cfp.stop_requested`, `cfp.run_stopped` | Java CFP `INFO`-level parity for lifecycle, rebalance selection, ownership, renewals, batch completion, and durable checkpoints. |
    | **`WARN`** | `cfp.lease_lost`, `cfp.failure` *(recoverable)*, `cfp.notification_dropped` | Strictly **compact single-line** `error = %err` + concise `Error::source()` chain + `activity_id` (enabling direct Kusto lookup without multi-MB diagnostics JSON dumps, preventing Java `#49320`). |
    | **`ERROR`** | `cfp.failure` *(terminal / permanent / unconfirmed shutdown flush)*, `cfp.store_panic` | Full cause chain, bounded diagnostic summary, and captured backtrace (when `RUST_BACKTRACE=1`), or caught panic payload + backtrace on `catch_unwind`. |
-   | **`DEBUG`** | `cfp.lease_store_op`, `cfp.batch_completed` (`items`, `callback_duration_ms`), `cfp.retry_scheduled` (`delay_ms`, `attempt`), `cfp.batch_abandoned` | Uniform store timing/outcome across all custom backends, user callback latency (AWS KCL parity), retry waits, decode/handler errors. |
+   | **`DEBUG`** | `cfp.lease_store_op`, `cfp.retry_scheduled` (`delay_ms`, `attempt`), `cfp.batch_abandoned` | Uniform store timing/outcome across all custom backends, retry waits, decode/handler abandonment. |
    | **`TRACE`** | `cfp.poll_empty`, `cfp.checkpoint_skipped`, `cfp.poll_queue_event` | High-volume `304` polls, Deferred skips, and `PollQueue` scheduling. |
 
    Native C ABI bridging of notifications onto `cosmos_completion_queue_t` is

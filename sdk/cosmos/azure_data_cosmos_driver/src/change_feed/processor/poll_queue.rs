@@ -460,6 +460,7 @@ impl Drop for BufferedBatchGuard {
 /// [`abandon_with_failure()`](Self::abandon_with_failure), or [`Drop`] frees its
 /// buffer permit and schedules the lease for its next poll when still owned.
 pub struct BatchAckHandle {
+    config: Arc<ChangeFeedProcessorConfig>,
     lease_id: String,
     next_continuation: Option<String>,
     previous_continuation: Option<String>,
@@ -509,9 +510,11 @@ impl BatchAckHandle {
             AckOutcome::LeaseEnded
         };
 
-        tracing::debug!(
+        tracing::info!(
             target: "azure_data_cosmos::change_feed",
             event = "cfp.batch_completed",
+            workload_name = %self.config.workload_name,
+            worker_name = %self.config.worker_name,
             lease_token = %self.lease_id,
             items = self.item_count,
             callback_duration_ms = callback_duration.as_millis() as u64,
@@ -778,6 +781,7 @@ pub(crate) async fn run_poller_worker(ctx: PollerContext) {
                         .set_lease_activity(&lease.lease_id, LeaseActivity::BufferedForHost);
 
                     let ack_handle = BatchAckHandle {
+                        config: Arc::clone(&ctx.config),
                         lease_id: lease.lease_id.clone(),
                         next_continuation: next_cont,
                         previous_continuation: lease.continuation,

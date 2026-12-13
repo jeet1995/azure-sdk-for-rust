@@ -474,7 +474,7 @@ and `cfp.*` structured logs:
 | SDK `with_error_handler` | Fires on `ProcessorNotification::Error` and `ProcessorNotification::DuplicateWorkerName` (`lease_token: None`, `409 Conflict` `CosmosError` with `worker_name` and `peer_instance_id`). | Surfaces operational faults and duplicate `worker_name` misconfigurations without polling or exposing a public status tree. |
 | `ChangeFeedProcessorMonitor` | `leases()` (0 source RUs) and `estimate_lag()` | Observes fleet-wide lease ownership distribution, unowned leases under `max_scale_count`, and catch-up lag. |
 | Driver `ProcessorNotification` | `LeaseStolen { lease_token, from_owner }`, `DuplicateWorkerName { peer_instance_id }` | Driver notification variants consumed by the SDK notification loop and driver tests (`StatusRegistry` remains driver-internal for unit/DST diagnostics). |
-| `cfp.*` structured logs (`target: "azure_data_cosmos::change_feed"`) | `INFO` `cfp.lease_stolen`, `INFO` `cfp.pre_split_fenced`, `WARN` `cfp.leases_unowned_due_to_max_cap` (60s rate-limited), `ERROR` `cfp.duplicate_worker_name_detected` (60s rate-limited) | Compact single-line events tagged with `workload_name`, `worker_name`, `instance_id`, `container_rid`, and `lease_token`. |
+| `cfp.*` structured logs (`target: "azure_data_cosmos::change_feed"`) | `INFO` `cfp.rebalance_cycle` (`total_leases`, `leases_to_take`, covering both available acquisitions and steals), `INFO` `cfp.lease_stolen`, `INFO` `cfp.pre_split_fenced`, `WARN` `cfp.leases_unowned_due_to_max_cap` (60s rate-limited), `ERROR` `cfp.duplicate_worker_name_detected` (60s rate-limited) | Compact single-line events tagged with `workload_name`, `worker_name`, `instance_id`, `container_rid`, and `lease_token`. |
 
 ---
 

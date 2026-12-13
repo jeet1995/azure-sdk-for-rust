@@ -733,31 +733,53 @@ async fn e_obs_01_lifecycle_hooks_handler_replay_and_structured_logs() {
     assert!(
         events
             .iter()
-            .any(|e| for_obs(e, "cfp.run_started") && in_caller_span(e)),
-        "expected cfp.run_started for obs-wl inside cfp_caller_span"
+            .any(|e| e.level == Level::INFO && for_obs(e, "cfp.run_started") && in_caller_span(e)),
+        "expected INFO cfp.run_started for obs-wl inside cfp_caller_span"
     );
     assert!(
-        events
-            .iter()
-            .any(|e| for_obs(e, "cfp.lease_acquired") && in_caller_span(e)),
-        "expected cfp.lease_acquired for obs-wl inside cfp_caller_span"
+        events.iter().any(|e| {
+            e.level == Level::INFO
+                && for_obs(e, "cfp.rebalance_cycle")
+                && e.fields.contains_key("total_leases")
+                && e.fields.contains_key("leases_to_take")
+                && in_caller_span(e)
+        }),
+        "expected INFO cfp.rebalance_cycle for obs-wl inside cfp_caller_span"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e.level == Level::INFO && for_obs(e, "cfp.lease_acquired") && in_caller_span(e)
+        }),
+        "expected INFO cfp.lease_acquired for obs-wl inside cfp_caller_span"
     );
     assert!(events.iter().any(|e| {
         e.target == "azure_data_cosmos::change_feed"
             && e.fields.get("event").map(String::as_str) == Some("cfp.lease_store_op")
             && in_caller_span(e)
     }));
-    assert!(events.iter().any(|e| {
-        e.target == "azure_data_cosmos::change_feed"
-            && e.fields.get("event").map(String::as_str) == Some("cfp.batch_completed")
-            && e.fields.contains_key("callback_duration_ms")
-            && in_caller_span(e)
-    }));
+    assert!(
+        events.iter().any(|e| {
+            e.level == Level::INFO
+                && for_obs(e, "cfp.batch_completed")
+                && e.fields.contains_key("callback_duration_ms")
+                && in_caller_span(e)
+        }),
+        "expected INFO cfp.batch_completed for obs-wl inside cfp_caller_span"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e.level == Level::INFO
+                && for_obs(e, "cfp.checkpoint_committed")
+                && e.fields.get("reason").map(String::as_str) == Some("eager")
+                && in_caller_span(e)
+        }),
+        "expected INFO cfp.checkpoint_committed (eager) for obs-wl inside cfp_caller_span"
+    );
     assert!(
         events
             .iter()
-            .any(|e| for_obs(e, "cfp.run_stopped") && in_caller_span(e)),
-        "expected cfp.run_stopped for obs-wl inside cfp_caller_span"
+            .any(|e| e.level == Level::INFO && for_obs(e, "cfp.run_stopped") && in_caller_span(e)),
+        "expected INFO cfp.run_stopped for obs-wl inside cfp_caller_span"
     );
 
     // Verify compact single-line WARN cfp.failure (no embedded newlines!).
