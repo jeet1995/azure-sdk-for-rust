@@ -36,7 +36,6 @@ use std::{
     backtrace::Backtrace,
     error::Error as StdError,
     future::Future,
-    marker::PhantomData,
     num::NonZeroUsize,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, Mutex},
@@ -88,7 +87,6 @@ where
     config: DriverConfig,
     handler: ChangeFeedHandler<T>,
     lifecycle_handlers: LifecycleHandlers,
-    _marker: PhantomData<fn() -> T>,
 }
 
 impl<T> ChangeFeedProcessorBuilder<T>
@@ -127,7 +125,6 @@ where
             config: DriverConfig::new(workload_name, worker_name, mode_to_driver(mode)),
             handler,
             lifecycle_handlers: LifecycleHandlers::default(),
-            _marker: PhantomData,
         }
     }
 
