@@ -303,28 +303,6 @@ where
 // 2. ChangeFeedProcessor<T>
 // =============================================================================
 
-#[derive(Clone)]
-struct SharedStopError {
-    status: crate::CosmosStatus,
-    message: String,
-}
-
-impl SharedStopError {
-    fn from_cosmos_error(err: &crate::CosmosError) -> Self {
-        Self {
-            status: err.status(),
-            message: err.to_string(),
-        }
-    }
-
-    fn into_cosmos_error(self) -> crate::CosmosError {
-        crate::CosmosError::builder()
-            .with_status(self.status)
-            .with_message(self.message)
-            .build()
-    }
-}
-
 struct ActiveDispatch {
     generation: u64,
     cancel_dispatch: Option<oneshot::Sender<()>>,
@@ -333,11 +311,13 @@ struct ActiveDispatch {
     notifications_stopped: Option<Shared<BoxFuture<'static, ()>>>,
 }
 
+type StopResult = Result<(), (crate::CosmosStatus, String)>;
+
 #[derive(Default)]
 struct ProcessorState {
     generation: u64,
     active: Option<ActiveDispatch>,
-    stopping: Option<Shared<BoxFuture<'static, Result<(), SharedStopError>>>>,
+    stopping: Option<Shared<BoxFuture<'static, StopResult>>>,
 }
 
 fn lock_state(state: &Mutex<ProcessorState>) -> MutexGuard<'_, ProcessorState> {
@@ -516,8 +496,7 @@ where
 
                 let runtime = Arc::clone(&self.runtime);
                 let dispatch_state = Arc::clone(&self.dispatch_state);
-                let (signal_stop_complete, stop_complete) =
-                    oneshot::channel::<Result<(), SharedStopError>>();
+                let (signal_stop_complete, stop_complete) = oneshot::channel::<StopResult>();
 
                 // Spawn teardown BEFORE awaiting so dropping `stop().await`
                 // still waits for all in-flight callbacks, completes driver
@@ -535,7 +514,7 @@ where
                     let stop_result = runtime
                         .stop()
                         .await
-                        .map_err(|e| SharedStopError::from_cosmos_error(&e));
+                        .map_err(|e| (e.status(), e.to_string()));
                     // 3. Wait for the notification loop AFTER runtime.stop() so it
                     //    drains every shutdown notification cleanly through Stopped.
                     if let Some(notifications_stopped) = notifications_stopped {
@@ -558,7 +537,7 @@ where
                     let _ = signal_stop_complete.send(stop_result);
                 });
 
-                let shared: Shared<BoxFuture<'static, Result<(), SharedStopError>>> =
+                let shared: Shared<BoxFuture<'static, StopResult>> =
                     async move { stop_complete.await.unwrap_or(Ok(())) }
                         .boxed()
                         .shared();
@@ -567,9 +546,12 @@ where
             }
         };
 
-        stop_shared
-            .await
-            .map_err(SharedStopError::into_cosmos_error)
+        stop_shared.await.map_err(|(status, message)| {
+            crate::CosmosError::builder()
+                .with_status(status)
+                .with_message(message)
+                .build()
+        })
     }
 
     /// Returns `true` when the processor is currently running.
