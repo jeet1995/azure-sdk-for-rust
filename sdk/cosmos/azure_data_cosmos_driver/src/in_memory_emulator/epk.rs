@@ -140,6 +140,30 @@ fn extract_pk_at_path(
     Ok(PartitionKeyValue::UNDEFINED)
 }
 
+/// Extracts the raw JSON partition key component values from `body` for
+/// full-fidelity change feed `metadata.partitionKey` serialization.
+pub(crate) fn extract_pk_json_values(
+    body: &serde_json::Value,
+    pk_paths: &[impl AsRef<str>],
+) -> Vec<serde_json::Value> {
+    pk_paths
+        .iter()
+        .map(|path| {
+            let Ok(segments) = parse_partition_key_path(path.as_ref()) else {
+                return serde_json::json!({});
+            };
+            let mut current = body;
+            for segment in &segments {
+                match current.as_object().and_then(|obj| obj.get(segment)) {
+                    Some(next) => current = next,
+                    None => return serde_json::json!({}),
+                }
+            }
+            current.clone()
+        })
+        .collect()
+}
+
 fn parse_partition_key_path(path: &str) -> crate::error::Result<Vec<String>> {
     crate::models::partition_key::parse_path(path)
 }

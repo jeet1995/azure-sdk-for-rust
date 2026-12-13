@@ -135,9 +135,22 @@ impl ContainerClient {
     }
 
     /// Returns the resolved [`ContainerReference`] for the container this client is attached to.
-    #[cfg(feature = "unstable_dtx")]
+    #[cfg(any(feature = "unstable_dtx", feature = "unstable_change_feed_processor"))]
     pub(crate) fn container_reference(&self) -> &ContainerReference {
         &self.container_ref
+    }
+
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) fn client_context(&self) -> &ClientContext {
+        &self.context
+    }
+
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) fn change_feed_operation_context(
+        &self,
+        operation_name: &'static str,
+    ) -> CosmosOperationContext {
+        self.operation_context(operation_name)
     }
 
     pub(crate) async fn new(
