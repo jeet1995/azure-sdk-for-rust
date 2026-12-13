@@ -32,12 +32,108 @@ use std::{
 };
 use tokio::sync::Notify;
 
+async fn create_test_item<T: Serialize>(
+    container: &ContainerClient,
+    pk: &str,
+    id: &str,
+    item: &T,
+) -> SpecResult {
+    let document = serde_json::to_string(item)?;
+    container.create_item(pk.to_owned(), id, item, None).await?;
+    tracing::info!(
+        target: "cosspec::change_feed_processor",
+        event = "cosspec.ingest",
+        op = "create",
+        doc_id = id,
+        pk,
+        document = %document,
+        "ingested test document"
+    );
+    Ok(())
+}
+
+async fn replace_test_item<T: Serialize>(
+    container: &ContainerClient,
+    pk: &str,
+    id: &str,
+    item: &T,
+) -> SpecResult {
+    let document = serde_json::to_string(item)?;
+    container
+        .replace_item(pk.to_owned(), id, item, None)
+        .await?;
+    tracing::info!(
+        target: "cosspec::change_feed_processor",
+        event = "cosspec.ingest",
+        op = "replace",
+        doc_id = id,
+        pk,
+        document = %document,
+        "ingested test document"
+    );
+    Ok(())
+}
+
+async fn delete_test_item(container: &ContainerClient, pk: &str, id: &str) -> SpecResult {
+    container.delete_item(pk.to_owned(), id, None).await?;
+    tracing::info!(
+        target: "cosspec::change_feed_processor",
+        event = "cosspec.ingest",
+        op = "delete",
+        doc_id = id,
+        pk,
+        document = "",
+        "ingested test document"
+    );
+    Ok(())
+}
+
+fn log_received_item<T: Serialize>(
+    ctx: &ChangeFeedProcessorContext,
+    item: &ChangeFeedItem<T>,
+    doc_id: &str,
+) {
+    let op = match item.operation_type() {
+        Some(ChangeFeedOperationType::Create) => "create",
+        Some(ChangeFeedOperationType::Replace) => "replace",
+        Some(ChangeFeedOperationType::Delete) => "delete",
+        Some(_) => "other",
+        None => "current",
+    };
+    let document = item
+        .current()
+        .or_else(|| item.previous())
+        .and_then(|doc| serde_json::to_string(doc).ok())
+        .unwrap_or_default();
+    tracing::info!(
+        target: "cosspec::change_feed_processor",
+        event = "cosspec.handler",
+        lease_token = %ctx.lease_token(),
+        op,
+        doc_id,
+        document = %document,
+        "handler received change feed item"
+    );
+}
+
+fn log_received_items(ctx: &ChangeFeedProcessorContext, items: &[ChangeFeedItem<Item>]) {
+    for item in items {
+        let doc_id = item
+            .current()
+            .map(|doc| doc.id.as_str())
+            .or_else(|| item.metadata().and_then(|m| m.id()))
+            .or_else(|| item.previous().map(|doc| doc.id.as_str()))
+            .unwrap_or("");
+        log_received_item(ctx, item, doc_id);
+    }
+}
+
 async fn write_items(container: &ContainerClient, prefix: &str, count: usize) -> SpecResult {
     for i in 0..count {
         let id = format!("{prefix}-{i}");
         let pk = format!("pk-{}", i % 8);
         let item = Item::new(&id, &pk, i as i64);
-        container.create_item(&pk, &id, &item, None).await?;
+        create_test_item(container, &pk, &id, &item).await?;
     }
     Ok(())
 }
@@ -61,9 +157,10 @@ fn collect_ids(
        + Send
        + Sync
        + 'static {
-    move |_ctx, items: Vec<ChangeFeedItem<Item>>| {
+    move |ctx, items: Vec<ChangeFeedItem<Item>>| {
         let seen = Arc::clone(&seen);
         Box::pin(async move {
+            log_received_items(&ctx, &items);
             let mut guard = seen.lock().unwrap();
             for item in items {
                 if let Some(doc) = item.current() {
@@ -402,9 +499,7 @@ pub async fn deferred_max_interval_flushes_automatically_while_running_without_r
         async move {
             let id = format!("def-timed-{i}");
             let pk = format!("pk-{i}");
-            client
-                .create_item(&pk, &id, &Item::new(&id, &pk, i as i64), None)
-                .await
+            create_test_item(&client, &pk, &id, &Item::new(&id, &pk, i as i64)).await
         }
     });
     future::try_join_all(write_batch).await?;
@@ -796,10 +891,11 @@ pub async fn handler_error_and_panic_replay_until_success(
         "cfp-replay-wl",
         "worker-replay",
         ChangeFeedMode::LatestVersion,
-        move |_ctx, items: Vec<ChangeFeedItem<Item>>| {
+        move |ctx, items: Vec<ChangeFeedItem<Item>>| {
             let attempts_cb = Arc::clone(&attempts_cb);
             let delivered_cb = Arc::clone(&delivered_cb);
             async move {
+                log_received_items(&ctx, &items);
                 let n = attempts_cb.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     return Err(CosmosError::builder()
@@ -889,7 +985,10 @@ pub async fn repeated_start_and_concurrent_stop_release_cleanly(
         "cfp-lifecycle-wl",
         "worker-lc",
         ChangeFeedMode::LatestVersion,
-        |_ctx, _items: Vec<ChangeFeedItem<Item>>| async { Ok(()) },
+        |ctx, items: Vec<ChangeFeedItem<Item>>| async move {
+            log_received_items(&ctx, &items);
+            Ok(())
+        },
     )
     .with_feed_poll_delay(Duration::from_millis(50))
     .build()?;
@@ -1740,7 +1839,10 @@ pub async fn lease_container_validation_rejects_positive_ttl_and_non_id_pk(
             "cfp-val-wl",
             "worker-val",
             ChangeFeedMode::LatestVersion,
-            |_ctx, _items: Vec<ChangeFeedItem<Item>>| async { Ok(()) },
+            |ctx, items: Vec<ChangeFeedItem<Item>>| async move {
+                log_received_items(&ctx, &items);
+                Ok(())
+            },
         )
         .build()?;
         let start_err = processor
@@ -1879,7 +1981,10 @@ pub async fn lease_store_single_page_list_uses_one_query_without_query_plan(
         "cfp-wire01-wl",
         "worker-wire01",
         ChangeFeedMode::LatestVersion,
-        |_ctx, _items: Vec<ChangeFeedItem<Item>>| async { Ok(()) },
+        |ctx, items: Vec<ChangeFeedItem<Item>>| async move {
+            log_received_items(&ctx, &items);
+            Ok(())
+        },
     )
     .with_feed_poll_delay(Duration::from_millis(50))
     .build()?;
@@ -1932,7 +2037,10 @@ pub async fn lease_documents_use_readable_ids_and_sql_queryable_json_payload(
         "cfp-wire07-wl",
         "worker-wire07",
         ChangeFeedMode::LatestVersion,
-        |_ctx, _items: Vec<ChangeFeedItem<Item>>| async { Ok(()) },
+        |ctx, items: Vec<ChangeFeedItem<Item>>| async move {
+            log_received_items(&ctx, &items);
+            Ok(())
+        },
     )
     .with_feed_poll_delay(Duration::from_millis(50))
     .build()?;
@@ -2089,10 +2197,11 @@ pub async fn status_and_monitor_stay_non_blocking_during_blocked_callback(
         "cfp-obs01-wl",
         "worker-obs",
         ChangeFeedMode::LatestVersion,
-        move |_ctx, _items: Vec<ChangeFeedItem<Item>>| {
+        move |ctx, items: Vec<ChangeFeedItem<Item>>| {
             let entered_cb = Arc::clone(&entered_cb);
             let release_cb = Arc::clone(&release_cb);
             async move {
+                log_received_items(&ctx, &items);
                 entered_cb.store(true, Ordering::SeqCst);
                 release_cb.notified().await;
                 Ok(())
@@ -2153,9 +2262,10 @@ fn collect_latest_values(
        + Send
        + Sync
        + 'static {
-    move |_ctx, items: Vec<ChangeFeedItem<Item>>| {
+    move |ctx, items: Vec<ChangeFeedItem<Item>>| {
         let latest = Arc::clone(&latest);
         Box::pin(async move {
+            log_received_items(&ctx, &items);
             let mut guard = latest.lock().unwrap();
             for item in items {
                 if let Some(doc) = item.current() {
@@ -2182,18 +2292,12 @@ pub async fn latest_version_delivers_all_creates_and_updates_across_pagination_a
     for i in 0..6 {
         let id = format!("lv-{i}");
         let pk = format!("pk-{i}");
-        monitored
-            .client()
-            .create_item(&pk, &id, &Item::new(&id, &pk, 1), None)
-            .await?;
+        create_test_item(monitored.client(), &pk, &id, &Item::new(&id, &pk, 1)).await?;
     }
     for i in [0usize, 2, 4] {
         let id = format!("lv-{i}");
         let pk = format!("pk-{i}");
-        monitored
-            .client()
-            .replace_item(&pk, &id, &Item::new(&id, &pk, 2), None)
-            .await?;
+        replace_test_item(monitored.client(), &pk, &id, &Item::new(&id, &pk, 2)).await?;
     }
 
     let expected_wave1 = BTreeMap::from([
@@ -2243,18 +2347,12 @@ pub async fn latest_version_delivers_all_creates_and_updates_across_pagination_a
     for i in [6usize, 7] {
         let id = format!("lv-{i}");
         let pk = format!("pk-{i}");
-        monitored
-            .client()
-            .create_item(&pk, &id, &Item::new(&id, &pk, 10), None)
-            .await?;
+        create_test_item(monitored.client(), &pk, &id, &Item::new(&id, &pk, 10)).await?;
     }
     for i in [1usize, 4] {
         let id = format!("lv-{i}");
         let pk = format!("pk-{i}");
-        monitored
-            .client()
-            .replace_item(&pk, &id, &Item::new(&id, &pk, 3), None)
-            .await?;
+        replace_test_item(monitored.client(), &pk, &id, &Item::new(&id, &pk, 3)).await?;
     }
 
     let expected_wave2 = BTreeMap::from([
@@ -2311,18 +2409,12 @@ pub async fn latest_version_delivers_all_creates_and_updates_across_partition_sp
     for i in 0..4 {
         let id = format!("lvsp-pre-{i}");
         let pk = format!("pk-pre-{i}");
-        monitored
-            .client()
-            .create_item(&pk, &id, &Item::new(&id, &pk, 1), None)
-            .await?;
+        create_test_item(monitored.client(), &pk, &id, &Item::new(&id, &pk, 1)).await?;
     }
     for i in [0usize, 2] {
         let id = format!("lvsp-pre-{i}");
         let pk = format!("pk-pre-{i}");
-        monitored
-            .client()
-            .replace_item(&pk, &id, &Item::new(&id, &pk, 2), None)
-            .await?;
+        replace_test_item(monitored.client(), &pk, &id, &Item::new(&id, &pk, 2)).await?;
     }
 
     let expected_pre = BTreeMap::from([
@@ -2374,26 +2466,17 @@ pub async fn latest_version_delivers_all_creates_and_updates_across_partition_sp
     for i in 0..8 {
         let id = format!("lvsp-post-{i}");
         let pk = format!("pk-post-{i}");
-        monitored
-            .client()
-            .create_item(&pk, &id, &Item::new(&id, &pk, 10), None)
-            .await?;
+        create_test_item(monitored.client(), &pk, &id, &Item::new(&id, &pk, 10)).await?;
     }
     for i in [0usize, 2, 4, 6] {
         let id = format!("lvsp-post-{i}");
         let pk = format!("pk-post-{i}");
-        monitored
-            .client()
-            .replace_item(&pk, &id, &Item::new(&id, &pk, 20), None)
-            .await?;
+        replace_test_item(monitored.client(), &pk, &id, &Item::new(&id, &pk, 20)).await?;
     }
     for i in [1usize, 3] {
         let id = format!("lvsp-pre-{i}");
         let pk = format!("pk-pre-{i}");
-        monitored
-            .client()
-            .replace_item(&pk, &id, &Item::new(&id, &pk, 3), None)
-            .await?;
+        replace_test_item(monitored.client(), &pk, &id, &Item::new(&id, &pk, 3)).await?;
     }
 
     let expected_final = BTreeMap::from([
@@ -2473,7 +2556,7 @@ fn collect_avad_events(
        + Send
        + Sync
        + 'static {
-    move |_ctx, items: Vec<ChangeFeedItem<AvadItem>>| {
+    move |ctx, items: Vec<ChangeFeedItem<AvadItem>>| {
         let events = Arc::clone(&events);
         Box::pin(async move {
             let mut guard = events.lock().unwrap();
@@ -2497,6 +2580,7 @@ fn collect_avad_events(
                     })
                     .or_else(|| item.previous().and_then(|d| d.pk.clone()))
                     .expect("AllVersionsAndDeletes item must carry partition key");
+                log_received_item(&ctx, &item, &id);
                 let value = if op == ChangeFeedOperationType::Delete {
                     None
                 } else {
@@ -2565,10 +2649,7 @@ pub async fn all_versions_and_deletes_delivers_every_create_replace_and_delete_a
     for i in 0..2 {
         let id = format!("pre-{i}");
         let pk = format!("pk-pre-{i}");
-        monitored
-            .client()
-            .create_item(&pk, &id, &AvadItem::new(&id, &pk, 0), None)
-            .await?;
+        create_test_item(monitored.client(), &pk, &id, &AvadItem::new(&id, &pk, 0)).await?;
     }
 
     let monitor = ChangeFeedProcessorMonitor::new(
@@ -2607,23 +2688,11 @@ pub async fn all_versions_and_deletes_delivers_every_create_replace_and_delete_a
     for i in 0..3 {
         let id = format!("avad-{i}");
         let pk = format!("pk-{i}");
-        monitored
-            .client()
-            .create_item(&pk, &id, &AvadItem::new(&id, &pk, 1), None)
-            .await?;
-        monitored
-            .client()
-            .replace_item(&pk, &id, &AvadItem::new(&id, &pk, 2), None)
-            .await?;
-        monitored
-            .client()
-            .replace_item(&pk, &id, &AvadItem::new(&id, &pk, 3), None)
-            .await?;
+        create_test_item(monitored.client(), &pk, &id, &AvadItem::new(&id, &pk, 1)).await?;
+        replace_test_item(monitored.client(), &pk, &id, &AvadItem::new(&id, &pk, 2)).await?;
+        replace_test_item(monitored.client(), &pk, &id, &AvadItem::new(&id, &pk, 3)).await?;
     }
-    monitored
-        .client()
-        .delete_item("pk-0", "avad-0", None)
-        .await?;
+    delete_test_item(monitored.client(), "pk-0", "avad-0").await?;
 
     assert!(
         wait_for(Duration::from_secs(60), || {
@@ -2670,22 +2739,28 @@ pub async fn all_versions_and_deletes_delivers_every_create_replace_and_delete_a
     );
 
     // Wave 2 (while stopped): replace + delete existing item, create + replace new item.
-    monitored
-        .client()
-        .replace_item("pk-1", "avad-1", &AvadItem::new("avad-1", "pk-1", 4), None)
-        .await?;
-    monitored
-        .client()
-        .delete_item("pk-1", "avad-1", None)
-        .await?;
-    monitored
-        .client()
-        .create_item("pk-3", "avad-3", &AvadItem::new("avad-3", "pk-3", 1), None)
-        .await?;
-    monitored
-        .client()
-        .replace_item("pk-3", "avad-3", &AvadItem::new("avad-3", "pk-3", 2), None)
-        .await?;
+    replace_test_item(
+        monitored.client(),
+        "pk-1",
+        "avad-1",
+        &AvadItem::new("avad-1", "pk-1", 4),
+    )
+    .await?;
+    delete_test_item(monitored.client(), "pk-1", "avad-1").await?;
+    create_test_item(
+        monitored.client(),
+        "pk-3",
+        "avad-3",
+        &AvadItem::new("avad-3", "pk-3", 1),
+    )
+    .await?;
+    replace_test_item(
+        monitored.client(),
+        "pk-3",
+        "avad-3",
+        &AvadItem::new("avad-3", "pk-3", 2),
+    )
+    .await?;
 
     let wave2_events = Arc::new(Mutex::new(Vec::<AvadEvent>::new()));
     let processor2 = ChangeFeedProcessorBuilder::new(
@@ -2752,15 +2827,13 @@ pub async fn all_versions_and_deletes_deferred_flushes_atomically_on_stop_withou
     let page_limit = MaxItemCountHint::Limit(NonZeroU32::new(2).unwrap());
 
     // Seed pre-start item that StartFrom::Now must skip.
-    monitored
-        .client()
-        .create_item(
-            "pk-pre",
-            "pre-def-0",
-            &AvadItem::new("pre-def-0", "pk-pre", 0),
-            None,
-        )
-        .await?;
+    create_test_item(
+        monitored.client(),
+        "pk-pre",
+        "pre-def-0",
+        &AvadItem::new("pre-def-0", "pk-pre", 0),
+    )
+    .await?;
 
     let monitor = ChangeFeedProcessorMonitor::new(
         monitored.client().clone(),
@@ -2794,55 +2867,42 @@ pub async fn all_versions_and_deletes_deferred_flushes_atomically_on_stop_withou
     // plus create -> replace on a second PK). Under default 300s Deferred mode, all 6 events
     // must remain in memory with zero ReplaceItem writes before stop().
     tap.clear();
-    monitored
-        .client()
-        .create_item(
-            "pk-0",
-            "avad-d0",
-            &AvadItem::new("avad-d0", "pk-0", 1),
-            None,
-        )
-        .await?;
-    monitored
-        .client()
-        .replace_item(
-            "pk-0",
-            "avad-d0",
-            &AvadItem::new("avad-d0", "pk-0", 2),
-            None,
-        )
-        .await?;
-    monitored
-        .client()
-        .replace_item(
-            "pk-0",
-            "avad-d0",
-            &AvadItem::new("avad-d0", "pk-0", 3),
-            None,
-        )
-        .await?;
-    monitored
-        .client()
-        .delete_item("pk-0", "avad-d0", None)
-        .await?;
-    monitored
-        .client()
-        .create_item(
-            "pk-1",
-            "avad-d1",
-            &AvadItem::new("avad-d1", "pk-1", 1),
-            None,
-        )
-        .await?;
-    monitored
-        .client()
-        .replace_item(
-            "pk-1",
-            "avad-d1",
-            &AvadItem::new("avad-d1", "pk-1", 2),
-            None,
-        )
-        .await?;
+    create_test_item(
+        monitored.client(),
+        "pk-0",
+        "avad-d0",
+        &AvadItem::new("avad-d0", "pk-0", 1),
+    )
+    .await?;
+    replace_test_item(
+        monitored.client(),
+        "pk-0",
+        "avad-d0",
+        &AvadItem::new("avad-d0", "pk-0", 2),
+    )
+    .await?;
+    replace_test_item(
+        monitored.client(),
+        "pk-0",
+        "avad-d0",
+        &AvadItem::new("avad-d0", "pk-0", 3),
+    )
+    .await?;
+    delete_test_item(monitored.client(), "pk-0", "avad-d0").await?;
+    create_test_item(
+        monitored.client(),
+        "pk-1",
+        "avad-d1",
+        &AvadItem::new("avad-d1", "pk-1", 1),
+    )
+    .await?;
+    replace_test_item(
+        monitored.client(),
+        "pk-1",
+        "avad-d1",
+        &AvadItem::new("avad-d1", "pk-1", 2),
+    )
+    .await?;
 
     assert!(
         wait_for(Duration::from_secs(60), || {
@@ -2903,37 +2963,28 @@ pub async fn all_versions_and_deletes_deferred_flushes_atomically_on_stop_withou
     );
 
     // Wave 2 while stopped: replace + delete avad-d1, create + replace avad-d2.
-    monitored
-        .client()
-        .replace_item(
-            "pk-1",
-            "avad-d1",
-            &AvadItem::new("avad-d1", "pk-1", 3),
-            None,
-        )
-        .await?;
-    monitored
-        .client()
-        .delete_item("pk-1", "avad-d1", None)
-        .await?;
-    monitored
-        .client()
-        .create_item(
-            "pk-2",
-            "avad-d2",
-            &AvadItem::new("avad-d2", "pk-2", 1),
-            None,
-        )
-        .await?;
-    monitored
-        .client()
-        .replace_item(
-            "pk-2",
-            "avad-d2",
-            &AvadItem::new("avad-d2", "pk-2", 2),
-            None,
-        )
-        .await?;
+    replace_test_item(
+        monitored.client(),
+        "pk-1",
+        "avad-d1",
+        &AvadItem::new("avad-d1", "pk-1", 3),
+    )
+    .await?;
+    delete_test_item(monitored.client(), "pk-1", "avad-d1").await?;
+    create_test_item(
+        monitored.client(),
+        "pk-2",
+        "avad-d2",
+        &AvadItem::new("avad-d2", "pk-2", 1),
+    )
+    .await?;
+    replace_test_item(
+        monitored.client(),
+        "pk-2",
+        "avad-d2",
+        &AvadItem::new("avad-d2", "pk-2", 2),
+    )
+    .await?;
 
     let wave2_events = Arc::new(Mutex::new(Vec::<AvadEvent>::new()));
     let processor2 = ChangeFeedProcessorBuilder::new(
