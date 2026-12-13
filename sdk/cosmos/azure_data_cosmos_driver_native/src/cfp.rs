@@ -3332,4 +3332,154 @@ mod tests {
         cosmos_completion_queue_shutdown(queue);
         cosmos_completion_queue_free(queue);
     }
+
+    #[test]
+    fn cfp_ffi_propagates_tracing_span_and_target() {
+        use tracing::field::{Field, Visit};
+        use tracing::{Event, Subscriber};
+        use tracing_subscriber::layer::{Context as LayerContext, SubscriberExt};
+        use tracing_subscriber::registry::LookupSpan;
+        use tracing_subscriber::Layer;
+
+        #[derive(Default)]
+        struct EventNameVisitor(Option<String>);
+
+        impl Visit for EventNameVisitor {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "event" {
+                    self.0 = Some(value.to_owned());
+                }
+            }
+
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "event" && self.0.is_none() {
+                    self.0 = Some(format!("{value:?}").trim_matches('"').to_owned());
+                }
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        struct CapturedEvent {
+            target: String,
+            event: Option<String>,
+            in_caller_span: bool,
+        }
+
+        #[derive(Clone, Default)]
+        struct SpanCaptureLayer {
+            events: Arc<Mutex<Vec<CapturedEvent>>>,
+        }
+
+        impl SpanCaptureLayer {
+            fn global() -> &'static Self {
+                static GLOBAL: std::sync::OnceLock<SpanCaptureLayer> = std::sync::OnceLock::new();
+                GLOBAL.get_or_init(|| {
+                    let layer = SpanCaptureLayer::default();
+                    let subscriber = tracing_subscriber::Registry::default().with(layer.clone());
+                    let _ = tracing::subscriber::set_global_default(subscriber);
+                    layer
+                })
+            }
+
+            fn snapshot(&self) -> Vec<CapturedEvent> {
+                self.events.lock().unwrap().clone()
+            }
+        }
+
+        impl<S> Layer<S> for SpanCaptureLayer
+        where
+            S: Subscriber + for<'a> LookupSpan<'a>,
+        {
+            fn on_event(&self, event: &Event<'_>, ctx: LayerContext<'_, S>) {
+                let target = event.metadata().target();
+                if target != "azure_data_cosmos::change_feed" && target != "cfp" {
+                    return;
+                }
+                let mut visitor = EventNameVisitor::default();
+                event.record(&mut visitor);
+                let in_caller_span = ctx
+                    .event_scope(event)
+                    .map(|scope| scope.into_iter().any(|s| s.name() == "cfp_ffi_caller"))
+                    .unwrap_or(false);
+                self.events.lock().unwrap().push(CapturedEvent {
+                    target: target.to_owned(),
+                    event: visitor.0,
+                    in_caller_span,
+                });
+            }
+        }
+
+        let capture = SpanCaptureLayer::global();
+        let fixture = EmulatorFixture::new(true);
+        let queue = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+        assert!(!queue.is_null());
+
+        let mut cfg = cosmos_cfp_config_default();
+        cfg.workload_name = view(b"cfp-span-wl");
+        cfg.worker_name = view(b"cfp-span-worker");
+        cfg.start_from = CosmosCfpStartFrom::CosmosCfpStartFromBeginning as i32;
+        cfg.feed_poll_delay_ms = 20;
+        cfg.lease_renew_interval_ms = 1_000;
+        cfg.lease_expiration_interval_ms = 2_000;
+
+        let mut cfp = ptr::null_mut();
+        let mut err = ptr::null_mut();
+        assert_eq!(
+            cosmos_cfp_create(
+                fixture.driver,
+                fixture.monitored,
+                fixture.driver,
+                fixture.leases,
+                &cfg,
+                &mut cfp,
+                &mut err,
+            ),
+            COSMOS_STATUS_SUCCESS
+        );
+
+        {
+            let _guard = tracing::info_span!("cfp_ffi_caller").entered();
+            start_cfp_sync(cfp, queue, 1);
+
+            assert!(
+                wait_for_condition(Duration::from_secs(10), || {
+                    capture.snapshot().iter().any(|ev| {
+                        ev.target == "azure_data_cosmos::change_feed"
+                            && ev.event.as_deref() == Some("cfp.lease_acquired")
+                            && ev.in_caller_span
+                    })
+                }),
+                "spawned CFP tasks must inherit caller span and emit azure_data_cosmos::change_feed events; captured={:?}",
+                capture.snapshot()
+            );
+
+            stop_cfp_sync(cfp, queue, 2);
+        }
+
+        let events = capture.snapshot();
+        assert!(
+            !events.iter().any(|ev| ev.target == "cfp"),
+            "no legacy target=\"cfp\" events may be emitted"
+        );
+        assert!(
+            events.iter().any(|ev| {
+                ev.target == "azure_data_cosmos::change_feed"
+                    && ev.event.as_deref() == Some("cfp.run_started")
+                    && ev.in_caller_span
+            }),
+            "cfp.run_started must propagate through caller span"
+        );
+        assert!(
+            events.iter().any(|ev| {
+                ev.target == "azure_data_cosmos::change_feed"
+                    && ev.event.as_deref() == Some("cfp.run_stopped")
+                    && ev.in_caller_span
+            }),
+            "cfp.run_stopped must propagate through caller span"
+        );
+
+        cosmos_cfp_free(cfp);
+        cosmos_completion_queue_shutdown(queue);
+        cosmos_completion_queue_free(queue);
+    }
 }

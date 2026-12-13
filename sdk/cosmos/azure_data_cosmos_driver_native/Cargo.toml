@@ -53,6 +53,7 @@ mimalloc = { version = "0.1.52", default-features = false, optional = true }
 azure_data_cosmos_driver = { path = "../azure_data_cosmos_driver", version = "1.1.1", default-features = false, features = ["__internal_mocking", "__internal_in_memory_emulator", "__internal_test_diagnostics_construction"] }
 azure_core = { workspace = true, default-features = false }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "test-util"] }
+tracing-subscriber = { workspace = true, features = ["registry"] }
 
 [build-dependencies]
 cbindgen = "0.29.2"

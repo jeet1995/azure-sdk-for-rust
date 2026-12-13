@@ -277,41 +277,46 @@ pub(crate) fn spawn_completion_task<Fut>(
     Fut: Future<Output = PendingCompletion> + Send + 'static,
 {
     use futures::future::FutureExt;
+    use tracing::instrument::WithSubscriber;
 
-    runtime.tokio.spawn(async move {
-        let user_data = ctx.user_data.as_isize();
-        let op_inner = Arc::clone(&ctx.op_inner);
-        let include_details = ctx.include_error_details;
-        let work = std::panic::AssertUnwindSafe(build_completion(
-            user_data,
-            Arc::clone(&op_inner),
-            include_details,
-        ));
-        let completion = match work.catch_unwind().await {
-            Ok(pending) => pending,
-            Err(panic_payload) => {
-                let panic_msg = panic_payload_message(&*panic_payload);
-                tracing::error!(
-                    panic = %panic_msg,
-                    "submit: task panicked; synthesizing ERROR completion"
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    runtime.tokio.spawn(
+        tracing::Instrument::in_current_span(async move {
+            let user_data = ctx.user_data.as_isize();
+            let op_inner = Arc::clone(&ctx.op_inner);
+            let include_details = ctx.include_error_details;
+            let work = std::panic::AssertUnwindSafe(build_completion(
+                user_data,
+                Arc::clone(&op_inner),
+                include_details,
+            ));
+            let completion = match work.catch_unwind().await {
+                Ok(pending) => pending,
+                Err(panic_payload) => {
+                    let panic_msg = panic_payload_message(&*panic_payload);
+                    tracing::error!(
+                        panic = %panic_msg,
+                        "submit: task panicked; synthesizing ERROR completion"
+                    );
+                    let panic_err = azure_data_cosmos_driver::error::CosmosError::builder()
+                        .with_status(CosmosErrorCode::panic_status())
+                        .with_message(format!(
+                            "driver future panicked inside the wrapper (panic firewall): {panic_msg}"
+                        ))
+                        .build();
+                    PendingCompletion::error(user_data, op_inner, panic_err, include_details)
+                }
+            };
+            let rc = CompletionQueue::enqueue_into_inner(&ctx.queue, completion);
+            if rc != CosmosErrorCode::CosmosErrorCodeSuccess {
+                tracing::warn!(
+                    rc = ?rc,
+                    "submit: completion dropped (queue shutdown or full)",
                 );
-                let panic_err = azure_data_cosmos_driver::error::CosmosError::builder()
-                    .with_status(CosmosErrorCode::panic_status())
-                    .with_message(format!(
-                        "driver future panicked inside the wrapper (panic firewall): {panic_msg}"
-                    ))
-                    .build();
-                PendingCompletion::error(user_data, op_inner, panic_err, include_details)
             }
-        };
-        let rc = CompletionQueue::enqueue_into_inner(&ctx.queue, completion);
-        if rc != CosmosErrorCode::CosmosErrorCodeSuccess {
-            tracing::warn!(
-                rc = ?rc,
-                "submit: completion dropped (queue shutdown or full)",
-            );
-        }
-    });
+        })
+        .with_subscriber(dispatch),
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
