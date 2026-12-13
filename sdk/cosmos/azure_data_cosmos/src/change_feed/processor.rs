@@ -49,7 +49,7 @@ use tracing::instrument::WithSubscriber;
 // 1. ChangeFeedProcessorBuilder<T>
 // =============================================================================
 
-type ErasedBatchHandler<T> = Arc<
+type ChangeFeedHandler<T> = Arc<
     dyn Fn(
             ChangeFeedProcessorContext,
             Vec<ChangeFeedItem<T>>,
@@ -87,7 +87,7 @@ where
     monitored_container: ContainerClient,
     lease_store: LeaseStoreOptions,
     config: DriverConfig,
-    handler: ErasedBatchHandler<T>,
+    handler: ChangeFeedHandler<T>,
     lifecycle_handlers: LifecycleHandlers,
     _marker: PhantomData<fn() -> T>,
 }
@@ -120,13 +120,13 @@ where
         F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = crate::Result<()>> + Send + 'static,
     {
-        let erased: ErasedBatchHandler<T> =
+        let handler: ChangeFeedHandler<T> =
             Arc::new(move |ctx, items| Box::pin(handler(ctx, items)));
         Self {
             monitored_container,
             lease_store,
             config: DriverConfig::new(workload_name, worker_name, mode_to_driver(mode)),
-            handler: erased,
+            handler,
             lifecycle_handlers: LifecycleHandlers::default(),
             _marker: PhantomData,
         }
@@ -359,7 +359,7 @@ where
     workload_name: String,
     worker_name: String,
     runtime: Arc<DriverProcessorRuntime>,
-    handler: ErasedBatchHandler<T>,
+    handler: ChangeFeedHandler<T>,
     lifecycle_handlers: LifecycleHandlers,
     host_loop: Arc<Mutex<HostLoopState>>,
 }
@@ -612,7 +612,7 @@ where
 
 async fn run_host_loop<T>(
     runtime: Arc<DriverProcessorRuntime>,
-    handler: ErasedBatchHandler<T>,
+    handler: ChangeFeedHandler<T>,
     workload_name: String,
     worker_name: String,
     cancel_rx: oneshot::Receiver<()>,
