@@ -67,8 +67,8 @@ impl UserData {
 /// queue's deque drops back-pressured completions cleanly, and the
 /// operation-handle state stays consistent through the existing
 /// `Arc` plumbing.
-struct SpawnContext {
-    queue: Arc<CompletionQueueInner>,
+pub(crate) struct SpawnContext {
+    pub(crate) queue: Arc<CompletionQueueInner>,
     op_inner: Arc<OperationInner>,
     user_data: UserData,
     include_error_details: bool,
@@ -99,7 +99,7 @@ enum SuccessKind {
 /// `cosmos_operation_handle_t *`. Returns `Err(status_code)` on
 /// validation failure so the caller can write the packed status code into
 /// `out_pre_error` and return NULL.
-fn pre_flight_spawn(
+pub(crate) fn pre_flight_spawn(
     queue: *mut CompletionQueue,
     user_data: isize,
 ) -> Result<(SpawnContext, *mut OperationHandle), CosmosErrorCode> {
@@ -264,6 +264,59 @@ fn spawn_oneshot<Fut, R>(
             );
         }
     });
+}
+
+/// Routes an arbitrary completion-producing future through the standard
+/// panic-firewalled submit pipeline.
+#[cfg(feature = "unstable_change_feed_processor")]
+pub(crate) fn spawn_completion_task<Fut>(
+    ctx: SpawnContext,
+    runtime: Arc<crate::runtime::RuntimeContext>,
+    build_completion: impl FnOnce(isize, Arc<OperationInner>, bool) -> Fut + Send + 'static,
+) where
+    Fut: Future<Output = PendingCompletion> + Send + 'static,
+{
+    use futures::future::FutureExt;
+    use tracing::instrument::WithSubscriber;
+
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    runtime.tokio.spawn(
+        tracing::Instrument::in_current_span(async move {
+            let user_data = ctx.user_data.as_isize();
+            let op_inner = Arc::clone(&ctx.op_inner);
+            let include_details = ctx.include_error_details;
+            let work = std::panic::AssertUnwindSafe(build_completion(
+                user_data,
+                Arc::clone(&op_inner),
+                include_details,
+            ));
+            let completion = match work.catch_unwind().await {
+                Ok(pending) => pending,
+                Err(panic_payload) => {
+                    let panic_msg = panic_payload_message(&*panic_payload);
+                    tracing::error!(
+                        panic = %panic_msg,
+                        "submit: task panicked; synthesizing ERROR completion"
+                    );
+                    let panic_err = azure_data_cosmos_driver::error::CosmosError::builder()
+                        .with_status(CosmosErrorCode::panic_status())
+                        .with_message(format!(
+                            "driver future panicked inside the wrapper (panic firewall): {panic_msg}"
+                        ))
+                        .build();
+                    PendingCompletion::error(user_data, op_inner, panic_err, include_details)
+                }
+            };
+            let rc = CompletionQueue::enqueue_into_inner(&ctx.queue, completion);
+            if rc != CosmosErrorCode::CosmosErrorCodeSuccess {
+                tracing::warn!(
+                    rc = ?rc,
+                    "submit: completion dropped (queue shutdown or full)",
+                );
+            }
+        })
+        .with_subscriber(dispatch),
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

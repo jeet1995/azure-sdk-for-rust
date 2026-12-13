@@ -279,6 +279,30 @@ fn generate_c_header() {
             "content_response_on_write_t".into(),
         ),
         ("CosmosPatchStrategy".into(), "patch_strategy_t".into()),
+        // Change Feed Processor C ABI types (unstable_change_feed_processor).
+        ("CfpHandle".into(), "cfp_t".into()),
+        ("CfpBatchAckHandle".into(), "cfp_batch_ack_t".into()),
+        ("CfpLeaseStoreHandle".into(), "cfp_lease_store_t".into()),
+        ("CosmosCfpConfig".into(), "cfp_config_t".into()),
+        ("CosmosCfpBatch".into(), "cfp_batch_t".into()),
+        ("CosmosCfpItemBytes".into(), "cfp_item_bytes_t".into()),
+        ("CosmosCfpFeedMode".into(), "cfp_feed_mode_t".into()),
+        (
+            "CosmosCfpCheckpointPolicy".into(),
+            "cfp_checkpoint_policy_t".into(),
+        ),
+        ("CosmosCfpStartFrom".into(), "cfp_start_from_t".into()),
+        ("CosmosCfpLeaseOpKind".into(), "cfp_lease_op_kind_t".into()),
+        ("CosmosCfpLeaseOp".into(), "cfp_lease_op_t".into()),
+        (
+            "CosmosCfpLeaseOpOutcome".into(),
+            "cfp_lease_op_outcome_t".into(),
+        ),
+        ("CosmosCfpLeaseRecord".into(), "cfp_lease_record_t".into()),
+        (
+            "CosmosCfpLeaseOpResult".into(),
+            "cfp_lease_op_result_t".into(),
+        ),
     ]);
 
     let config = cbindgen::Config {
@@ -339,6 +363,10 @@ fn generate_c_header() {
                 "CosmosFaultInjectionOperationType".into(),
                 "CosmosFaultInjectionErrorType".into(),
                 "CosmosFaultInjectionTransportKind".into(),
+                "CosmosCfpFeedMode".into(),
+                "CosmosCfpCheckpointPolicy".into(),
+                "CosmosCfpStartFrom".into(),
+                "CosmosCfpLeaseOpOutcome".into(),
             ],
             // Test-only C-ABI helpers gated behind the `test-abi` feature.
             // Kept out of the public header even when the feature is on so
