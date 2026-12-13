@@ -327,10 +327,10 @@ impl SharedStopError {
 
 struct ActiveDispatch {
     generation: u64,
-    cancel_tx: Option<oneshot::Sender<()>>,
-    notification_drop_cancel_tx: Option<oneshot::Sender<()>>,
-    batch_join: Shared<BoxFuture<'static, ()>>,
-    notification_join: Option<Shared<BoxFuture<'static, ()>>>,
+    cancel_dispatch: Option<oneshot::Sender<()>>,
+    cancel_notifications_on_drop: Option<oneshot::Sender<()>>,
+    dispatch_stopped: Shared<BoxFuture<'static, ()>>,
+    notifications_stopped: Option<Shared<BoxFuture<'static, ()>>>,
 }
 
 #[derive(Default)]
@@ -495,20 +495,20 @@ where
                 existing.clone()
             } else {
                 let active = guard.active.take();
-                let (stop_gen, batch_join, notification_join, notification_drop_guard) =
+                let (stop_gen, dispatch_stopped, notifications_stopped, keep_notifications_alive) =
                     match active {
                         Some(mut handle) => {
-                            if let Some(tx) = handle.cancel_tx.take() {
-                                let _ = tx.send(());
+                            if let Some(cancel) = handle.cancel_dispatch.take() {
+                                let _ = cancel.send(());
                             }
-                            // Keep `notification_drop_cancel_tx` alive until `notification_join`
+                            // Keep `cancel_notifications_on_drop` alive until `notifications_stopped`
                             // completes so `run_notification_loop` drains all `LeaseReleased` /
                             // `Error` notifications emitted during `runtime.stop()` through `Stopped`.
                             (
                                 Some(handle.generation),
-                                Some(handle.batch_join),
-                                handle.notification_join,
-                                handle.notification_drop_cancel_tx.take(),
+                                Some(handle.dispatch_stopped),
+                                handle.notifications_stopped,
+                                handle.cancel_notifications_on_drop.take(),
                             )
                         }
                         None => (None, None, None, None),
@@ -516,18 +516,19 @@ where
 
                 let runtime = Arc::clone(&self.runtime);
                 let dispatch_state = Arc::clone(&self.dispatch_state);
-                let (done_tx, done_rx) = oneshot::channel::<Result<(), SharedStopError>>();
+                let (signal_stop_complete, stop_complete) =
+                    oneshot::channel::<Result<(), SharedStopError>>();
 
                 // Spawn teardown BEFORE awaiting so dropping `stop().await`
-                // still joins all in-flight callbacks, completes driver
+                // still waits for all in-flight callbacks, completes driver
                 // shutdown, drains lifecycle notifications, and clears
                 // `stopping` without touching any newer generation.
                 spawn_traced(async move {
-                    // 1. Join the dispatch loop and all <= K active callback
+                    // 1. Wait for the dispatch loop and all <= K active callback
                     //    wrappers FIRST so zero user callbacks remain running and
                     //    no racing callback can ack() during lease release.
-                    if let Some(join) = batch_join {
-                        join.await;
+                    if let Some(dispatch_stopped) = dispatch_stopped {
+                        dispatch_stopped.await;
                     }
                     // 2. Shut down driver runtime (flushes+releases leases and
                     //    emits LeaseReleased + Stopped into NotificationRingBuffer).
@@ -535,12 +536,12 @@ where
                         .stop()
                         .await
                         .map_err(|e| SharedStopError::from_cosmos_error(&e));
-                    // 3. Join the notification loop AFTER runtime.stop() so it
+                    // 3. Wait for the notification loop AFTER runtime.stop() so it
                     //    drains every shutdown notification cleanly through Stopped.
-                    if let Some(join) = notification_join {
-                        join.await;
+                    if let Some(notifications_stopped) = notifications_stopped {
+                        notifications_stopped.await;
                     }
-                    drop(notification_drop_guard);
+                    drop(keep_notifications_alive);
                     {
                         let mut state = lock_state(&dispatch_state);
                         state.stopping = None;
@@ -554,11 +555,11 @@ where
                             }
                         }
                     }
-                    let _ = done_tx.send(stop_result);
+                    let _ = signal_stop_complete.send(stop_result);
                 });
 
                 let shared: Shared<BoxFuture<'static, Result<(), SharedStopError>>> =
-                    async move { done_rx.await.unwrap_or(Ok(())) }
+                    async move { stop_complete.await.unwrap_or(Ok(())) }
                         .boxed()
                         .shared();
                 guard.stopping = Some(shared.clone());
@@ -577,18 +578,18 @@ where
     }
 
     fn launch_background_loops(&self, generation: u64) -> ActiveDispatch {
-        let (cancel_tx, dispatch_join_rx) = self.spawn_dispatch_loop();
-        let (notification_drop_cancel_tx, notification_join_rx) = self.spawn_notification_loop();
+        let (cancel_dispatch, dispatch_stopped) = self.spawn_dispatch_loop();
+        let (cancel_notifications_on_drop, notifications_stopped) = self.spawn_notification_loop();
 
-        let batch_join: Shared<BoxFuture<'static, ()>> = async move {
-            let _ = dispatch_join_rx.await;
+        let dispatch_stopped: Shared<BoxFuture<'static, ()>> = async move {
+            let _ = dispatch_stopped.await;
         }
         .boxed()
         .shared();
 
-        let notification_join = notification_join_rx.map(|rx| {
+        let notifications_stopped = notifications_stopped.map(|stopped| {
             async move {
-                let _ = rx.await;
+                let _ = stopped.await;
             }
             .boxed()
             .shared()
@@ -596,16 +597,16 @@ where
 
         ActiveDispatch {
             generation,
-            cancel_tx: Some(cancel_tx),
-            notification_drop_cancel_tx,
-            batch_join,
-            notification_join,
+            cancel_dispatch: Some(cancel_dispatch),
+            cancel_notifications_on_drop,
+            dispatch_stopped,
+            notifications_stopped,
         }
     }
 
     fn spawn_dispatch_loop(&self) -> (oneshot::Sender<()>, oneshot::Receiver<()>) {
-        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-        let (join_tx, join_rx) = oneshot::channel::<()>();
+        let (cancel_dispatch, dispatch_cancelled) = oneshot::channel::<()>();
+        let (signal_stopped, dispatch_stopped) = oneshot::channel::<()>();
         let runtime = Arc::clone(&self.runtime);
         let change_feed_handler = Arc::clone(&self.change_feed_handler);
         let workload_name = self.workload_name.clone();
@@ -617,13 +618,13 @@ where
                 change_feed_handler,
                 workload_name,
                 worker_name,
-                cancel_rx,
+                dispatch_cancelled,
             )
             .await;
-            let _ = join_tx.send(());
+            let _ = signal_stopped.send(());
         });
 
-        (cancel_tx, join_rx)
+        (cancel_dispatch, dispatch_stopped)
     }
 
     fn spawn_notification_loop(
@@ -633,8 +634,8 @@ where
             return (None, None);
         }
 
-        let (drop_tx, drop_rx) = oneshot::channel::<()>();
-        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let (cancel_on_drop, drop_cancelled) = oneshot::channel::<()>();
+        let (signal_stopped, notifications_stopped) = oneshot::channel::<()>();
         let runtime = Arc::clone(&self.runtime);
         let lease_lifecycle_handlers = self.lease_lifecycle_handlers.clone();
         let workload_name = self.workload_name.clone();
@@ -646,13 +647,13 @@ where
                 lease_lifecycle_handlers,
                 workload_name,
                 worker_name,
-                drop_rx,
+                drop_cancelled,
             )
             .await;
-            let _ = done_tx.send(());
+            let _ = signal_stopped.send(());
         });
 
-        (Some(drop_tx), Some(done_rx))
+        (Some(cancel_on_drop), Some(notifications_stopped))
     }
 }
 
@@ -664,11 +665,11 @@ where
         self.runtime.request_cancel();
         let mut guard = lock_state(&self.dispatch_state);
         if let Some(handle) = guard.active.as_mut() {
-            if let Some(tx) = handle.cancel_tx.take() {
-                let _ = tx.send(());
+            if let Some(cancel) = handle.cancel_dispatch.take() {
+                let _ = cancel.send(());
             }
-            if let Some(tx) = handle.notification_drop_cancel_tx.take() {
-                let _ = tx.send(());
+            if let Some(cancel) = handle.cancel_notifications_on_drop.take() {
+                let _ = cancel.send(());
             }
         }
     }
@@ -683,18 +684,18 @@ async fn run_dispatch_loop<T>(
     change_feed_handler: ChangeFeedHandler<T>,
     workload_name: String,
     worker_name: String,
-    cancel_rx: oneshot::Receiver<()>,
+    dispatch_cancelled: oneshot::Receiver<()>,
 ) where
     T: DeserializeOwned + Send + 'static,
 {
-    let cancel_shared = cancel_rx.shared();
+    let cancel_shared = dispatch_cancelled.shared();
     // Bounded automatically to <= K entries because each `ReadyBatch`'s
     // `BatchAckHandle` holds one of the driver's K poller permits until
     // `ack()`, `abandon()`, or `Drop`.
     let mut in_flight: Vec<oneshot::Receiver<()>> = Vec::new();
 
     loop {
-        in_flight.retain_mut(|rx| matches!(rx.try_recv(), Ok(None)));
+        in_flight.retain_mut(|batch_done| matches!(batch_done.try_recv(), Ok(None)));
 
         let next_batch = {
             let batch_fut = runtime.next_batch();
@@ -721,7 +722,7 @@ async fn run_dispatch_loop<T>(
         let workload_name = workload_name.clone();
         let worker_name = worker_name.clone();
         let cancel_shared = cancel_shared.clone();
-        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let (signal_batch_done, batch_done) = oneshot::channel::<()>();
 
         spawn_traced(async move {
             execute_batch_callback(
@@ -733,16 +734,16 @@ async fn run_dispatch_loop<T>(
                 cancel_shared,
             )
             .await;
-            let _ = done_tx.send(());
+            let _ = signal_batch_done.send(());
         });
 
-        in_flight.push(done_rx);
+        in_flight.push(batch_done);
     }
 
-    // Drain and join all <= K tracked callback wrappers before returning so
+    // Drain and wait for all <= K tracked callback wrappers before returning so
     // stop() guarantees zero callbacks are still executing.
-    for rx in in_flight {
-        let _ = rx.await;
+    for batch_done in in_flight {
+        let _ = batch_done.await;
     }
 }
 
@@ -980,9 +981,9 @@ async fn run_notification_loop(
     lease_lifecycle_handlers: LeaseLifecycleHandlers,
     workload_name: String,
     worker_name: String,
-    drop_cancel_rx: oneshot::Receiver<()>,
+    drop_cancelled: oneshot::Receiver<()>,
 ) {
-    let cancel_shared = drop_cancel_rx.shared();
+    let cancel_shared = drop_cancelled.shared();
 
     loop {
         let next = {
