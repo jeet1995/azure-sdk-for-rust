@@ -62,13 +62,13 @@ type LeaseEventHandler = Arc<dyn Fn(&str) + Send + Sync + 'static>;
 type ErrorEventHandler = Arc<dyn Fn(Option<&str>, &crate::CosmosError) + Send + Sync + 'static>;
 
 #[derive(Clone, Default, SafeDebug)]
-struct LifecycleHandlers {
+struct LeaseLifecycleHandlers {
     lease_acquired: Option<LeaseEventHandler>,
     lease_released: Option<LeaseEventHandler>,
     error: Option<ErrorEventHandler>,
 }
 
-impl LifecycleHandlers {
+impl LeaseLifecycleHandlers {
     fn has_any(&self) -> bool {
         self.lease_acquired.is_some() || self.lease_released.is_some() || self.error.is_some()
     }
@@ -86,8 +86,8 @@ where
     monitored_container: ContainerClient,
     lease_store: LeaseStoreOptions,
     config: DriverConfig,
-    handler: ChangeFeedHandler<T>,
-    lifecycle_handlers: LifecycleHandlers,
+    change_feed_handler: ChangeFeedHandler<T>,
+    lease_lifecycle_handlers: LeaseLifecycleHandlers,
 }
 
 impl<T> ChangeFeedProcessorBuilder<T>
@@ -104,7 +104,7 @@ where
     ///   to an individual worker instance.
     /// - `mode`: SDK-owned [`ChangeFeedMode`] (`LatestVersion` or
     ///   `AllVersionsAndDeletes`).
-    /// - `handler`: async callback invoked serially per batch with
+    /// - `change_feed_handler`: async callback invoked serially per batch with
     ///   `Send + Sync + 'static` bounds.
     pub fn new<F, Fut>(
         monitored_container: ContainerClient,
@@ -112,20 +112,20 @@ where
         workload_name: impl Into<String>,
         worker_name: impl Into<String>,
         mode: ChangeFeedMode,
-        handler: F,
+        change_feed_handler: F,
     ) -> Self
     where
         F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = crate::Result<()>> + Send + 'static,
     {
-        let handler: ChangeFeedHandler<T> =
-            Arc::new(move |ctx, items| Box::pin(handler(ctx, items)));
+        let change_feed_handler: ChangeFeedHandler<T> =
+            Arc::new(move |ctx, items| Box::pin(change_feed_handler(ctx, items)));
         Self {
             monitored_container,
             lease_store,
             config: DriverConfig::new(workload_name, worker_name, mode_to_driver(mode)),
-            handler,
-            lifecycle_handlers: LifecycleHandlers::default(),
+            change_feed_handler,
+            lease_lifecycle_handlers: LeaseLifecycleHandlers::default(),
         }
     }
 
@@ -149,7 +149,7 @@ where
     where
         F: Fn(&str) + Send + Sync + 'static,
     {
-        self.lifecycle_handlers.lease_acquired = Some(Arc::new(handler));
+        self.lease_lifecycle_handlers.lease_acquired = Some(Arc::new(handler));
         self
     }
 
@@ -163,7 +163,7 @@ where
     where
         F: Fn(&str) + Send + Sync + 'static,
     {
-        self.lifecycle_handlers.lease_released = Some(Arc::new(handler));
+        self.lease_lifecycle_handlers.lease_released = Some(Arc::new(handler));
         self
     }
 
@@ -179,7 +179,7 @@ where
     where
         F: Fn(Option<&str>, &crate::CosmosError) + Send + Sync + 'static,
     {
-        self.lifecycle_handlers.error = Some(Arc::new(handler));
+        self.lease_lifecycle_handlers.error = Some(Arc::new(handler));
         self
     }
 
@@ -256,8 +256,8 @@ where
             workload_name,
             worker_name,
             runtime: Arc::new(runtime),
-            handler: self.handler,
-            lifecycle_handlers: self.lifecycle_handlers,
+            change_feed_handler: self.change_feed_handler,
+            lease_lifecycle_handlers: self.lease_lifecycle_handlers,
             host_loop: Arc::new(Mutex::new(HostLoopState::default())),
         })
     }
@@ -356,8 +356,8 @@ where
     workload_name: String,
     worker_name: String,
     runtime: Arc<DriverProcessorRuntime>,
-    handler: ChangeFeedHandler<T>,
-    lifecycle_handlers: LifecycleHandlers,
+    change_feed_handler: ChangeFeedHandler<T>,
+    lease_lifecycle_handlers: LeaseLifecycleHandlers,
     host_loop: Arc<Mutex<HostLoopState>>,
 }
 
@@ -372,7 +372,7 @@ where
         workload_name: impl Into<String>,
         worker_name: impl Into<String>,
         mode: ChangeFeedMode,
-        handler: F,
+        change_feed_handler: F,
     ) -> ChangeFeedProcessorBuilder<T>
     where
         F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static,
@@ -384,7 +384,7 @@ where
             workload_name,
             worker_name,
             mode,
-            handler,
+            change_feed_handler,
         )
     }
 
@@ -425,7 +425,7 @@ where
             let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
             let (join_tx, join_rx) = oneshot::channel::<()>();
             let runtime = Arc::clone(&self.runtime);
-            let handler = Arc::clone(&self.handler);
+            let change_feed_handler = Arc::clone(&self.change_feed_handler);
             let workload_name = self.workload_name.clone();
             let worker_name = self.worker_name.clone();
             let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -433,8 +433,14 @@ where
             drop(
                 azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
                     tracing::Instrument::in_current_span(async move {
-                        run_host_loop(runtime, handler, workload_name, worker_name, cancel_rx)
-                            .await;
+                        run_host_loop(
+                            runtime,
+                            change_feed_handler,
+                            workload_name,
+                            worker_name,
+                            cancel_rx,
+                        )
+                        .await;
                         let _ = join_tx.send(());
                     })
                     .with_subscriber(dispatch.clone()),
@@ -442,11 +448,11 @@ where
             );
 
             let (notification_drop_cancel_tx, notification_join_rx) =
-                if self.lifecycle_handlers.has_any() {
+                if self.lease_lifecycle_handlers.has_any() {
                     let (drop_tx, drop_rx) = oneshot::channel::<()>();
                     let (notification_done_tx, notification_done_rx) = oneshot::channel::<()>();
                     let notification_runtime = Arc::clone(&self.runtime);
-                    let handlers = self.lifecycle_handlers.clone();
+                    let lease_lifecycle_handlers = self.lease_lifecycle_handlers.clone();
                     let notification_wl = self.workload_name.clone();
                     let notification_wk = self.worker_name.clone();
 
@@ -455,7 +461,7 @@ where
                             tracing::Instrument::in_current_span(async move {
                                 run_notification_loop(
                                     notification_runtime,
-                                    handlers,
+                                    lease_lifecycle_handlers,
                                     notification_wl,
                                     notification_wk,
                                     drop_rx,
@@ -609,7 +615,7 @@ where
 
 async fn run_host_loop<T>(
     runtime: Arc<DriverProcessorRuntime>,
-    handler: ChangeFeedHandler<T>,
+    change_feed_handler: ChangeFeedHandler<T>,
     workload_name: String,
     worker_name: String,
     cancel_rx: oneshot::Receiver<()>,
@@ -690,7 +696,7 @@ async fn run_host_loop<T>(
         let ctx = ChangeFeedProcessorContext::new(lease_token.clone(), diagnostics);
         let started = Instant::now();
 
-        let fut_result = catch_unwind(AssertUnwindSafe(|| handler(ctx, decoded)));
+        let fut_result = catch_unwind(AssertUnwindSafe(|| change_feed_handler(ctx, decoded)));
         let callback_fut = match fut_result {
             Ok(fut) => fut,
             Err(payload) => {
@@ -858,7 +864,7 @@ fn sanitize_single_line(input: &str) -> String {
 
 async fn run_notification_loop(
     runtime: Arc<DriverProcessorRuntime>,
-    handlers: LifecycleHandlers,
+    lease_lifecycle_handlers: LeaseLifecycleHandlers,
     workload_name: String,
     worker_name: String,
     drop_cancel_rx: oneshot::Receiver<()>,
@@ -883,7 +889,7 @@ async fn run_notification_loop(
 
         match notification {
             ProcessorNotification::LeaseAcquired { lease_token } => {
-                if let Some(cb) = &handlers.lease_acquired {
+                if let Some(cb) = &lease_lifecycle_handlers.lease_acquired {
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| cb(&lease_token))) {
                         let detail = sanitize_single_line(&panic_payload_message(payload));
                         let backtrace = Backtrace::capture();
@@ -904,7 +910,7 @@ async fn run_notification_loop(
             }
             ProcessorNotification::LeaseReleased { lease_token }
             | ProcessorNotification::LeaseLost { lease_token, .. } => {
-                if let Some(cb) = &handlers.lease_released {
+                if let Some(cb) = &lease_lifecycle_handlers.lease_released {
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| cb(&lease_token))) {
                         let detail = sanitize_single_line(&panic_payload_message(payload));
                         let backtrace = Backtrace::capture();
@@ -930,7 +936,7 @@ async fn run_notification_loop(
                 is_transient,
                 message,
             } => {
-                if let Some(cb) = &handlers.error {
+                if let Some(cb) = &lease_lifecycle_handlers.error {
                     let cosmos_status = status.unwrap_or_else(|| {
                         crate::CosmosStatus::new(if is_transient {
                             azure_core::http::StatusCode::ServiceUnavailable
