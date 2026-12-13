@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Public [`ChangeFeedProcessorBuilder`] and [`ChangeFeedProcessor`] host loop.
+//! Public [`ChangeFeedProcessorBuilder`] and [`ChangeFeedProcessor`] dispatch loop.
 //!
 //! Implements Spec 0034: Change feed processor.
 //!
@@ -9,7 +9,7 @@
 //!
 //! 1. `ChangeFeedProcessorBuilder<T>` (local `400 BadRequest` validation only)
 //! 2. `ChangeFeedProcessor<T>` (lifecycle `start`, `stop`, `is_started`, `Drop`)
-//! 3. Serial 1-permit host dispatch loop (`ChangeFeedItem<T>` decode & panic isolation)
+//! 3. Serial 1-permit dispatch loop (`ChangeFeedItem<T>` decode & panic isolation)
 //! 4. Optional lease lifecycle notification loop (`catch_unwind` isolation)
 
 use crate::{
@@ -39,7 +39,7 @@ use std::{
     error::Error as StdError,
     future::Future,
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 use tracing::instrument::WithSubscriber;
@@ -258,7 +258,7 @@ where
             runtime: Arc::new(runtime),
             change_feed_handler: self.change_feed_handler,
             lease_lifecycle_handlers: self.lease_lifecycle_handlers,
-            host_loop: Arc::new(Mutex::new(HostLoopState::default())),
+            dispatch_state: Arc::new(Mutex::new(ProcessorState::default())),
         })
     }
 }
@@ -289,7 +289,7 @@ impl SharedStopError {
     }
 }
 
-struct ActiveHostLoop {
+struct ActiveDispatch {
     generation: u64,
     cancel_tx: Option<oneshot::Sender<()>>,
     notification_drop_cancel_tx: Option<oneshot::Sender<()>>,
@@ -297,10 +297,14 @@ struct ActiveHostLoop {
 }
 
 #[derive(Default)]
-struct HostLoopState {
+struct ProcessorState {
     generation: u64,
-    active: Option<ActiveHostLoop>,
+    active: Option<ActiveDispatch>,
     stopping: Option<Shared<BoxFuture<'static, Result<(), SharedStopError>>>>,
+}
+
+fn lock_state(state: &Mutex<ProcessorState>) -> MutexGuard<'_, ProcessorState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Single-worker Azure Cosmos DB Change Feed Processor.
@@ -358,7 +362,7 @@ where
     runtime: Arc<DriverProcessorRuntime>,
     change_feed_handler: ChangeFeedHandler<T>,
     lease_lifecycle_handlers: LeaseLifecycleHandlers,
-    host_loop: Arc<Mutex<HostLoopState>>,
+    dispatch_state: Arc<Mutex<ProcessorState>>,
 }
 
 impl<T> ChangeFeedProcessor<T>
@@ -403,7 +407,7 @@ where
     /// or the underlying lease store or service error if bootstrap fails.
     pub async fn start(&self) -> crate::Result<()> {
         {
-            let guard = self.host_loop.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = lock_state(&self.dispatch_state);
             if guard.stopping.is_some() {
                 return Err(crate::CosmosError::builder()
                     .with_status(crate::CosmosStatus::new(
@@ -418,7 +422,7 @@ where
 
         self.runtime.start().await?;
 
-        let mut guard = self.host_loop.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_state(&self.dispatch_state);
         if guard.active.is_none() && guard.stopping.is_none() && self.runtime.is_started() {
             guard.generation = guard.generation.wrapping_add(1);
             let generation = guard.generation;
@@ -433,7 +437,7 @@ where
             drop(
                 azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
                     tracing::Instrument::in_current_span(async move {
-                        run_host_loop(
+                        run_dispatch_loop(
                             runtime,
                             change_feed_handler,
                             workload_name,
@@ -486,7 +490,7 @@ where
             .boxed()
             .shared();
 
-            guard.active = Some(ActiveHostLoop {
+            guard.active = Some(ActiveDispatch {
                 generation,
                 cancel_tx: Some(cancel_tx),
                 notification_drop_cancel_tx,
@@ -510,12 +514,12 @@ where
     /// bootstrap lock fails during shutdown.
     pub async fn stop(&self) -> crate::Result<()> {
         let stop_shared = {
-            let mut guard = self.host_loop.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_state(&self.dispatch_state);
             if let Some(existing) = &guard.stopping {
                 existing.clone()
             } else {
                 let active = guard.active.take();
-                let (stop_gen, host_join, notification_drop_guard) = match active {
+                let (stop_gen, dispatch_join, notification_drop_guard) = match active {
                     Some(mut handle) => {
                         if let Some(tx) = handle.cancel_tx.take() {
                             let _ = tx.send(());
@@ -533,12 +537,12 @@ where
                 };
 
                 let runtime = Arc::clone(&self.runtime);
-                let host_loop = Arc::clone(&self.host_loop);
+                let dispatch_state = Arc::clone(&self.dispatch_state);
                 let (done_tx, done_rx) = oneshot::channel::<Result<(), SharedStopError>>();
                 let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
                 // Spawn teardown BEFORE awaiting so dropping `stop().await`
-                // still completes driver shutdown, joins the host & notification
+                // still completes driver shutdown, joins the dispatch & notification
                 // loops, and clears `stopping` without touching any newer generation.
                 drop(
                     azure_core::async_runtime::get_async_runtime().spawn(Box::pin(
@@ -547,12 +551,12 @@ where
                                 .stop()
                                 .await
                                 .map_err(|e| SharedStopError::from_cosmos_error(&e));
-                            if let Some(join) = host_join {
+                            if let Some(join) = dispatch_join {
                                 join.await;
                             }
                             drop(notification_drop_guard);
                             {
-                                let mut state = host_loop.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut state = lock_state(&dispatch_state);
                                 state.stopping = None;
                                 if let Some(target_gen) = stop_gen {
                                     if state
@@ -596,24 +600,23 @@ where
 {
     fn drop(&mut self) {
         self.runtime.request_cancel();
-        if let Ok(mut guard) = self.host_loop.lock() {
-            if let Some(handle) = guard.active.as_mut() {
-                if let Some(tx) = handle.cancel_tx.take() {
-                    let _ = tx.send(());
-                }
-                if let Some(tx) = handle.notification_drop_cancel_tx.take() {
-                    let _ = tx.send(());
-                }
+        let mut guard = lock_state(&self.dispatch_state);
+        if let Some(handle) = guard.active.as_mut() {
+            if let Some(tx) = handle.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(tx) = handle.notification_drop_cancel_tx.take() {
+                let _ = tx.send(());
             }
         }
     }
 }
 
 // =============================================================================
-// 3. Serial 1-Permit Host Dispatch Loop
+// 3. Serial 1-Permit Dispatch Loop
 // =============================================================================
 
-async fn run_host_loop<T>(
+async fn run_dispatch_loop<T>(
     runtime: Arc<DriverProcessorRuntime>,
     change_feed_handler: ChangeFeedHandler<T>,
     workload_name: String,
