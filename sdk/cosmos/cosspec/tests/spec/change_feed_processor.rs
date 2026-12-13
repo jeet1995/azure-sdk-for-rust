@@ -13,7 +13,7 @@ use azure_data_cosmos::{
     ContainerClient, CosmosError, CosmosStatus,
 };
 use cosspec::{
-    assert_feed_ranges,
+    assert_feed_ranges, assert_items_unordered,
     faults::{self, Op},
     spec_test,
     testdata::Item,
@@ -159,24 +159,84 @@ async fn wait_for(timeout: Duration, mut predicate: impl FnMut() -> bool) -> boo
 
 type HandlerFuture = std::pin::Pin<Box<dyn Future<Output = azure_data_cosmos::Result<()>> + Send>>;
 
-fn collect_items(
-    seen: Arc<Mutex<ItemMap>>,
-) -> impl Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<Item>>) -> HandlerFuture
-       + Send
-       + Sync
-       + 'static {
-    move |ctx, items: Vec<ChangeFeedItem<Item>>| {
-        let seen = Arc::clone(&seen);
-        Box::pin(async move {
-            log_received_items(&ctx, &items);
-            let mut guard = seen.lock().unwrap();
-            for item in items {
-                if let Some(doc) = item.current() {
-                    guard.insert(doc.id.clone(), doc.clone());
+/// Collects every `Item` delivered to a CFP batch handler while emitting
+/// structured `cosspec.handler` logs, supporting both strict zero-duplicate
+/// checks (`all_deliveries`) and at-least-once latest-state checks (`latest_by_id`).
+#[derive(Clone, Default)]
+struct ReceivedItems {
+    deliveries: Arc<Mutex<Vec<Item>>>,
+}
+
+impl ReceivedItems {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn handler(
+        &self,
+    ) -> impl Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<Item>>) -> HandlerFuture
+           + Send
+           + Sync
+           + 'static {
+        let deliveries = Arc::clone(&self.deliveries);
+        move |ctx, items: Vec<ChangeFeedItem<Item>>| {
+            let deliveries = Arc::clone(&deliveries);
+            Box::pin(async move {
+                log_received_items(&ctx, &items);
+                let mut guard = deliveries.lock().unwrap();
+                for item in items {
+                    if let Some(doc) = item.current() {
+                        guard.push(doc.clone());
+                    }
                 }
-            }
-            Ok(())
+                Ok(())
+            })
+        }
+    }
+
+    fn all_deliveries(&self) -> Vec<Item> {
+        self.deliveries.lock().unwrap().clone()
+    }
+
+    fn latest_by_id(&self) -> ItemMap {
+        let guard = self.deliveries.lock().unwrap();
+        let mut by_id = ItemMap::new();
+        for item in guard.iter() {
+            by_id.insert(item.id.clone(), item.clone());
+        }
+        by_id
+    }
+
+    async fn wait_for_exact(&self, timeout: Duration, expected: &ItemMap) -> bool {
+        let mut expected_sorted: Vec<Item> = expected.values().cloned().collect();
+        expected_sorted.sort();
+        wait_for(timeout, || {
+            let mut actual = self.all_deliveries();
+            actual.sort();
+            actual == expected_sorted
         })
+        .await
+    }
+
+    async fn wait_for_exact_and_304(
+        &self,
+        timeout: Duration,
+        expected: &ItemMap,
+        tap: &HttpTap,
+        monitored_name: &str,
+    ) -> bool {
+        let mut expected_sorted: Vec<Item> = expected.values().cloned().collect();
+        expected_sorted.sort();
+        wait_for(timeout, || {
+            let mut actual = self.all_deliveries();
+            actual.sort();
+            actual == expected_sorted && has_change_feed_304_after_last_200(tap, monitored_name)
+        })
+        .await
+    }
+
+    async fn wait_for_latest(&self, timeout: Duration, expected: &ItemMap) -> bool {
+        wait_for(timeout, || self.latest_by_id() == *expected).await
     }
 }
 
@@ -261,6 +321,24 @@ fn requests_targeting_container(
         .collect()
 }
 
+fn container_ops(
+    tap: &HttpTap,
+    container_name: &str,
+    operation: &str,
+) -> Vec<cosspec::http_tap::HttpRecord> {
+    requests_targeting_container(tap, container_name)
+        .into_iter()
+        .filter(|r| r.is(operation))
+        .collect()
+}
+
+macro_rules! assert_lease_replaces {
+    ($tap:expr, $leases:expr, $expected:expr, $($msg:tt)+) => {{
+        let replaces = container_ops(&$tap, $leases.name(), "ReplaceItem");
+        assert_eq!(replaces.len(), $expected, $($msg)+);
+    }};
+}
+
 fn union_items(maps: impl IntoIterator<Item = ItemMap>) -> ItemMap {
     let mut merged = ItemMap::new();
     for map in maps {
@@ -315,10 +393,12 @@ fn strip_cosmos_system_fields(doc: &mut serde_json::Value) {
     }
 }
 
-/// Under default Deferred checkpointing, progress stays in memory until `stop()`
-/// flushes dirty progress and clears `owner = null` in a single atomic
-/// conditional replace per lease, and restarting delivers only post-stop writes
-/// with zero replay (`E-CORE-01`, `E-WIRE-06`).
+/// Verifies default Deferred checkpointing flushes atomically on `stop()` with zero replay (`E-CORE-01`, `E-WIRE-06`).
+///
+/// 1. Wave 1 establishes the initial baseline checkpoint and delivers every exact item once.
+/// 2. Subsequent Wave 1b items are delivered into memory with zero lease `ReplaceItem` writes before `stop()`.
+/// 3. `stop()` executes exactly 1 atomic Flush+Release `ReplaceItem` per lease, persisting the checkpoint and clearing `owner`.
+/// 4. Restarting delivers only post-stop Wave 2 items once with zero Wave 1 / Wave 1b replay.
 #[spec_test]
 pub async fn deferred_multi_wave_flushes_atomically_on_stop_without_replay(
     #[profile(empty)] monitored: ExclusiveContainer,
@@ -327,14 +407,14 @@ pub async fn deferred_multi_wave_flushes_atomically_on_stop_without_replay(
 ) -> SpecResult {
     let ingested_wave1 = write_items(monitored.client(), "wave1", 4).await?;
 
-    let wave1_seen = Arc::new(Mutex::new(ItemMap::new()));
+    let wave1_received = ReceivedItems::new();
     let processor1 = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-deferred-wl",
         "worker-1",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&wave1_seen)),
+        wave1_received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_feed_poll_delay(Duration::from_millis(50))
@@ -347,71 +427,61 @@ pub async fn deferred_multi_wave_flushes_atomically_on_stop_without_replay(
         ChangeFeedMode::LatestVersion,
     )?;
 
+    // Invariant 1: Wave 1 establishes the baseline checkpoint and delivers every exact item once.
     processor1.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *wave1_seen.lock().unwrap() == ingested_wave1
-        })
-        .await,
-        "wave 1 items should establish the initial baseline checkpoint, got {:?}",
-        *wave1_seen.lock().unwrap()
+        wave1_received
+            .wait_for_exact(Duration::from_secs(15), &ingested_wave1)
+            .await,
+        "wave 1 items did not converge, got {:?}",
+        wave1_received.all_deliveries()
     );
-    assert_eq!(
-        *wave1_seen.lock().unwrap(),
-        ingested_wave1,
-        "every wave 1 item (id, pk, value) must match as ingested"
+    assert_items_unordered!(
+        wave1_received.all_deliveries(),
+        ingested_wave1.values().cloned()
     );
     assert!(
         wait_for_caught_up(Duration::from_secs(15), &monitor).await?,
         "wave 1 baseline checkpoint must persist before wave 1b"
     );
 
-    // Wave 1 establishes the baseline checkpoint (first batch when processed_at is null).
-    // Now clear HttpTap and write wave 1b: under default 300s Deferred mode, wave 1b MUST
-    // remain in memory with ZERO ReplaceItem writes before stop().
+    // Invariant 2: Wave 1b items are delivered into memory with zero lease ReplaceItem writes before stop().
     tap.clear();
     let ingested_wave1b = write_items(monitored.client(), "wave1b", 3).await?;
     let ingested_wave1_all = union_items([ingested_wave1, ingested_wave1b]);
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *wave1_seen.lock().unwrap() == ingested_wave1_all
-                && has_change_feed_304_after_last_200(&tap, monitored.name())
-        })
-        .await,
-        "wave 1b items should be delivered and held in Deferred memory, got {:?}",
-        *wave1_seen.lock().unwrap()
+        wave1_received
+            .wait_for_exact_and_304(
+                Duration::from_secs(15),
+                &ingested_wave1_all,
+                &tap,
+                monitored.name(),
+            )
+            .await,
+        "wave 1b items did not converge in Deferred memory, got {:?}",
+        wave1_received.all_deliveries()
     );
-    assert_eq!(
-        *wave1_seen.lock().unwrap(),
-        ingested_wave1_all,
-        "every wave 1 + wave 1b item (id, pk, value) must match as ingested"
+    assert_items_unordered!(
+        wave1_received.all_deliveries(),
+        ingested_wave1_all.values().cloned()
     );
-    let pre_stop_replaces: Vec<_> = requests_targeting_container(&tap, leases.name())
-        .into_iter()
-        .filter(|r| r.is("ReplaceItem"))
-        .collect();
-    assert!(
-        pre_stop_replaces.is_empty(),
-        "Deferred mode must not persist wave 1b before max_interval/stop(), saw {} replaces",
-        pre_stop_replaces.len()
+    assert_lease_replaces!(
+        tap,
+        leases,
+        0,
+        "Deferred mode must not persist wave 1b before max_interval/stop()"
     );
 
-    // Clear HttpTap and verify stop() executes exactly 1 ReplaceItem per lease
-    // (atomic Flush+Release) and persists wave 1b's checkpoint.
+    // Invariant 3: stop() performs exactly 1 atomic Flush+Release ReplaceItem per lease and clears owner.
     tap.clear();
     processor1.stop().await?;
-
-    let lease_replaces: Vec<_> = requests_targeting_container(&tap, leases.name())
-        .into_iter()
-        .filter(|r| r.is("ReplaceItem"))
-        .collect();
     let expected_leases = monitored.feed_range_count().await?;
-    assert_eq!(
-        lease_replaces.len(),
+    assert_lease_replaces!(
+        tap,
+        leases,
         expected_leases,
         "E-WIRE-06: stop() must perform exactly 1 atomic Flush+Release replace per lease"
     );
-
     let post_stop_states = monitor.leases().await?;
     assert!(
         post_stop_states
@@ -420,16 +490,16 @@ pub async fn deferred_multi_wave_flushes_atomically_on_stop_without_replay(
         "stop() must flush checkpoint and clear owner on every lease"
     );
 
-    // Write wave 2 while stopped and restart; wave 1 must NOT be replayed.
+    // Invariant 4: Restarting delivers only post-stop Wave 2 items once with zero Wave 1 replay.
     let ingested_wave2 = write_items(monitored.client(), "wave2", 3).await?;
-    let wave2_seen = Arc::new(Mutex::new(ItemMap::new()));
+    let wave2_received = ReceivedItems::new();
     let processor2 = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-deferred-wl",
         "worker-2",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&wave2_seen)),
+        wave2_received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_feed_poll_delay(Duration::from_millis(50))
@@ -438,29 +508,31 @@ pub async fn deferred_multi_wave_flushes_atomically_on_stop_without_replay(
     tap.clear();
     processor2.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *wave2_seen.lock().unwrap() == ingested_wave2
-                && has_change_feed_304_after_last_200(&tap, monitored.name())
-        })
-        .await,
-        "wave 2 items should all be delivered, got {:?}",
-        *wave2_seen.lock().unwrap()
+        wave2_received
+            .wait_for_exact_and_304(
+                Duration::from_secs(15),
+                &ingested_wave2,
+                &tap,
+                monitored.name(),
+            )
+            .await,
+        "wave 2 items did not converge, got {:?}",
+        wave2_received.all_deliveries()
     );
     processor2.stop().await?;
-
-    assert_eq!(
-        *wave2_seen.lock().unwrap(),
-        ingested_wave2,
-        "restarted processor must deliver only post-stop writes as ingested with zero wave-1 replay"
+    assert_items_unordered!(
+        wave2_received.all_deliveries(),
+        ingested_wave2.values().cloned()
     );
     Ok(())
 }
 
-/// Under `Deferred { max_interval: 3s }`, writes accepted after the baseline
-/// checkpoint stay in memory before `3s`, then automatically flush via
-/// `ReplaceItem` on `HttpTap` once `max_interval` elapses while the processor
-/// is still running (before `stop()`), and restarting resumes after the
-/// flushed checkpoint with zero replay (`E-CORE-01`).
+/// Verifies `Deferred { max_interval: 3s }` automatically flushes checkpoints while running (`E-CORE-01`).
+///
+/// 1. Baseline wave establishes the initial persisted checkpoint and delivers every exact item once.
+/// 2. Timed wave stays in memory before 3s elapses (zero lease `ReplaceItem` writes and positive persisted lag).
+/// 3. Once 3s elapses while still running, an automatic `ReplaceItem` flushes the checkpoint to lag `0` before `stop()`.
+/// 4. Restarting delivers only post-stop items once with zero replay of earlier waves.
 #[spec_test]
 pub async fn deferred_max_interval_flushes_automatically_while_running_without_replay(
     #[profile(empty)] monitored: ExclusiveContainer,
@@ -469,14 +541,14 @@ pub async fn deferred_max_interval_flushes_automatically_while_running_without_r
 ) -> SpecResult {
     let ingested_base = write_items(monitored.client(), "def-base", 2).await?;
 
-    let seen1 = Arc::new(Mutex::new(ItemMap::new()));
+    let received1 = ReceivedItems::new();
     let processor1 = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-deferred-timed-wl",
         "worker-timed-1",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen1)),
+        received1.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Deferred {
@@ -492,27 +564,22 @@ pub async fn deferred_max_interval_flushes_automatically_while_running_without_r
         ChangeFeedMode::LatestVersion,
     )?;
 
+    // Invariant 1: Baseline wave establishes initial persisted checkpoint and delivers every exact item once.
     processor1.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen1.lock().unwrap() == ingested_base
-        })
-        .await,
-        "baseline wave must establish initial checkpoint, got {:?}",
-        *seen1.lock().unwrap()
+        received1
+            .wait_for_exact(Duration::from_secs(15), &ingested_base)
+            .await,
+        "baseline wave did not converge, got {:?}",
+        received1.all_deliveries()
     );
-    assert_eq!(
-        *seen1.lock().unwrap(),
-        ingested_base,
-        "baseline items must match as ingested"
-    );
+    assert_items_unordered!(received1.all_deliveries(), ingested_base.values().cloned());
     assert!(
         wait_for_caught_up(Duration::from_secs(15), &monitor).await?,
         "baseline wave must persist before timed wave"
     );
 
-    // Clear HttpTap and write wave 1b concurrently so delivery completes well
-    // inside the 3s Deferred window with zero immediate ReplaceItem writes.
+    // Invariant 2: Timed wave stays in memory before 3s (zero ReplaceItem writes and positive lag).
     tap.clear();
     let write_batch = (0..2).map(|i| {
         let client = monitored.client().clone();
@@ -528,68 +595,60 @@ pub async fn deferred_max_interval_flushes_automatically_while_running_without_r
         .await?
         .into_iter()
         .collect();
-
     let ingested_with_timed = union_items([ingested_base, ingested_timed]);
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen1.lock().unwrap() == ingested_with_timed
-                && has_change_feed_304_after_last_200(&tap, monitored.name())
-        })
-        .await,
-        "timed wave must be delivered into Deferred memory, got {:?}",
-        *seen1.lock().unwrap()
+        received1
+            .wait_for_exact_and_304(
+                Duration::from_secs(15),
+                &ingested_with_timed,
+                &tap,
+                monitored.name(),
+            )
+            .await,
+        "timed wave did not converge into Deferred memory, got {:?}",
+        received1.all_deliveries()
     );
-    assert_eq!(
-        *seen1.lock().unwrap(),
-        ingested_with_timed,
-        "baseline + timed items must match as ingested"
+    assert_items_unordered!(
+        received1.all_deliveries(),
+        ingested_with_timed.values().cloned()
     );
-
-    // Before the 3s max_interval elapses, dirty Deferred progress stays in memory
-    // (zero ReplaceItem writes and persisted checkpoint still shows positive lag).
-    let pre_flush_replaces: Vec<_> = requests_targeting_container(&tap, leases.name())
-        .into_iter()
-        .filter(|r| r.is("ReplaceItem"))
-        .collect();
-    assert!(
-        pre_flush_replaces.is_empty(),
-        "Deferred progress must stay in memory before 3s max_interval elapses, saw {} replaces",
-        pre_flush_replaces.len()
+    assert_lease_replaces!(
+        tap,
+        leases,
+        0,
+        "Deferred progress must stay in memory before 3s max_interval elapses"
     );
     assert!(
         monitor.estimate_lag().await?.total_estimated_lag() > 0,
         "persisted lease checkpoint must still lag before 3s max_interval flush"
     );
 
-    // Wait while still running (before stop()) for max_interval (3s) to trigger
-    // an automatic ReplaceItem flush on the lease container.
+    // Invariant 3: Once 3s elapses while still running, automatic ReplaceItem flushes checkpoint to lag 0.
     assert!(
         wait_for(Duration::from_secs(15), || {
-            requests_targeting_container(&tap, leases.name())
+            container_ops(&tap, leases.name(), "ReplaceItem")
                 .into_iter()
-                .any(|r| r.is("ReplaceItem") && r.status() == Some(200))
+                .any(|r| r.status() == Some(200))
         })
         .await,
         "Deferred checkpoint must automatically flush via ReplaceItem once 3s max_interval elapses"
     );
-
-    // Before stop(), the persisted lease checkpoint must already be caught up (lag == 0).
     assert!(
         wait_for_caught_up(Duration::from_secs(10), &monitor).await?,
         "timed Deferred flush must have persisted def-timed progress before stop()"
     );
     processor1.stop().await?;
 
-    // Write post-stop items and restart: zero replay of def-base or def-timed.
+    // Invariant 4: Restarting delivers only post-stop items once with zero replay.
     let ingested_after = write_items(monitored.client(), "def-after", 2).await?;
-    let seen2 = Arc::new(Mutex::new(ItemMap::new()));
+    let received2 = ReceivedItems::new();
     let processor2 = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-deferred-timed-wl",
         "worker-timed-2",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen2)),
+        received2.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Deferred {
@@ -601,26 +660,26 @@ pub async fn deferred_max_interval_flushes_automatically_while_running_without_r
     tap.clear();
     processor2.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen2.lock().unwrap() == ingested_after
-                && has_change_feed_304_after_last_200(&tap, monitored.name())
-        })
-        .await,
-        "restarted processor must deliver only post-flush items, got {:?}",
-        *seen2.lock().unwrap()
+        received2
+            .wait_for_exact_and_304(
+                Duration::from_secs(15),
+                &ingested_after,
+                &tap,
+                monitored.name(),
+            )
+            .await,
+        "restarted processor did not deliver post-flush items, got {:?}",
+        received2.all_deliveries()
     );
     processor2.stop().await?;
-    assert_eq!(
-        *seen2.lock().unwrap(),
-        ingested_after,
-        "restarted processor must deliver only post-flush items as ingested"
-    );
+    assert_items_unordered!(received2.all_deliveries(), ingested_after.values().cloned());
     Ok(())
 }
 
-/// Under Eager checkpointing, every accepted batch persists to the lease store
-/// immediately before `stop()`, and restarting delivers only post-stop items
-/// (`E-CORE-01`).
+/// Verifies Eager checkpointing persists progress immediately before `stop()` (`E-CORE-01`).
+///
+/// 1. Wave 1 delivers every exact item once and persists checkpoints to the lease store before `stop()`.
+/// 2. Restarting delivers only post-stop Wave 2 items once with zero Wave 1 replay.
 #[spec_test]
 pub async fn eager_multi_wave_persists_before_restart(
     #[profile(empty)] monitored: ExclusiveContainer,
@@ -628,14 +687,14 @@ pub async fn eager_multi_wave_persists_before_restart(
 ) -> SpecResult {
     let ingested_eager1 = write_items(monitored.client(), "eager1", 3).await?;
 
-    let seen1 = Arc::new(Mutex::new(ItemMap::new()));
+    let received1 = ReceivedItems::new();
     let p1 = ChangeFeedProcessor::builder(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-eager-wl",
         "worker-1",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen1)),
+        received1.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -649,24 +708,21 @@ pub async fn eager_multi_wave_persists_before_restart(
         ChangeFeedMode::LatestVersion,
     )?;
 
+    // Invariant 1: Wave 1 delivers every exact item once and persists checkpoints before stop().
     p1.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen1.lock().unwrap() == ingested_eager1
-        })
-        .await
+        received1
+            .wait_for_exact(Duration::from_secs(15), &ingested_eager1)
+            .await
     );
     assert!(
         wait_for_caught_up(Duration::from_secs(15), &monitor).await?,
         "Eager mode must persist checkpoint immediately before stop()"
     );
-    assert_eq!(
-        *seen1.lock().unwrap(),
-        ingested_eager1,
-        "every eager wave 1 item (id, pk, value) must match as ingested"
+    assert_items_unordered!(
+        received1.all_deliveries(),
+        ingested_eager1.values().cloned()
     );
-
-    // Eager checkpointing MUST have persisted progress BEFORE stop().
     let running_states = monitor.leases().await?;
     assert!(
         !running_states.is_empty() && running_states.iter().all(|s| s.has_checkpoint()),
@@ -674,15 +730,16 @@ pub async fn eager_multi_wave_persists_before_restart(
     );
     p1.stop().await?;
 
+    // Invariant 2: Restarting delivers only post-stop Wave 2 items once with zero Wave 1 replay.
     let ingested_eager2 = write_items(monitored.client(), "eager2", 2).await?;
-    let seen2 = Arc::new(Mutex::new(ItemMap::new()));
+    let received2 = ReceivedItems::new();
     let p2 = ChangeFeedProcessor::builder(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-eager-wl",
         "worker-2",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen2)),
+        received2.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -691,25 +748,24 @@ pub async fn eager_multi_wave_persists_before_restart(
 
     p2.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen2.lock().unwrap() == ingested_eager2
-        })
-        .await
+        received2
+            .wait_for_exact(Duration::from_secs(15), &ingested_eager2)
+            .await
     );
     assert!(wait_for_caught_up(Duration::from_secs(15), &monitor).await?);
     p2.stop().await?;
-
-    assert_eq!(
-        *seen2.lock().unwrap(),
-        ingested_eager2,
-        "every eager wave 2 item (id, pk, value) must match as ingested with zero wave 1 replay"
+    assert_items_unordered!(
+        received2.all_deliveries(),
+        ingested_eager2.values().cloned()
     );
     Ok(())
 }
 
-/// When a source container is deleted and recreated with the same name before
-/// `start()`, bootstrap refreshes and retains the new container RID across
-/// subsequent polls (`E-CORE-02` Part 1).
+/// Verifies pre-start source container recreation refreshes and retains the new RID (`E-CORE-02` Part 1).
+///
+/// 1. Bootstrap refreshes a stale `ContainerClient` and persists the recreated container's RID in `.info`.
+/// 2. Poll 1 delivers every initial item written to the recreated container once.
+/// 3. Poll 2 retains the refreshed RID and delivers subsequent writes once.
 #[spec_test]
 pub async fn recreated_source_container_before_start_uses_refreshed_rid(
     db: ExclusiveDatabase,
@@ -755,19 +811,20 @@ pub async fn recreated_source_container_before_start_uses_refreshed_rid(
     );
     let ingested_p1 = write_items(&fresh_source_client, "fresh-p1", 3).await?;
 
-    let seen = Arc::new(Mutex::new(ItemMap::new()));
+    let received = ReceivedItems::new();
     let processor = ChangeFeedProcessorBuilder::new(
         stale_source_client,
         LeaseStoreOptions::cosmos_db(lease_client.clone()),
         "cfp-recreate-wl",
         "worker-recreate",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen)),
+        received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_feed_poll_delay(Duration::from_millis(50))
     .build()?;
 
+    // Invariant 1: Bootstrap refreshes the stale client and persists the recreated container's RID.
     processor.start().await?;
     let mut info_docs = lease_client
         .query_items::<serde_json::Value>(
@@ -791,40 +848,36 @@ pub async fn recreated_source_container_before_start_uses_refreshed_rid(
         "bootstrap must refresh and persist the recreated container's RID"
     );
 
+    // Invariant 2: Poll 1 delivers every initial item from the recreated container once.
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen.lock().unwrap() == ingested_p1
-        })
-        .await,
+        received
+            .wait_for_exact(Duration::from_secs(15), &ingested_p1)
+            .await,
         "Poll 1 must deliver initial items from recreated source container, got {:?}",
-        *seen.lock().unwrap()
+        received.all_deliveries()
     );
-    assert_eq!(*seen.lock().unwrap(), ingested_p1);
+    assert_items_unordered!(received.all_deliveries(), ingested_p1.values().cloned());
 
-    // Poll 2: subsequent writes to the recreated container must also be delivered.
+    // Invariant 3: Poll 2 retains the refreshed RID and delivers subsequent writes once.
     let ingested_p2 = write_items(&fresh_source_client, "fresh-p2", 2).await?;
     let ingested_all = union_items([ingested_p1, ingested_p2]);
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen.lock().unwrap() == ingested_all
-        })
-        .await,
+        received
+            .wait_for_exact(Duration::from_secs(15), &ingested_all)
+            .await,
         "Poll 2 must retain refreshed RID and deliver subsequent writes, got {:?}",
-        *seen.lock().unwrap()
+        received.all_deliveries()
     );
     processor.stop().await?;
-    assert_eq!(
-        *seen.lock().unwrap(),
-        ingested_all,
-        "Poll 1 + Poll 2 items must match as ingested"
-    );
+    assert_items_unordered!(received.all_deliveries(), ingested_all.values().cloned());
     Ok(())
 }
 
-/// When a source container is deleted and recreated with the same name while
-/// the processor is already running, polls stay pinned to the original RID,
-/// surface errors rather than crossing the RID boundary, and `stop()` exits
-/// cleanly (`E-CORE-02` Part 2).
+/// Verifies a running processor fails closed when the source container is recreated (`E-CORE-02` Part 2).
+///
+/// 1. Original container (`gen1`) items are delivered once and checkpointed before recreation.
+/// 2. After deleting and recreating the source container with the same name, polls report errors via `error_handler`.
+/// 3. Delivered items stay strictly equal to `gen1` (never crossing the RID boundary into `gen2`), and `stop()` exits cleanly.
 #[spec_test]
 pub async fn recreated_source_container_while_running_fails_closed(
     db: ExclusiveDatabase,
@@ -845,7 +898,7 @@ pub async fn recreated_source_container_while_running_fails_closed(
     let lease_client = db.client().container_client(lease_name, None).await?;
     let ingested_gen1 = write_items(&source_client, "gen1", 2).await?;
 
-    let seen = Arc::new(Mutex::new(ItemMap::new()));
+    let received = ReceivedItems::new();
     let poll_errors = Arc::new(Mutex::new(Vec::<(Option<String>, StatusCode)>::new()));
     let poll_errors_cb = Arc::clone(&poll_errors);
     let processor = ChangeFeedProcessorBuilder::new(
@@ -854,7 +907,7 @@ pub async fn recreated_source_container_while_running_fails_closed(
         "cfp-live-recreate-wl",
         "worker-live-recreate",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen)),
+        received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -874,14 +927,14 @@ pub async fn recreated_source_container_while_running_fails_closed(
         ChangeFeedMode::LatestVersion,
     )?;
 
+    // Invariant 1: Original container (gen1) items are delivered once and checkpointed.
     processor.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen.lock().unwrap() == ingested_gen1
-        })
-        .await
+        received
+            .wait_for_exact(Duration::from_secs(15), &ingested_gen1)
+            .await
     );
-    assert_eq!(*seen.lock().unwrap(), ingested_gen1);
+    assert_items_unordered!(received.all_deliveries(), ingested_gen1.values().cloned());
     assert!(wait_for_caught_up(Duration::from_secs(15), &monitor).await?);
 
     // Delete and recreate the source container with the same name while running.
@@ -893,7 +946,7 @@ pub async fn recreated_source_container_while_running_fails_closed(
     let recreated_client = db.client().container_client(source_name, None).await?;
     let _ingested_gen2 = write_items(&recreated_client, "gen2", 3).await?;
 
-    // Running processor must surface poll failures via error_handler rather than reading gen2 items.
+    // Invariant 2: Polls surface errors via error_handler after recreation.
     assert!(
         wait_for(Duration::from_secs(15), || {
             !poll_errors.lock().unwrap().is_empty()
@@ -902,20 +955,17 @@ pub async fn recreated_source_container_while_running_fails_closed(
         "running processor must report poll failures via error_handler after source container recreation"
     );
 
-    assert_eq!(
-        *seen.lock().unwrap(),
-        ingested_gen1,
-        "running processor must never read items from a recreated container RID"
-    );
-
+    // Invariant 3: Delivered items stay strictly equal to gen1 (never crossing into gen2), and stop() exits cleanly.
+    assert_items_unordered!(received.all_deliveries(), ingested_gen1.values().cloned());
     processor.stop().await?;
     assert!(!processor.is_started());
     Ok(())
 }
 
-/// Failing or panicking callbacks do not advance the checkpoint; subsequent
-/// retries deliver the batch at least once and advance the persisted checkpoint
-/// once the handler returns `Ok(())` (`E-CORE-03`).
+/// Verifies failing or panicking handlers replay at-least-once without advancing the checkpoint (`E-CORE-03`).
+///
+/// 1. Returning an error (attempt 0) and panicking (attempt 1) do not advance the checkpoint; attempt 2 delivers the exact ingested item and persists the checkpoint.
+/// 2. Restarting delivers only post-recovery writes once with zero replay of the recovered item.
 #[spec_test]
 pub async fn handler_error_and_panic_replay_until_success(
     #[profile(empty)] monitored: ExclusiveContainer,
@@ -971,6 +1021,7 @@ pub async fn handler_error_and_panic_replay_until_success(
         ChangeFeedMode::LatestVersion,
     )?;
 
+    // Invariant 1: Error + panic replay until attempt 2 succeeds, delivering the exact item and advancing checkpoint.
     processor.start().await?;
     assert!(
         wait_for(Duration::from_secs(15), || {
@@ -980,7 +1031,6 @@ pub async fn handler_error_and_panic_replay_until_success(
     );
     assert!(wait_for_caught_up(Duration::from_secs(15), &monitor).await?);
     processor.stop().await?;
-
     assert_eq!(
         *delivered.lock().unwrap(),
         ingested_retry,
@@ -988,17 +1038,16 @@ pub async fn handler_error_and_panic_replay_until_success(
     );
     assert!(attempts.load(Ordering::SeqCst) >= 3);
 
-    // Verify checkpoint actually advanced past retry-item-0 by restarting and
-    // writing a new item: only the new item must be delivered.
+    // Invariant 2: Restarting delivers only post-recovery writes once with zero replay of retry-item-0.
     let ingested_post = write_items(monitored.client(), "after-recovery", 1).await?;
-    let post_seen = Arc::new(Mutex::new(ItemMap::new()));
+    let post_received = ReceivedItems::new();
     let processor2 = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-replay-wl",
         "worker-replay-2",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&post_seen)),
+        post_received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -1007,23 +1056,22 @@ pub async fn handler_error_and_panic_replay_until_success(
 
     processor2.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *post_seen.lock().unwrap() == ingested_post
-        })
-        .await
+        post_received
+            .wait_for_exact(Duration::from_secs(15), &ingested_post)
+            .await
     );
     processor2.stop().await?;
-    assert_eq!(
-        *post_seen.lock().unwrap(),
-        ingested_post,
-        "restarted processor must deliver only post-recovery item as ingested"
+    assert_items_unordered!(
+        post_received.all_deliveries(),
+        ingested_post.values().cloned()
     );
     Ok(())
 }
 
-/// Repeated `start()` while running is a no-op, concurrent `stop()` calls
-/// share one completion outcome, and every lease is cleanly released with
-/// `owner == None` (`E-CORE-04`).
+/// Verifies repeated `start()` and concurrent `stop()` share outcomes and release leases cleanly (`E-CORE-04`).
+///
+/// 1. Calling `start()` again while running is a no-op returning `Ok(())`.
+/// 2. Concurrent `stop()` calls share one completion future, settle to stopped, and clear `owner` on every lease.
 #[spec_test]
 pub async fn repeated_start_and_concurrent_stop_release_cleanly(
     #[profile(empty)] monitored: ExclusiveContainer,
@@ -1043,10 +1091,12 @@ pub async fn repeated_start_and_concurrent_stop_release_cleanly(
     .with_feed_poll_delay(Duration::from_millis(50))
     .build()?;
 
+    // Invariant 1: Repeated start() while running is a no-op returning Ok(()).
     processor.start().await?;
     processor.start().await?;
     assert!(processor.is_started());
 
+    // Invariant 2: Concurrent stop() calls share completion and leave every lease unowned.
     let (r1, r2) = future::join(processor.stop(), processor.stop()).await;
     r1?;
     r2?;
@@ -1064,9 +1114,10 @@ pub async fn repeated_start_and_concurrent_stop_release_cleanly(
     Ok(())
 }
 
-/// Dropping an in-flight `start()` future settles cleanly back to `Stopped` for
-/// immediate retry, and dropping an in-flight `stop()` future completes
-/// background teardown cleanly so the processor can be restarted (`E-CORE-04`).
+/// Verifies dropped `start()` and `stop()` futures settle cleanly for processor reuse (`E-CORE-04`).
+///
+/// 1. Dropping an in-flight `start()` future cancels bootstrap cleanly so a subsequent `start()` succeeds and delivers every exact item once.
+/// 2. Dropping an in-flight `stop()` future lets background teardown finish, releases every lease, and allows a fresh `start()`/`stop()` cycle.
 #[spec_test]
 pub async fn dropped_start_and_stop_futures_settle_cleanly_for_reuse(
     #[profile(empty)] monitored: ExclusiveContainer,
@@ -1087,7 +1138,7 @@ pub async fn dropped_start_and_stop_futures_settle_cleanly_for_reuse(
         ])
         .await?;
 
-    let seen = Arc::new(Mutex::new(ItemMap::new()));
+    let received = ReceivedItems::new();
     let tracker = OwnedLeaseTracker::default();
     let processor = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
@@ -1095,7 +1146,7 @@ pub async fn dropped_start_and_stop_futures_settle_cleanly_for_reuse(
         "cfp-drop-fut-wl",
         "worker-drop",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen)),
+        received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_feed_poll_delay(Duration::from_millis(50))
@@ -1110,11 +1161,10 @@ pub async fn dropped_start_and_stop_futures_settle_cleanly_for_reuse(
         ChangeFeedMode::LatestVersion,
     )?;
 
-    // Drop in-flight start() future partway through bootstrap.
+    // Invariant 1: Dropping start() settles cleanly so retry start() succeeds and delivers every exact item once.
     let _ = tokio::time::timeout(Duration::from_millis(40), processor.start()).await;
     arm_start_delay.store(false, Ordering::SeqCst);
 
-    // Retry start() until the dropped start() settles back to Stopped and succeeds.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         match processor.start().await {
@@ -1129,22 +1179,15 @@ pub async fn dropped_start_and_stop_futures_settle_cleanly_for_reuse(
         }
     }
 
-    // Verify items are delivered and baseline checkpoint is persisted.
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen.lock().unwrap() == ingested_drop
-        })
-        .await
+        received
+            .wait_for_exact(Duration::from_secs(15), &ingested_drop)
+            .await
     );
     assert!(wait_for_caught_up(Duration::from_secs(15), &monitor).await?);
-    assert_eq!(
-        *seen.lock().unwrap(),
-        ingested_drop,
-        "every item (id, pk, value) must match as ingested after dropped start() recovery"
-    );
+    assert_items_unordered!(received.all_deliveries(), ingested_drop.values().cloned());
 
-    // Arm stop delay, drop in-flight stop() future, and verify background teardown
-    // completes cleanly and releases leases so the processor can restart.
+    // Invariant 2: Dropping stop() completes background teardown, releases every lease, and allows restart.
     arm_stop_delay.store(true, Ordering::SeqCst);
     let _ = tokio::time::timeout(Duration::from_millis(40), processor.stop()).await;
     arm_stop_delay.store(false, Ordering::SeqCst);
@@ -1158,7 +1201,6 @@ pub async fn dropped_start_and_stop_futures_settle_cleanly_for_reuse(
     );
     assert!(monitor.leases().await?.iter().all(|s| s.owner().is_none()));
 
-    // Processor can be cleanly started and stopped again after dropped stop().
     let restart_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         match processor.start().await {
@@ -1177,9 +1219,11 @@ pub async fn dropped_start_and_stop_futures_settle_cleanly_for_reuse(
     Ok(())
 }
 
-/// When an external owner takes over a lease (`412` on heartbeat), the running
-/// worker drops ownership, waits for `lease_expiration_interval` of unchanged
-/// ETag, re-acquires the lease, and delivers subsequent writes (`E-REC-01`).
+/// Verifies `412` heartbeat loss drops ownership, waits for expiration, re-acquires, and resumes delivery (`E-REC-01`).
+///
+/// 1. Wave 1 is delivered once and checkpointed cleanly before the peer steals the lease.
+/// 2. After an external ETag mutation causes heartbeat `412`, the worker drops ownership and fires `lease_released_handler`.
+/// 3. After `lease_expiration_interval` of unchanged ETag, the worker re-acquires ownership and delivers Wave 2 with every exact item present.
 #[spec_test]
 pub async fn heartbeat_loss_reacquires_lease_and_delivers_new_writes(
     #[profile(empty)] monitored: ExclusiveContainer,
@@ -1187,7 +1231,7 @@ pub async fn heartbeat_loss_reacquires_lease_and_delivers_new_writes(
 ) -> SpecResult {
     let ingested_hb1 = write_items(monitored.client(), "hb1", 2).await?;
 
-    let seen = Arc::new(Mutex::new(ItemMap::new()));
+    let received = ReceivedItems::new();
     let tracker = OwnedLeaseTracker::default();
     let processor = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
@@ -1195,7 +1239,7 @@ pub async fn heartbeat_loss_reacquires_lease_and_delivers_new_writes(
         "cfp-hb-loss-wl",
         "worker-hb",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen)),
+        received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -1213,18 +1257,17 @@ pub async fn heartbeat_loss_reacquires_lease_and_delivers_new_writes(
         ChangeFeedMode::LatestVersion,
     )?;
 
+    // Invariant 1: Wave 1 is delivered once and checkpointed cleanly.
     processor.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen.lock().unwrap() == ingested_hb1
-        })
-        .await
+        received
+            .wait_for_exact(Duration::from_secs(15), &ingested_hb1)
+            .await
     );
-    assert_eq!(*seen.lock().unwrap(), ingested_hb1);
+    assert_items_unordered!(received.all_deliveries(), ingested_hb1.values().cloned());
     assert!(wait_for_caught_up(Duration::from_secs(15), &monitor).await?);
 
-    // Simulate a peer worker stealing the lease doc (bumping ETag + owner),
-    // causing the running worker's next heartbeat replace to hit 412.
+    // Invariant 2: External ETag mutation triggers 412 heartbeat loss, dropping ownership and firing lease_released_handler.
     let docs: Vec<serde_json::Value> = leases.query_all("SELECT * FROM c").await?;
     let mut lease_doc = docs
         .into_iter()
@@ -1238,7 +1281,6 @@ pub async fn heartbeat_loss_reacquires_lease_and_delivers_new_writes(
         .replace_item(&doc_id, &doc_id, &lease_doc, None)
         .await?;
 
-    // Wait for the running worker to detect 412 on heartbeat and fire lease_released_handler.
     assert!(
         wait_for(Duration::from_secs(10), || {
             tracker.released_events() >= 1 && tracker.owned_count() == 0
@@ -1247,25 +1289,24 @@ pub async fn heartbeat_loss_reacquires_lease_and_delivers_new_writes(
         "worker must drop lease ownership and fire lease_released_handler after 412 heartbeat loss"
     );
 
-    // Wait for lease_expiration_interval (3s) of unchanged ETag, takeover, and wave 2.
+    // Invariant 3: After lease_expiration_interval (3s), worker re-acquires and delivers Wave 2.
     let ingested_hb2 = write_items(monitored.client(), "hb2", 2).await?;
     let ingested_hb_all = union_items([ingested_hb1, ingested_hb2]);
     assert!(
         wait_for(Duration::from_secs(15), || {
             tracker.acquired_events() >= 2
                 && tracker.owned_count() == 1
-                && *seen.lock().unwrap() == ingested_hb_all
+                && received.latest_by_id() == ingested_hb_all
         })
         .await,
         "worker must recover from 412 heartbeat loss, re-acquire lease, and deliver wave 2, got {:?}",
-        *seen.lock().unwrap()
+        received.latest_by_id()
     );
     assert_eq!(
-        *seen.lock().unwrap(),
+        received.latest_by_id(),
         ingested_hb_all,
         "wave 1 + wave 2 items must match as ingested after heartbeat loss recovery"
     );
-
     assert!(
         monitor
             .leases()
@@ -1278,9 +1319,11 @@ pub async fn heartbeat_loss_reacquires_lease_and_delivers_new_writes(
     Ok(())
 }
 
-/// Throttling Deferred periodic checkpoint replaces with `429` never wedges the
-/// lease; subsequent waves continue processing and `stop()` persists progress
-/// cleanly with zero replay on restart (`E-REC-02`).
+/// Verifies `429`-throttled Deferred checkpoints never wedge the lease and flush cleanly on `stop()` (`E-REC-02`).
+///
+/// 1. Deferred periodic checkpoint `ReplaceItem` calls observe real `429` throttles while Wave 1 is delivered.
+/// 2. Post-throttle Wave 2 continues flowing without wedging and `stop()` persists Wave 1 + Wave 2 progress.
+/// 3. Restarting delivers only post-stop Wave 3 items once with zero replay of earlier waves.
 #[spec_test]
 pub async fn throttled_deferred_checkpoint_recovers_and_flushes_on_stop(
     #[profile(empty)] monitored: ExclusiveContainer,
@@ -1294,7 +1337,7 @@ pub async fn throttled_deferred_checkpoint_recovers_and_flushes_on_stop(
             .times(3)])
         .await?;
 
-    let seen = Arc::new(Mutex::new(ItemMap::new()));
+    let received = ReceivedItems::new();
     let tracker = OwnedLeaseTracker::default();
     let processor = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
@@ -1302,7 +1345,7 @@ pub async fn throttled_deferred_checkpoint_recovers_and_flushes_on_stop(
         "cfp-throttle-wl",
         "worker-throttle",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen)),
+        received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Deferred {
@@ -1317,27 +1360,23 @@ pub async fn throttled_deferred_checkpoint_recovers_and_flushes_on_stop(
     processor.start().await?;
     assert!(wait_for(Duration::from_secs(15), || tracker.owned_count() == 1).await);
 
-    // Now arm 429s on lease replaces, clear HttpTap, and write wave 1 so the
-    // Deferred periodic checkpoint flush hits real 429 throttles.
+    // Invariant 1: 429 throttles hit Deferred periodic ReplaceItem requests while Wave 1 is delivered.
     tap.clear();
     arm_throttle.store(true, Ordering::SeqCst);
     let ingested_throttle1 = write_items(monitored.client(), "throttle1", 4).await?;
     assert!(
-        wait_for(Duration::from_secs(20), || {
-            *seen.lock().unwrap() == ingested_throttle1
-        })
-        .await,
+        received
+            .wait_for_latest(Duration::from_secs(20), &ingested_throttle1)
+            .await,
         "wave 1 must be delivered under Deferred mode, got {:?}",
-        *seen.lock().unwrap()
+        received.latest_by_id()
     );
-    assert_eq!(*seen.lock().unwrap(), ingested_throttle1);
-
-    // Verify 429 throttles actually hit Deferred checkpoint ReplaceItem requests.
+    assert_eq!(received.latest_by_id(), ingested_throttle1);
     assert!(
         wait_for(Duration::from_secs(15), || {
-            requests_targeting_container(&tap, leases.name())
+            container_ops(&tap, leases.name(), "ReplaceItem")
                 .into_iter()
-                .filter(|r| r.is("ReplaceItem") && r.status() == Some(429))
+                .filter(|r| r.status() == Some(429))
                 .count()
                 >= 1
         })
@@ -1345,35 +1384,35 @@ pub async fn throttled_deferred_checkpoint_recovers_and_flushes_on_stop(
         "E-REC-02: 429s must hit Deferred periodic ReplaceItem requests"
     );
 
-    // Post-throttle wave 2 must continue flowing cleanly without wedging.
+    // Invariant 2: Post-throttle Wave 2 continues flowing cleanly and stop() persists progress.
     let ingested_throttle2 = write_items(monitored.client(), "throttle2", 3).await?;
     let ingested_throttle12 = union_items([ingested_throttle1, ingested_throttle2]);
     assert!(
         wait_for(Duration::from_secs(20), || {
-            *seen.lock().unwrap() == ingested_throttle12
+            received.latest_by_id() == ingested_throttle12
                 && has_change_feed_304_after_last_200(&tap, monitored.name())
         })
         .await,
         "post-throttle wave 2 must be delivered without wedging, got {:?}",
-        *seen.lock().unwrap()
+        received.latest_by_id()
     );
     processor.stop().await?;
     assert_eq!(
-        *seen.lock().unwrap(),
+        received.latest_by_id(),
         ingested_throttle12,
         "wave 1 + wave 2 items must match as ingested under 429 throttles"
     );
 
-    // Restart and write wave 3: verify wave 1 & wave 2 persisted with zero replay.
+    // Invariant 3: Restarting delivers only Wave 3 items once with zero replay of Waves 1-2.
     let ingested_throttle3 = write_items(monitored.client(), "throttle3", 2).await?;
-    let restart_seen = Arc::new(Mutex::new(ItemMap::new()));
+    let restart_received = ReceivedItems::new();
     let processor2 = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-throttle-wl",
         "worker-throttle-2",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&restart_seen)),
+        restart_received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_feed_poll_delay(Duration::from_millis(50))
@@ -1381,24 +1420,28 @@ pub async fn throttled_deferred_checkpoint_recovers_and_flushes_on_stop(
     tap.clear();
     processor2.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *restart_seen.lock().unwrap() == ingested_throttle3
-                && has_change_feed_304_after_last_200(&tap, monitored.name())
-        })
-        .await
+        restart_received
+            .wait_for_exact_and_304(
+                Duration::from_secs(15),
+                &ingested_throttle3,
+                &tap,
+                monitored.name(),
+            )
+            .await
     );
     processor2.stop().await?;
-    assert_eq!(
-        *restart_seen.lock().unwrap(),
-        ingested_throttle3,
-        "restarted processor must deliver only wave 3 items as ingested"
+    assert_items_unordered!(
+        restart_received.all_deliveries(),
+        ingested_throttle3.values().cloned()
     );
     Ok(())
 }
 
-/// When a monitored partition splits while the processor is running, it creates
-/// child leases, deletes the parent, acquires the children, and delivers all
-/// post-split writes (`E-REC-03`).
+/// Verifies live partition splits create child leases, delete the parent, and deliver post-split writes (`E-REC-03`).
+///
+/// 1. Pre-split items are delivered cleanly on the single parent lease.
+/// 2. After splitting into 2 physical partitions, every pre-split and post-split item is delivered unchanged.
+/// 3. The processor transitions ownership to 2 child leases that cleanly tile `["", "FF")` with the parent deleted.
 #[spec_test]
 #[requires(SimpleSplitMerge)]
 pub async fn split_creates_child_leases_and_delivers_post_split_writes(
@@ -1408,7 +1451,7 @@ pub async fn split_creates_child_leases_and_delivers_post_split_writes(
     assert_feed_ranges!(monitored, 1);
     let ingested_pre = write_items(monitored.client(), "pre-split", 2).await?;
 
-    let seen = Arc::new(Mutex::new(ItemMap::new()));
+    let received = ReceivedItems::new();
     let tracker = OwnedLeaseTracker::default();
     let processor = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
@@ -1416,7 +1459,7 @@ pub async fn split_creates_child_leases_and_delivers_post_split_writes(
         "cfp-split-wl",
         "worker-split",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen)),
+        received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -1425,34 +1468,35 @@ pub async fn split_creates_child_leases_and_delivers_post_split_writes(
     .with_lease_released_handler(tracker.on_released())
     .build()?;
 
+    // Invariant 1: Pre-split items are delivered cleanly on the single parent lease.
     processor.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen.lock().unwrap() == ingested_pre
-        })
-        .await
+        received
+            .wait_for_exact(Duration::from_secs(15), &ingested_pre)
+            .await
     );
-    assert_eq!(*seen.lock().unwrap(), ingested_pre);
+    assert_items_unordered!(received.all_deliveries(), ingested_pre.values().cloned());
 
+    // Invariant 2: After splitting, every pre-split and post-split item is delivered unchanged.
     monitored.simple_partition_split().await?;
     assert_feed_ranges!(monitored, 2);
 
     let ingested_post = write_items(monitored.client(), "post-split", 8).await?;
     let ingested_all = union_items([ingested_pre, ingested_post]);
     assert!(
-        wait_for(Duration::from_secs(20), || {
-            *seen.lock().unwrap() == ingested_all
-        })
-        .await,
+        received
+            .wait_for_latest(Duration::from_secs(20), &ingested_all)
+            .await,
         "all 2 pre-split + 8 post-split items should be delivered, got {:?}",
-        *seen.lock().unwrap()
+        received.latest_by_id()
     );
     assert_eq!(
-        *seen.lock().unwrap(),
+        received.latest_by_id(),
         ingested_all,
         "every pre-split + post-split item (id, pk, value) must match as ingested"
     );
 
+    // Invariant 3: Ownership transitions to 2 child leases tiling ["", "FF") with parent deleted.
     let monitor = ChangeFeedProcessorMonitor::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
@@ -1471,9 +1515,11 @@ pub async fn split_creates_child_leases_and_delivers_post_split_writes(
     Ok(())
 }
 
-/// Transient `503`/`429` errors on `/pkranges` during live split recovery are
-/// retried cleanly without failing the processor or dropping post-split writes
-/// (`E-REC-03`).
+/// Verifies split recovery retries transient `503` and `429` errors on `/pkranges` (`E-REC-03`).
+///
+/// 1. Pre-split items are delivered once and checkpointed before faults are armed.
+/// 2. After splitting with injected `503` and `429` on `MetadataPartitionKeyRanges`, split recovery succeeds, owns both child leases, and delivers every exact item.
+/// 3. `HttpTap` confirms both `503` and `429` actually occurred on `MetadataPartitionKeyRanges`.
 #[spec_test]
 #[requires(SimpleSplitMerge)]
 pub async fn split_recovers_from_transient_pkranges_503_and_429(
@@ -1499,7 +1545,7 @@ pub async fn split_recovers_from_transient_pkranges_503_and_429(
         ])
         .await?;
 
-    let seen = Arc::new(Mutex::new(ItemMap::new()));
+    let received = ReceivedItems::new();
     let tracker = OwnedLeaseTracker::default();
     let processor = ChangeFeedProcessorBuilder::new(
         faulted_monitored,
@@ -1507,7 +1553,7 @@ pub async fn split_recovers_from_transient_pkranges_503_and_429(
         "cfp-pkr-fault-wl",
         "worker-pkr",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen)),
+        received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -1523,37 +1569,41 @@ pub async fn split_recovers_from_transient_pkranges_503_and_429(
         ChangeFeedMode::LatestVersion,
     )?;
 
+    // Invariant 1: Pre-split items are delivered once and checkpointed before arming faults.
     processor.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen.lock().unwrap() == ingested_pkr_pre
-        })
-        .await
+        received
+            .wait_for_exact(Duration::from_secs(15), &ingested_pkr_pre)
+            .await
     );
-    assert_eq!(*seen.lock().unwrap(), ingested_pkr_pre);
+    assert_items_unordered!(
+        received.all_deliveries(),
+        ingested_pkr_pre.values().cloned()
+    );
     assert!(wait_for_caught_up(Duration::from_secs(15), &monitor).await?);
 
+    // Invariant 2: Split recovers past 503/429, owns both children, and delivers every exact item.
     tap.clear();
     arm_pkranges_faults.store(true, Ordering::SeqCst);
     monitored.simple_partition_split().await?;
     assert_feed_ranges!(monitored, 2);
     let ingested_pkr_post = write_items(monitored.client(), "pkr-post", 8).await?;
-
     let ingested_pkr_all = union_items([ingested_pkr_pre, ingested_pkr_post]);
     assert!(
         wait_for(Duration::from_secs(20), || {
-            *seen.lock().unwrap() == ingested_pkr_all && tracker.owned_count() == 2
+            received.latest_by_id() == ingested_pkr_all && tracker.owned_count() == 2
         })
         .await,
         "split must recover after transient pkranges 503/429 and deliver all 10 items, got {:?}",
-        *seen.lock().unwrap()
+        received.latest_by_id()
     );
     assert_eq!(
-        *seen.lock().unwrap(),
+        received.latest_by_id(),
         ingested_pkr_all,
         "every pre-split + post-split item (id, pk, value) must match as ingested"
     );
 
+    // Invariant 3: HttpTap confirms both 503 and 429 occurred on MetadataPartitionKeyRanges.
     let pkr_records: Vec<_> = tap
         .records()
         .into_iter()
@@ -1570,10 +1620,11 @@ pub async fn split_recovers_from_transient_pkranges_503_and_429(
     Ok(())
 }
 
-/// Restarting with `lease_verification_enabled_on_restart = true` over an
-/// interrupted partial split (parent + one existing child) succeeds without
-/// failing validation, completes the missing sibling, deletes the parent, and
-/// delivers writes across both partitions (`E-REC-04`).
+/// Verifies `lease_verification_enabled_on_restart = true` recovers an interrupted partial split (`E-REC-04`).
+///
+/// 1. Pre-split items are delivered once and checkpointed cleanly.
+/// 2. With parent `-FF` plus only one child seeded in storage, restarting with re-verification finishes the missing child, acquires both children, and delivers every exact post-split item.
+/// 3. After `stop()`, the 2 surviving child leases cleanly tile `["", "FF")` with parent `-FF` deleted.
 #[spec_test]
 #[requires(SimpleSplitMerge)]
 pub async fn reverify_on_restart_recovers_partial_split(
@@ -1583,14 +1634,14 @@ pub async fn reverify_on_restart_recovers_partial_split(
     assert_feed_ranges!(monitored, 1);
     let ingested_part_pre = write_items(monitored.client(), "part-pre", 2).await?;
 
-    let seen1 = Arc::new(Mutex::new(ItemMap::new()));
+    let received1 = ReceivedItems::new();
     let p1 = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-partial-split-wl",
         "worker-1",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen1)),
+        received1.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -1602,16 +1653,20 @@ pub async fn reverify_on_restart_recovers_partial_split(
         "cfp-partial-split-wl",
         ChangeFeedMode::LatestVersion,
     )?;
+
+    // Invariant 1: Pre-split items are delivered once and checkpointed cleanly.
     p1.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen1.lock().unwrap() == ingested_part_pre
-        })
-        .await
+        received1
+            .wait_for_exact(Duration::from_secs(15), &ingested_part_pre)
+            .await
     );
     assert!(wait_for_caught_up(Duration::from_secs(15), &monitor).await?);
     p1.stop().await?;
-    assert_eq!(*seen1.lock().unwrap(), ingested_part_pre);
+    assert_items_unordered!(
+        received1.all_deliveries(),
+        ingested_part_pre.values().cloned()
+    );
 
     // Split monitored container and seed ONLY one of the two child leases while
     // keeping the parent `-FF` intact (simulating an interrupted partial split).
@@ -1661,9 +1716,9 @@ pub async fn reverify_on_restart_recovers_partial_split(
         .create_item(&child_physical_id, &child_physical_id, &partial_child, None)
         .await?;
 
-    // Write post-split items and restart with lease_verification_enabled_on_restart(true).
+    // Invariant 2: Restart with reverify finishes the missing child, acquires both children, and delivers every exact post-split item.
     let ingested_part_post = write_items(monitored.client(), "part-post", 8).await?;
-    let seen2 = Arc::new(Mutex::new(ItemMap::new()));
+    let received2 = ReceivedItems::new();
     let tracker2 = OwnedLeaseTracker::default();
     let p2 = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
@@ -1671,7 +1726,7 @@ pub async fn reverify_on_restart_recovers_partial_split(
         "cfp-partial-split-wl",
         "worker-2",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen2)),
+        received2.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -1684,27 +1739,31 @@ pub async fn reverify_on_restart_recovers_partial_split(
     p2.start().await?;
     assert!(
         wait_for(Duration::from_secs(20), || {
-            *seen2.lock().unwrap() == ingested_part_post && tracker2.owned_count() == 2
+            received2.latest_by_id() == ingested_part_post && tracker2.owned_count() == 2
         })
         .await,
         "restart with reverify must finish partial split and deliver all 8 post-split writes, got {:?}",
-        *seen2.lock().unwrap()
+        received2.latest_by_id()
     );
     p2.stop().await?;
     assert_eq!(tracker2.owned_count(), 0);
     assert_eq!(
-        *seen2.lock().unwrap(),
+        received2.latest_by_id(),
         ingested_part_post,
         "every post-split item (id, pk, value) must match as ingested"
     );
 
+    // Invariant 3: Surviving 2 child leases cleanly tile ["", "FF") with parent deleted.
     let states = monitor.leases().await?;
     assert_two_child_leases_tile_full_keyspace(&states);
     Ok(())
 }
 
-/// When two physical partitions merge into one, existing logical leases keep
-/// their bounds and cursors intact and continue delivering post-merge writes (`E-REC-05`).
+/// Verifies physical partition merges preserve logical leases and deliver post-merge writes (`E-REC-05`).
+///
+/// 1. Pre-merge items across 2 physical partitions are delivered once cleanly.
+/// 2. After merging to 1 physical partition, all pre-merge and post-merge items are delivered unchanged.
+/// 3. Both existing logical child leases remain intact tiling `["", "FF")` without widening or losing cursors.
 #[spec_test]
 #[requires(SimpleSplitMerge)]
 pub async fn physical_merge_preserves_logical_leases_and_delivers_writes(
@@ -1715,49 +1774,52 @@ pub async fn physical_merge_preserves_logical_leases_and_delivers_writes(
     assert_feed_ranges!(monitored, 2);
     let ingested_pre_merge = write_items(monitored.client(), "pre-merge", 4).await?;
 
-    let seen = Arc::new(Mutex::new(ItemMap::new()));
+    let received = ReceivedItems::new();
     let processor = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-merge-wl",
         "worker-merge",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen)),
+        received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
     .with_feed_poll_delay(Duration::from_millis(50))
     .build()?;
 
+    // Invariant 1: Pre-merge items across 2 partitions are delivered once cleanly.
     processor.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen.lock().unwrap() == ingested_pre_merge
-        })
-        .await
+        received
+            .wait_for_exact(Duration::from_secs(15), &ingested_pre_merge)
+            .await
     );
-    assert_eq!(*seen.lock().unwrap(), ingested_pre_merge);
+    assert_items_unordered!(
+        received.all_deliveries(),
+        ingested_pre_merge.values().cloned()
+    );
 
+    // Invariant 2: After merging to 1 physical partition, all pre-merge + post-merge items are delivered unchanged.
     monitored.simple_partition_merge().await?;
     assert_feed_ranges!(monitored, 1);
     let ingested_post_merge = write_items(monitored.client(), "post-merge", 6).await?;
-
     let ingested_merge_all = union_items([ingested_pre_merge, ingested_post_merge]);
     assert!(
-        wait_for(Duration::from_secs(20), || {
-            *seen.lock().unwrap() == ingested_merge_all
-        })
-        .await,
+        received
+            .wait_for_latest(Duration::from_secs(20), &ingested_merge_all)
+            .await,
         "all 4 pre-merge + 6 post-merge items must be delivered, got {:?}",
-        *seen.lock().unwrap()
+        received.latest_by_id()
     );
     processor.stop().await?;
     assert_eq!(
-        *seen.lock().unwrap(),
+        received.latest_by_id(),
         ingested_merge_all,
         "every pre-merge + post-merge item (id, pk, value) must match as ingested"
     );
 
+    // Invariant 3: Both existing logical child leases remain intact tiling ["", "FF").
     let monitor = ChangeFeedProcessorMonitor::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
@@ -1769,9 +1831,11 @@ pub async fn physical_merge_preserves_logical_leases_and_delivers_writes(
     Ok(())
 }
 
-/// When only a subset of leases are immediately acquirable on an acquisition
-/// scan, the worker keeps the acquired lease running immediately and acquires
-/// the remaining lease once its expiration interval elapses (`E-REC-06`).
+/// Verifies partial acquisition runs available leases immediately and acquires remaining leases once expired (`E-REC-06`).
+///
+/// 1. Initial 2-partition bootstrap delivers Wave 1 once and releases both leases cleanly.
+/// 2. With 1 of 2 leases held by a stale peer, the worker immediately acquires the available lease (`owned_count >= 1`, `monitor.leases().len() == 2`).
+/// 3. Once `lease_expiration_interval` elapses, the worker acquires the 2nd lease and delivers every exact Wave 2 item once.
 #[spec_test]
 #[requires(SimpleSplitMerge)]
 pub async fn partial_acquisition_keeps_acquired_leases_and_acquires_remaining(
@@ -1782,15 +1846,15 @@ pub async fn partial_acquisition_keeps_acquired_leases_and_acquires_remaining(
     assert_feed_ranges!(monitored, 2);
     let ingested_pa_init = write_items(monitored.client(), "pa-init", 4).await?;
 
-    // Bootstrap and cleanly release 2 leases.
-    let init_seen = Arc::new(Mutex::new(ItemMap::new()));
+    // Invariant 1: Initial 2-partition bootstrap delivers Wave 1 once and releases both leases cleanly.
+    let init_received = ReceivedItems::new();
     let p_init = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-partial-acq-wl",
         "worker-init",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&init_seen)),
+        init_received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -1804,14 +1868,16 @@ pub async fn partial_acquisition_keeps_acquired_leases_and_acquires_remaining(
     )?;
     p_init.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *init_seen.lock().unwrap() == ingested_pa_init
-        })
-        .await
+        init_received
+            .wait_for_exact(Duration::from_secs(15), &ingested_pa_init)
+            .await
     );
     assert!(wait_for_caught_up(Duration::from_secs(15), &monitor).await?);
     p_init.stop().await?;
-    assert_eq!(*init_seen.lock().unwrap(), ingested_pa_init);
+    assert_items_unordered!(
+        init_received.all_deliveries(),
+        ingested_pa_init.values().cloned()
+    );
 
     // Mark 1 of the 2 leases as owned by a stale peer so scan 1 can acquire only
     // 1 of 2 leases immediately while the other waits lease_expiration_interval.
@@ -1833,7 +1899,7 @@ pub async fn partial_acquisition_keeps_acquired_leases_and_acquires_remaining(
         .await?;
 
     let ingested_pa_wave2 = write_items(monitored.client(), "pa-wave2", 8).await?;
-    let seen = Arc::new(Mutex::new(ItemMap::new()));
+    let received = ReceivedItems::new();
     let tracker = OwnedLeaseTracker::default();
     let processor = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
@@ -1841,7 +1907,7 @@ pub async fn partial_acquisition_keeps_acquired_leases_and_acquires_remaining(
         "cfp-partial-acq-wl",
         "worker-acq",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen)),
+        received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -1852,36 +1918,36 @@ pub async fn partial_acquisition_keeps_acquired_leases_and_acquires_remaining(
     .with_lease_released_handler(tracker.on_released())
     .build()?;
 
+    // Invariant 2: Worker immediately acquires the unowned lease while 2 total leases exist.
     processor.start().await?;
-    // Immediately acquires the unowned lease (1 of 2 total) before stale-peer expires.
     assert!(
         wait_for(Duration::from_secs(5), || tracker.owned_count() >= 1).await,
         "partial acquisition must immediately own available lease"
     );
     assert_eq!(monitor.leases().await?.len(), 2);
 
-    // After expiration interval elapses, acquires the second lease and delivers all 8 items.
+    // Invariant 3: After lease_expiration_interval elapses, worker acquires the 2nd lease and delivers every exact Wave 2 item once.
     assert!(
         wait_for(Duration::from_secs(15), || {
-            tracker.owned_count() == 2 && *seen.lock().unwrap() == ingested_pa_wave2
+            tracker.owned_count() == 2 && received.latest_by_id() == ingested_pa_wave2
         })
         .await,
         "processor must acquire remaining lease on later scan and deliver all 8 writes, got {:?}",
-        *seen.lock().unwrap()
+        received.all_deliveries()
     );
     processor.stop().await?;
     assert_eq!(tracker.owned_count(), 0);
-    assert_eq!(
-        *seen.lock().unwrap(),
-        ingested_pa_wave2,
-        "every wave 2 item (id, pk, value) must match as ingested"
+    assert_items_unordered!(
+        received.all_deliveries(),
+        ingested_pa_wave2.values().cloned()
     );
     Ok(())
 }
 
-/// Both `ChangeFeedProcessor::start()` and `ChangeFeedProcessorMonitor` fail
-/// fast with `400 BadRequest` when the Cosmos DB lease container has positive
-/// `default_ttl` or a non-`/id` partition key (`E-WIRE-04`).
+/// Verifies lease container validation rejects non-`/id` PKs and positive `default_ttl` (`E-WIRE-04`).
+///
+/// 1. `ChangeFeedProcessor::start()` returns `400 BadRequest` for both a non-`/id` PK and positive `default_ttl` lease container.
+/// 2. `ChangeFeedProcessorMonitor::leases()` and `estimate_lag()` return `400 BadRequest` for both invalid lease containers.
 #[spec_test]
 pub async fn lease_container_validation_rejects_positive_ttl_and_non_id_pk(
     db: ExclusiveDatabase,
@@ -1913,6 +1979,7 @@ pub async fn lease_container_validation_rejects_positive_ttl_and_non_id_pk(
         .await?;
 
     for (label, bad_leases) in [("non-/id pk", bad_pk), ("positive ttl", bad_ttl)] {
+        // Invariant 1: ChangeFeedProcessor::start() rejects invalid lease containers with 400 BadRequest.
         let processor = ChangeFeedProcessorBuilder::new(
             src.clone(),
             LeaseStoreOptions::cosmos_db(bad_leases.clone()),
@@ -1935,6 +2002,7 @@ pub async fn lease_container_validation_rejects_positive_ttl_and_non_id_pk(
             "processor start must return 400 for {label}"
         );
 
+        // Invariant 2: ChangeFeedProcessorMonitor::leases() and estimate_lag() reject invalid lease containers with 400 BadRequest.
         let monitor = ChangeFeedProcessorMonitor::new(
             src.clone(),
             LeaseStoreOptions::cosmos_db(bad_leases),
@@ -1963,9 +2031,10 @@ pub async fn lease_container_validation_rejects_positive_ttl_and_non_id_pk(
     Ok(())
 }
 
-/// `ChangeFeedProcessorMonitor::leases()` sends HTTP requests ONLY to the lease
-/// container (zero monitored-container or `/pkranges` traffic) both before and
-/// after workload initialization (`E-MON-01`).
+/// Verifies `ChangeFeedProcessorMonitor::leases()` issues HTTP traffic ONLY to the lease container (`E-MON-01`).
+///
+/// 1. Before workload initialization, `leases()` returns `[]`, `estimate_lag()` returns `0`, and zero non-lease HTTP requests are sent.
+/// 2. After processing every exact item once and stopping, `leases()` returns checkpointed unowned leases with zero non-lease HTTP requests.
 #[spec_test]
 pub async fn monitor_leases_sends_zero_source_http_requests(
     #[profile(empty)] monitored: ExclusiveContainer,
@@ -1980,7 +2049,7 @@ pub async fn monitor_leases_sends_zero_source_http_requests(
     )?;
     let lease_needle = format!("/colls/{}", leases.name());
 
-    // Uninitialized workload: every recorded HTTP request targets the lease container only.
+    // Invariant 1: Uninitialized workload returns [] / lag 0 with zero non-lease HTTP requests.
     tap.clear();
     assert!(monitor.leases().await?.is_empty());
     assert_eq!(monitor.estimate_lag().await?.total_estimated_lag(), 0);
@@ -1998,16 +2067,16 @@ pub async fn monitor_leases_sends_zero_source_http_requests(
             .collect::<Vec<_>>()
     );
 
-    // Initialize and process 2 items, then stop.
+    // Invariant 2: After processing exact items once and stopping, initialized leases() sends zero non-lease HTTP requests.
     let ingested_mon01 = write_items(monitored.client(), "mon01", 2).await?;
-    let seen = Arc::new(Mutex::new(ItemMap::new()));
+    let received = ReceivedItems::new();
     let processor = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-mon01-wl",
         "worker-mon01",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen)),
+        received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -2015,15 +2084,13 @@ pub async fn monitor_leases_sends_zero_source_http_requests(
     .build()?;
     processor.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen.lock().unwrap() == ingested_mon01
-        })
-        .await
+        received
+            .wait_for_exact(Duration::from_secs(15), &ingested_mon01)
+            .await
     );
     processor.stop().await?;
-    assert_eq!(*seen.lock().unwrap(), ingested_mon01);
+    assert_items_unordered!(received.all_deliveries(), ingested_mon01.values().cloned());
 
-    // Initialized leases(): EVERY HTTP request must target the lease container only.
     tap.clear();
     let states = monitor.leases().await?;
     assert!(!states.is_empty());
@@ -2046,8 +2113,10 @@ pub async fn monitor_leases_sends_zero_source_http_requests(
     Ok(())
 }
 
-/// Single-page lease listing executes exactly 1 `QueryItem` request against the
-/// lease container and zero `MetadataQueryPlan` requests (`E-WIRE-01`).
+/// Verifies single-page lease listing uses one `QueryItem` request and zero `MetadataQueryPlan` requests (`E-WIRE-01`).
+///
+/// 1. `monitor.leases()` issues zero `MetadataQueryPlan` HTTP requests.
+/// 2. `monitor.leases()` issues exactly 1 `QueryItem` HTTP request targeting the lease container.
 #[spec_test]
 pub async fn lease_store_single_page_list_uses_one_query_without_query_plan(
     #[profile(empty)] monitored: ExclusiveContainer,
@@ -2081,6 +2150,7 @@ pub async fn lease_store_single_page_list_uses_one_query_without_query_plan(
     let states = monitor.leases().await?;
     assert!(!states.is_empty());
 
+    // Invariant 1: Lease listing issues zero MetadataQueryPlan HTTP requests.
     let query_plans: Vec<_> = tap
         .records()
         .into_iter()
@@ -2091,10 +2161,9 @@ pub async fn lease_store_single_page_list_uses_one_query_without_query_plan(
         "E-WIRE-01: lease list must issue 0 MetadataQueryPlan requests, saw {}",
         query_plans.len()
     );
-    let lease_queries: Vec<_> = requests_targeting_container(&tap, leases.name())
-        .into_iter()
-        .filter(|r| r.is("QueryItem"))
-        .collect();
+
+    // Invariant 2: Single-page lease listing executes exactly 1 QueryItem request against the lease container.
+    let lease_queries = container_ops(&tap, leases.name(), "QueryItem");
     assert_eq!(
         lease_queries.len(),
         1,
@@ -2103,8 +2172,9 @@ pub async fn lease_store_single_page_list_uses_one_query_without_query_plan(
     Ok(())
 }
 
-/// Cosmos DB lease documents store readable `cfp:<workload_key>:<id>` IDs and
-/// SQL-queryable nested JSON `payload` objects (`E-WIRE-07`).
+/// Verifies Cosmos DB lease documents persist readable IDs and SQL-queryable JSON payloads (`E-WIRE-07`).
+///
+/// 1. Bootstrapped lease documents use direct `cfp:<workload_key>:<id>` IDs and nested JSON object `payload` fields.
 #[spec_test]
 pub async fn lease_documents_use_readable_ids_and_sql_queryable_json_payload(
     #[profile(empty)] monitored: ExclusiveContainer,
@@ -2126,6 +2196,7 @@ pub async fn lease_documents_use_readable_ids_and_sql_queryable_json_payload(
     processor.start().await?;
     processor.stop().await?;
 
+    // Invariant 1: Lease documents store readable cfp:<workload_key>:<id> IDs and nested JSON payload objects.
     let raw_docs: Vec<serde_json::Value> = leases.query_all("SELECT * FROM c").await?;
     assert!(raw_docs.iter().any(|d| {
         d.get("id")
@@ -2136,22 +2207,24 @@ pub async fn lease_documents_use_readable_ids_and_sql_queryable_json_payload(
     Ok(())
 }
 
-/// `ChangeFeedProcessorMonitor::estimate_lag()` reports `0` when caught up and
-/// a positive estimate after new items are written (`E-MON-02`).
+/// Verifies `ChangeFeedProcessorMonitor::estimate_lag()` transitions from `0` when caught up to `>= 1` after writes (`E-MON-02`).
+///
+/// 1. After processing every exact item once and stopping, `estimate_lag()` reports `total_estimated_lag() == 0`.
+/// 2. After writing new items while stopped, `estimate_lag()` reports `total_estimated_lag() >= 1`.
 #[spec_test]
 pub async fn monitor_estimate_lag_reports_zero_when_caught_up_and_positive_after_writes(
     #[profile(empty)] monitored: ExclusiveContainer,
     #[profile(leases)] leases: ExclusiveContainer,
 ) -> SpecResult {
     let ingested_mon02 = write_items(monitored.client(), "mon02", 3).await?;
-    let seen = Arc::new(Mutex::new(ItemMap::new()));
+    let received = ReceivedItems::new();
     let processor = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-mon02-wl",
         "worker-mon02",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen)),
+        received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -2163,27 +2236,30 @@ pub async fn monitor_estimate_lag_reports_zero_when_caught_up_and_positive_after
         "cfp-mon02-wl",
         ChangeFeedMode::LatestVersion,
     )?;
+
+    // Invariant 1: Caught-up workload delivers every exact item once and reports lag == 0.
     processor.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen.lock().unwrap() == ingested_mon02
-        })
-        .await
+        received
+            .wait_for_exact(Duration::from_secs(15), &ingested_mon02)
+            .await
     );
     assert!(wait_for_caught_up(Duration::from_secs(15), &monitor).await?);
     processor.stop().await?;
-    assert_eq!(*seen.lock().unwrap(), ingested_mon02);
-
+    assert_items_unordered!(received.all_deliveries(), ingested_mon02.values().cloned());
     assert_eq!(monitor.estimate_lag().await?.total_estimated_lag(), 0);
+
+    // Invariant 2: Writing new items while stopped increases estimate_lag() to >= 1.
     let _ingested_after = write_items(monitored.client(), "mon02-after", 2).await?;
     assert!(monitor.estimate_lag().await?.total_estimated_lag() >= 1);
     Ok(())
 }
 
-/// A separate `ChangeFeedProcessorMonitor` encountering `410` after an external
-/// split refreshes partition ranges once, reports `0` lag while both children
-/// are caught up, and reports aggregate lag `>= 2` once items span both split
-/// partitions (`E-MON-03`).
+/// Verifies `ChangeFeedProcessorMonitor::estimate_lag()` refreshes `410` after an external split (`E-MON-03`).
+///
+/// 1. Pre-split items are delivered once and checkpointed cleanly.
+/// 2. Right after an external split with no new writes, `estimate_lag()` refreshes `410` and reports `0` (not pinned at `1`).
+/// 3. Writing items spanning both split children produces aggregate `total_estimated_lag() >= 2`.
 #[spec_test]
 #[requires(SimpleSplitMerge)]
 pub async fn monitor_estimate_lag_handles_external_split(
@@ -2193,14 +2269,14 @@ pub async fn monitor_estimate_lag_handles_external_split(
     assert_feed_ranges!(monitored, 1);
     let ingested_ext_pre = write_items(monitored.client(), "ext-pre", 2).await?;
 
-    let seen = Arc::new(Mutex::new(ItemMap::new()));
+    let received = ReceivedItems::new();
     let processor = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-ext-split-wl",
         "worker-ext",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen)),
+        received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -2214,30 +2290,30 @@ pub async fn monitor_estimate_lag_handles_external_split(
         ChangeFeedMode::LatestVersion,
     )?;
 
+    // Invariant 1: Pre-split items are delivered once and checkpointed cleanly.
     processor.start().await?;
     assert!(
-        wait_for(Duration::from_secs(15), || {
-            *seen.lock().unwrap() == ingested_ext_pre
-        })
-        .await
+        received
+            .wait_for_exact(Duration::from_secs(15), &ingested_ext_pre)
+            .await
     );
     assert!(wait_for_caught_up(Duration::from_secs(15), &monitor).await?);
     processor.stop().await?;
-    assert_eq!(*seen.lock().unwrap(), ingested_ext_pre);
+    assert_items_unordered!(
+        received.all_deliveries(),
+        ingested_ext_pre.values().cloned()
+    );
 
-    // Trigger an external split while stopped; monitor must refresh 410 and
-    // report exact 0 lag before any post-split writes occur.
+    // Invariant 2: Right after an external split with no new writes, monitor refreshes 410 and reports exact 0 lag.
     monitored.simple_partition_split().await?;
     assert_feed_ranges!(monitored, 2);
-
     assert_eq!(
         monitor.estimate_lag().await?.total_estimated_lag(),
         0,
         "E-MON-03: lag must be 0 right after external split with no new writes"
     );
 
-    // Write >= 8 items across diverse PKs spanning both child partitions and
-    // verify aggregate lag >= 2.
+    // Invariant 3: Writing items spanning both split children reports aggregate lag >= 2.
     let _ingested_ext_post = write_items(monitored.client(), "ext-post", 8).await?;
     let lag = monitor.estimate_lag().await?;
     assert!(
@@ -2248,10 +2324,11 @@ pub async fn monitor_estimate_lag_handles_external_split(
     Ok(())
 }
 
-/// While a user callback is blocked, `ChangeFeedProcessorMonitor` remains
-/// non-blocking and reports lease ownership and lag while lifecycle hooks
-/// (`with_lease_acquired_handler` and `with_lease_released_handler`) fire
-/// cleanly with panic isolation (`E-OBS-01`).
+/// Verifies `ChangeFeedProcessorMonitor` and panic-isolated lifecycle hooks stay responsive during a blocked callback (`E-OBS-01`).
+///
+/// 1. A panic inside `lease_acquired_handler` is isolated while lease ownership and blocked callback execution continue normally.
+/// 2. While the handler is blocked, `monitor.leases()` and `monitor.estimate_lag()` return without blocking (`owner`, heartbeat, positive lag).
+/// 3. Releasing the callback persists checkpoints, delivers every exact item once, fires `lease_released_handler`, and stops cleanly.
 #[spec_test]
 pub async fn status_and_monitor_stay_non_blocking_during_blocked_callback(
     #[profile(empty)] monitored: ExclusiveContainer,
@@ -2259,12 +2336,12 @@ pub async fn status_and_monitor_stay_non_blocking_during_blocked_callback(
 ) -> SpecResult {
     let ingested_obs = write_items(monitored.client(), "obs", 2).await?;
 
-    let seen = Arc::new(Mutex::new(ItemMap::new()));
+    let delivered = Arc::new(Mutex::new(Vec::<Item>::new()));
     let entered = Arc::new(AtomicBool::new(false));
     let release = Arc::new(Notify::new());
     let tracker = OwnedLeaseTracker::default();
     let acquired_panicked = Arc::new(AtomicBool::new(false));
-    let seen_cb = Arc::clone(&seen);
+    let delivered_cb = Arc::clone(&delivered);
     let entered_cb = Arc::clone(&entered);
     let release_cb = Arc::clone(&release);
     let tracker_acq = tracker.on_acquired();
@@ -2277,17 +2354,17 @@ pub async fn status_and_monitor_stay_non_blocking_during_blocked_callback(
         "worker-obs",
         ChangeFeedMode::LatestVersion,
         move |ctx, items: Vec<ChangeFeedItem<Item>>| {
-            let seen_cb = Arc::clone(&seen_cb);
+            let delivered_cb = Arc::clone(&delivered_cb);
             let entered_cb = Arc::clone(&entered_cb);
             let release_cb = Arc::clone(&release_cb);
             async move {
                 log_received_items(&ctx, &items);
                 entered_cb.store(true, Ordering::SeqCst);
                 release_cb.notified().await;
-                let mut guard = seen_cb.lock().unwrap();
+                let mut guard = delivered_cb.lock().unwrap();
                 for item in items {
                     if let Some(doc) = item.current() {
-                        guard.insert(doc.id.clone(), doc.clone());
+                        guard.push(doc.clone());
                     }
                 }
                 Ok(())
@@ -2313,6 +2390,7 @@ pub async fn status_and_monitor_stay_non_blocking_during_blocked_callback(
         ChangeFeedMode::LatestVersion,
     )?;
 
+    // Invariant 1: Panic in lease_acquired_handler is isolated while ownership and blocked handler continue.
     processor.start().await?;
     assert!(processor.is_started());
     assert!(
@@ -2325,32 +2403,31 @@ pub async fn status_and_monitor_stay_non_blocking_during_blocked_callback(
     );
     assert!(acquired_panicked.load(Ordering::SeqCst));
 
-    // Public monitor must concurrently inspect owned leases & lag without blocking.
+    // Invariant 2: Monitor stays non-blocking while handler is blocked, reporting owner, heartbeat, and positive lag.
     let states = monitor.leases().await?;
     assert!(states
         .iter()
         .any(|s| s.owner() == Some("worker-obs") && s.last_heartbeat_at().is_some()));
     assert!(monitor.estimate_lag().await?.total_estimated_lag() >= 1);
 
-    // Release callback gate and verify caught-up checkpoint, lease_released_handler, and clean stop.
+    // Invariant 3: Releasing callback delivers every exact item once, checkpoints, fires lease_released_handler, and stops cleanly.
     release.notify_waiters();
     assert!(wait_for_caught_up(Duration::from_secs(15), &monitor).await?);
     processor.stop().await?;
     assert!(!processor.is_started());
     assert_eq!(tracker.owned_count(), 0);
     assert!(tracker.released_events() >= 1);
-    assert_eq!(
-        *seen.lock().unwrap(),
-        ingested_obs,
-        "every delivered item (id, pk, value) must match as ingested"
+    assert_items_unordered!(
+        delivered.lock().unwrap().clone(),
+        ingested_obs.values().cloned()
     );
     Ok(())
 }
 
-/// Under `LatestVersion` mode, multi-PK creates and `replace_item` updates
-/// paginate cleanly across small `max_item_count` pages and deliver every
-/// item's final version with zero missing changes and zero replay of untouched
-/// Wave 1 items after a stop/restart.
+/// Verifies `LatestVersion` completeness across multi-PK updates, small `max_item_count` pagination, and restart.
+///
+/// 1. Wave 1 creates and `replace_item` updates paginate across `max_item_count = 2` and deliver every exact final `Item` (`id`, `pk`, `value`).
+/// 2. After stopping and writing Wave 2 (new items + updates to 2 Wave 1 items), restarting delivers only Wave 2's exact final `Item`s with zero replay of untouched Wave 1 items.
 #[spec_test]
 pub async fn latest_version_delivers_all_creates_and_updates_across_pagination_and_restart(
     #[profile(empty)] monitored: ExclusiveContainer,
@@ -2375,14 +2452,14 @@ pub async fn latest_version_delivers_all_creates_and_updates_across_pagination_a
         expected_wave1.insert(id, item);
     }
 
-    let wave1_seen = Arc::new(Mutex::new(ItemMap::new()));
+    let wave1_received = ReceivedItems::new();
     let processor1 = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-lv-complete-wl",
         "worker-lv-1",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&wave1_seen)),
+        wave1_received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -2397,24 +2474,24 @@ pub async fn latest_version_delivers_all_creates_and_updates_across_pagination_a
         ChangeFeedMode::LatestVersion,
     )?;
 
+    // Invariant 1: Wave 1 paginates and delivers every exact final Item (id, pk, value).
     processor1.start().await?;
     assert!(
-        wait_for(Duration::from_secs(30), || {
-            *wave1_seen.lock().unwrap() == expected_wave1
-        })
-        .await,
+        wave1_received
+            .wait_for_latest(Duration::from_secs(30), &expected_wave1)
+            .await,
         "Wave 1 must deliver every create and update at its final version, got {:?}",
-        *wave1_seen.lock().unwrap()
+        wave1_received.latest_by_id()
     );
     assert!(wait_for_caught_up(Duration::from_secs(15), &monitor).await?);
     processor1.stop().await?;
     assert_eq!(
-        *wave1_seen.lock().unwrap(),
+        wave1_received.latest_by_id(),
         expected_wave1,
         "every Wave 1 item (id, pk, value) must match its final ingested version"
     );
 
-    // Wave 2 (while stopped): 2 new items + replace_item updates to 2 Wave 1 items.
+    // Invariant 2: Restart delivers only Wave 2's new/updated items with zero replay of untouched Wave 1 items.
     let mut expected_wave2 = ItemMap::new();
     for i in [6usize, 7] {
         let id = format!("lv-{i}");
@@ -2431,14 +2508,14 @@ pub async fn latest_version_delivers_all_creates_and_updates_across_pagination_a
         expected_wave2.insert(id, item);
     }
 
-    let wave2_seen = Arc::new(Mutex::new(ItemMap::new()));
+    let wave2_received = ReceivedItems::new();
     let processor2 = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
         LeaseStoreOptions::cosmos_db(leases.client().clone()),
         "cfp-lv-complete-wl",
         "worker-lv-2",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&wave2_seen)),
+        wave2_received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -2448,27 +2525,26 @@ pub async fn latest_version_delivers_all_creates_and_updates_across_pagination_a
 
     processor2.start().await?;
     assert!(
-        wait_for(Duration::from_secs(30), || {
-            *wave2_seen.lock().unwrap() == expected_wave2
-        })
-        .await,
+        wave2_received
+            .wait_for_latest(Duration::from_secs(30), &expected_wave2)
+            .await,
         "Wave 2 must deliver only new/updated items with zero replay of untouched Wave 1 items, got {:?}",
-        *wave2_seen.lock().unwrap()
+        wave2_received.latest_by_id()
     );
     assert!(wait_for_caught_up(Duration::from_secs(15), &monitor).await?);
     processor2.stop().await?;
-
     assert_eq!(
-        *wave2_seen.lock().unwrap(),
+        wave2_received.latest_by_id(),
         expected_wave2,
         "every Wave 2 item (id, pk, value) must match as ingested with zero untouched Wave 1 replay"
     );
     Ok(())
 }
 
-/// Under `LatestVersion` mode, creates and `replace_item` updates across a
-/// mid-stream physical partition split with small `max_item_count` pagination
-/// deliver every final version with zero missing changes across both children.
+/// Verifies `LatestVersion` completeness across updates, small `max_item_count` pagination, and a live physical split.
+///
+/// 1. Pre-split creates and updates reach their exact final `Item`s (`id`, `pk`, `value`) and checkpoint cleanly.
+/// 2. After splitting into 2 physical partitions and writing post-split creates and updates, both child leases are owned and every item reaches its exact final version.
 #[spec_test]
 #[requires(SimpleSplitMerge)]
 pub async fn latest_version_delivers_all_creates_and_updates_across_partition_split(
@@ -2495,7 +2571,7 @@ pub async fn latest_version_delivers_all_creates_and_updates_across_partition_sp
         expected_pre.insert(id, item);
     }
 
-    let seen = Arc::new(Mutex::new(ItemMap::new()));
+    let received = ReceivedItems::new();
     let tracker = OwnedLeaseTracker::default();
     let processor = ChangeFeedProcessorBuilder::new(
         monitored.client().clone(),
@@ -2503,7 +2579,7 @@ pub async fn latest_version_delivers_all_creates_and_updates_across_partition_sp
         "cfp-lv-split-complete-wl",
         "worker-lv-split",
         ChangeFeedMode::LatestVersion,
-        collect_items(Arc::clone(&seen)),
+        received.handler(),
     )
     .with_start_from(ChangeFeedStartFrom::Beginning)
     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -2520,18 +2596,18 @@ pub async fn latest_version_delivers_all_creates_and_updates_across_partition_sp
         ChangeFeedMode::LatestVersion,
     )?;
 
+    // Invariant 1: Pre-split creates and updates reach their exact final versions and checkpoint cleanly.
     processor.start().await?;
     assert!(
-        wait_for(Duration::from_secs(20), || {
-            *seen.lock().unwrap() == expected_pre
-        })
-        .await,
+        received
+            .wait_for_latest(Duration::from_secs(20), &expected_pre)
+            .await,
         "pre-split creates and updates must all be delivered"
     );
-    assert_eq!(*seen.lock().unwrap(), expected_pre);
+    assert_eq!(received.latest_by_id(), expected_pre);
     assert!(wait_for_caught_up(Duration::from_secs(15), &monitor).await?);
 
-    // Split into 2 physical partitions and write post-split creates + updates.
+    // Invariant 2: After splitting into 2 partitions, both child leases are owned and every item reaches its final version.
     monitored.simple_partition_split().await?;
     assert_feed_ranges!(monitored, 2);
 
@@ -2560,17 +2636,17 @@ pub async fn latest_version_delivers_all_creates_and_updates_across_partition_sp
 
     assert!(
         wait_for(Duration::from_secs(30), || {
-            tracker.owned_count() == 2 && *seen.lock().unwrap() == expected_final
+            tracker.owned_count() == 2 && received.latest_by_id() == expected_final
         })
         .await,
         "all post-split creates and updates must reach final versions across both child leases, got {:?}",
-        *seen.lock().unwrap()
+        received.latest_by_id()
     );
     assert!(wait_for_caught_up(Duration::from_secs(15), &monitor).await?);
     processor.stop().await?;
     assert_eq!(tracker.owned_count(), 0);
     assert_eq!(
-        *seen.lock().unwrap(),
+        received.latest_by_id(),
         expected_final,
         "every pre-split + post-split item (id, pk, value) must match its final ingested version"
     );
@@ -2700,11 +2776,11 @@ async fn wait_for_avad_baseline(
     Ok(false)
 }
 
-/// Under `AllVersionsAndDeletes` mode starting from `Now`, the processor emits
-/// `A-IM: Full-Fidelity Feed`, skips pre-start documents, and delivers every
-/// intermediate `Create`, `Replace` (`v1 -> v2 -> v3`), and `Delete` event in
-/// monotonic per-item order across small `max_item_count` pagination and a
-/// stop/restart with zero missing changes and zero replays.
+/// Verifies `AllVersionsAndDeletes` (Eager) delivers every intermediate `Create`, `Replace`, and `Delete` across restart.
+///
+/// 1. Starting from `Now` emits `A-IM: Full-Fidelity Feed`, persists the baseline checkpoint, and skips pre-start documents.
+/// 2. Wave 1 paginates across `max_item_count = 2` and delivers every `Create`, intermediate `Replace` (`v1 -> v2 -> v3`), and `Delete` in exact per-item order.
+/// 3. Restarting delivers only post-stop Wave 2 creates, replaces, and deletes in order with zero Wave 1 replay.
 #[spec_test]
 #[requires(FullFidelityChangeFeed)]
 pub async fn all_versions_and_deletes_delivers_every_create_replace_and_delete_across_restart(
@@ -2743,17 +2819,15 @@ pub async fn all_versions_and_deletes_delivers_every_create_replace_and_delete_a
     .with_feed_poll_delay(Duration::from_millis(50))
     .build()?;
 
+    // Invariant 1: StartFrom::Now sends A-IM: Full-Fidelity Feed, persists baseline, and skips pre-start documents.
     tap.clear();
     processor1.start().await?;
-
-    // Wait until the initial StartFrom::Now poll establishes a persisted baseline
-    // checkpoint so subsequent writes cannot race with `If-None-Match: *`.
     assert!(
         wait_for_avad_baseline(&tap, &monitor).await?,
         "AVAD processor must send A-IM: Full-Fidelity Feed and persist initial Now checkpoint"
     );
 
-    // Wave 1: multi-PK creates + intermediate replaces (v1 -> v2 -> v3) + delete.
+    // Invariant 2: Wave 1 delivers every Create, intermediate Replace (v1 -> v2 -> v3), and Delete in order.
     for i in 0..3 {
         let id = format!("avad-{i}");
         let pk = format!("pk-{i}");
@@ -2807,7 +2881,7 @@ pub async fn all_versions_and_deletes_delivers_every_create_replace_and_delete_a
         "Wave 1 must deliver every create, intermediate replace, and delete in order with zero pre-start events"
     );
 
-    // Wave 2 (while stopped): replace + delete existing item, create + replace new item.
+    // Invariant 3: Restarting delivers only post-stop Wave 2 events in order with zero Wave 1 replay.
     replace_test_item(
         monitored.client(),
         "pk-1",
@@ -2882,10 +2956,12 @@ pub async fn all_versions_and_deletes_delivers_every_create_replace_and_delete_a
     Ok(())
 }
 
-/// Under `AllVersionsAndDeletes` mode with default `Deferred` checkpointing,
-/// intermediate `Create`, `Replace`, and `Delete` events stay in memory until
-/// `stop()`, flush atomically in exactly 1 `ReplaceItem` per lease on `stop()`,
-/// and do not replay on restart.
+/// Verifies `AllVersionsAndDeletes` under default Deferred checkpointing flushes atomically on `stop()` without replay.
+///
+/// 1. Starting from `Now` sends `A-IM: Full-Fidelity Feed`, persists the baseline checkpoint, and skips pre-start documents.
+/// 2. Wave 1 intermediate `Create`, `Replace`, and `Delete` events stay in memory with zero lease `ReplaceItem` writes before `stop()`.
+/// 3. `stop()` executes exactly 1 atomic Flush+Release `ReplaceItem` per lease while delivering Wave 1 in exact order.
+/// 4. Restarting delivers only post-stop Wave 2 events in order with zero Wave 1 replay.
 #[spec_test]
 #[requires(FullFidelityChangeFeed)]
 pub async fn all_versions_and_deletes_deferred_flushes_atomically_on_stop_without_replay(
@@ -2925,6 +3001,7 @@ pub async fn all_versions_and_deletes_deferred_flushes_atomically_on_stop_withou
     .with_feed_poll_delay(Duration::from_millis(50))
     .build()?;
 
+    // Invariant 1: StartFrom::Now sends A-IM: Full-Fidelity Feed, persists baseline, and skips pre-start items.
     tap.clear();
     processor1.start().await?;
     assert!(
@@ -2932,9 +3009,7 @@ pub async fn all_versions_and_deletes_deferred_flushes_atomically_on_stop_withou
         "AVAD Deferred processor must send A-IM: Full-Fidelity Feed and persist initial Now baseline"
     );
 
-    // Clear HttpTap after baseline checkpoint and write Wave 1 (create -> replace -> replace -> delete,
-    // plus create -> replace on a second PK). Under default 300s Deferred mode, all 6 events
-    // must remain in memory with zero ReplaceItem writes before stop().
+    // Invariant 2: Wave 1 AVAD events stay in Deferred memory with zero lease ReplaceItem writes before stop().
     tap.clear();
     create_test_item(
         monitored.client(),
@@ -2982,27 +3057,20 @@ pub async fn all_versions_and_deletes_deferred_flushes_atomically_on_stop_withou
         "Wave 1 must deliver all 6 AVAD events under Deferred mode, got {:?}",
         *wave1_events.lock().unwrap()
     );
-
-    let pre_stop_replaces: Vec<_> = requests_targeting_container(&tap, leases.name())
-        .into_iter()
-        .filter(|r| r.is("ReplaceItem"))
-        .collect();
-    assert!(
-        pre_stop_replaces.is_empty(),
-        "Deferred AVAD mode must keep Wave 1 checkpoints in memory before stop(), saw {} replaces",
-        pre_stop_replaces.len()
+    assert_lease_replaces!(
+        tap,
+        leases,
+        0,
+        "Deferred AVAD mode must keep Wave 1 checkpoints in memory before stop()"
     );
 
-    // Clear HttpTap and verify stop() flushes + releases atomically in 1 ReplaceItem per lease.
+    // Invariant 3: stop() performs exactly 1 atomic Flush+Release ReplaceItem per lease and Wave 1 matches exact order.
     tap.clear();
     processor1.stop().await?;
-    let stop_replaces: Vec<_> = requests_targeting_container(&tap, leases.name())
-        .into_iter()
-        .filter(|r| r.is("ReplaceItem"))
-        .collect();
     let expected_leases = monitored.feed_range_count().await?;
-    assert_eq!(
-        stop_replaces.len(),
+    assert_lease_replaces!(
+        tap,
+        leases,
         expected_leases,
         "AVAD Deferred stop() must execute exactly 1 atomic Flush+Release ReplaceItem per lease"
     );
@@ -3031,7 +3099,7 @@ pub async fn all_versions_and_deletes_deferred_flushes_atomically_on_stop_withou
         "Deferred AVAD Wave 1 must deliver every create, intermediate replace, and delete with zero pre-start items"
     );
 
-    // Wave 2 while stopped: replace + delete avad-d1, create + replace avad-d2.
+    // Invariant 4: Restarting delivers only post-stop Wave 2 events in order with zero Wave 1 replay.
     replace_test_item(
         monitored.client(),
         "pk-1",
