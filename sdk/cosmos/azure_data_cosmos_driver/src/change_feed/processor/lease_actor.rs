@@ -1513,6 +1513,10 @@ mod tests {
             let mut guard = self.replace_script.lock().unwrap();
             guard.extend(behaviors);
         }
+
+        fn replace_count(&self) -> usize {
+            self.replace_count.load(Ordering::SeqCst)
+        }
     }
 
     #[async_trait]
@@ -1675,18 +1679,77 @@ mod tests {
         }
     }
 
+    enum BatchKind {
+        NonEmpty,
+        Idle,
+    }
+
+    struct TestLeaseActor {
+        commands: mpsc::UnboundedSender<LeaseCommand>,
+        exits: mpsc::UnboundedReceiver<LeaseExit>,
+        // Keep the processor's cancellation source alive until the actor has stopped.
+        _processor_stop: CancellationSource,
+        task: tokio::task::JoinHandle<LeaseExit>,
+    }
+
+    impl TestLeaseActor {
+        async fn acknowledge_batch(
+            &self,
+            next_continuation: &str,
+            kind: BatchKind,
+            callback_completed_utc: OffsetDateTime,
+        ) -> AckOutcome {
+            let (reply, outcome) = oneshot::channel();
+            self.commands
+                .unbounded_send(LeaseCommand::Ack {
+                    next_continuation: Some(next_continuation.to_owned()),
+                    is_non_empty: matches!(kind, BatchKind::NonEmpty),
+                    callback_completed_utc,
+                    reply,
+                })
+                .expect("lease actor stopped before batch acknowledgment");
+            outcome.await.expect("missing batch acknowledgment")
+        }
+
+        async fn recover_topology(&self) -> TopologyOutcome {
+            let (reply, outcome) = oneshot::channel();
+            self.commands
+                .unbounded_send(LeaseCommand::RecoverTopology { reply })
+                .expect("lease actor stopped before topology recovery");
+            outcome.await.expect("missing topology recovery outcome")
+        }
+
+        async fn stop(&self) -> crate::error::Result<()> {
+            let (reply, result) = oneshot::channel();
+            self.commands
+                .unbounded_send(LeaseCommand::Stop { reply })
+                .expect("lease actor exited before stop");
+            result.await.expect("missing stop result")
+        }
+
+        fn try_exit(&mut self) -> Option<LeaseExit> {
+            match self.exits.try_recv() {
+                Ok(exit) => Some(exit),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Closed) => panic!("lease exit channel closed unexpectedly"),
+            }
+        }
+
+        async fn wait_for_exit(mut self) -> LeaseExit {
+            let notification = self.exits.next().await;
+            let exit = self.task.await.expect("lease actor task failed");
+            assert_eq!(notification.expect("missing lease exit notification"), exit);
+            exit
+        }
+    }
+
     fn spawn_test_actor(
         clock: &Clock,
         cfg: ChangeFeedProcessorConfig,
         store: Arc<ScriptedLeaseStore>,
         source: Arc<ScriptedSource>,
         doc: LeaseDocument,
-    ) -> (
-        mpsc::UnboundedSender<LeaseCommand>,
-        mpsc::UnboundedReceiver<LeaseExit>,
-        CancellationSource,
-        tokio::task::JoinHandle<LeaseExit>,
-    ) {
+    ) -> TestLeaseActor {
         let etag = store.insert_doc(&doc);
         let status = StatusRegistry::new(&cfg, clock.clone());
         status.register_lease(&doc.id, clock.now());
@@ -1708,10 +1771,14 @@ mod tests {
         };
         let lease_cancel = CancellationSource::new();
         let actor = LeaseActor::new(ctx, doc, etag, clock.now(), lease_cancel);
-        let (cmd_tx, cmd_rx) = mpsc::unbounded();
-        let (exit_tx, exit_rx) = mpsc::unbounded();
-        let handle = tokio::spawn(actor.run(cmd_rx, exit_tx));
-        (cmd_tx, exit_rx, stop, handle)
+        let (commands, command_stream) = mpsc::unbounded();
+        let (report_exit, exits) = mpsc::unbounded();
+        TestLeaseActor {
+            commands,
+            exits,
+            _processor_stop: stop,
+            task: tokio::spawn(actor.run(command_stream, report_exit)),
+        }
     }
 
     /// U-CLK-01: +2h and -2h UTC wall-clock jumps never affect heartbeat,
@@ -1737,46 +1804,39 @@ mod tests {
             Some(format_rfc3339_utc(clock.utc_now())),
         );
 
-        let (cmd_tx, mut exit_rx, _stop, handle) =
-            spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
+        let mut actor = spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
         tokio::task::yield_now().await;
 
-        // Jump UTC forward +2h and backward -2h with ZERO monotonic advance.
+        // Invariant 1: A forward UTC jump alone cannot trigger a heartbeat.
         clock.advance_utc(time::Duration::hours(2));
         tokio::task::yield_now().await;
-        assert_eq!(store.replace_count.load(Ordering::SeqCst), 0);
+        assert_eq!(store.replace_count(), 0);
 
-        // Deferred Ack must NOT flush just because UTC jumped +2h!
-        let (reply_tx, reply_rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::Ack {
-                next_continuation: Some("\"t1\"".to_owned()),
-                is_non_empty: true,
-                callback_completed_utc: clock.utc_now(),
-                reply: reply_tx,
-            })
-            .unwrap();
+        // Invariant 2: Deferred accepts t1 without flushing early.
+        let outcome = actor
+            .acknowledge_batch("\"t1\"", BatchKind::NonEmpty, clock.utc_now())
+            .await;
         assert_eq!(
-            reply_rx.await.unwrap(),
+            outcome,
             AckOutcome::Accepted {
                 cursor: Some("\"t1\"".to_owned())
             }
         );
-        assert_eq!(store.replace_count.load(Ordering::SeqCst), 0);
+        assert_eq!(store.replace_count(), 0);
 
+        // Invariant 3: A backward UTC jump cannot cause lease loss.
         clock.advance_utc(time::Duration::hours(-4));
         tokio::task::yield_now().await;
-        assert_eq!(store.replace_count.load(Ordering::SeqCst), 0);
-        assert!(exit_rx.try_recv().is_err());
+        assert_eq!(store.replace_count(), 0);
+        assert!(actor.try_exit().is_none());
 
-        // Stop flushes dirty Deferred + releases atomically in 1 replace.
-        let (stop_tx, stop_rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::Stop { reply: stop_tx })
-            .unwrap();
-        stop_rx.await.unwrap().expect("clean stop");
-        assert_eq!(handle.await.unwrap().reason, LeaseExitReason::Released);
-        assert_eq!(store.replace_count.load(Ordering::SeqCst), 1);
+        // Invariant 4: Stop persists t1 and clears the owner in one write.
+        actor.stop().await.expect("clean stop");
+        assert_eq!(
+            actor.wait_for_exit().await.reason,
+            LeaseExitReason::Released
+        );
+        assert_eq!(store.replace_count(), 1);
         let final_doc = store.read_doc("-FF").unwrap();
         assert_eq!(final_doc.owner, None);
         assert_eq!(final_doc.continuation_token.as_deref(), Some("\"t1\""));
@@ -1819,19 +1879,18 @@ mod tests {
             None,
         );
 
-        let (_cmd_tx, mut exit_rx, _stop, handle) =
-            spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
+        let mut actor = spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
         tokio::task::yield_now().await;
 
         // t=10s: heartbeat starts (pre-RPC anchor = t=10s).
         clock.advance(Duration::from_secs(10));
         tokio::task::yield_now().await;
-        assert_eq!(store.replace_count.load(Ordering::SeqCst), 1);
+        assert_eq!(store.replace_count(), 1);
 
         // t=30s: delayed heartbeat finishes Applied; authority_deadline MUST be t=100s.
         clock.advance(Duration::from_secs(20));
         tokio::task::yield_now().await;
-        assert!(exit_rx.try_recv().is_err());
+        assert!(actor.try_exit().is_none());
 
         // Advance in 10s steps up to t=99s -> still alive (t=100s not yet reached).
         for _ in 0..6 {
@@ -1840,13 +1899,15 @@ mod tests {
         }
         clock.advance(Duration::from_secs(9));
         tokio::task::yield_now().await;
-        assert!(exit_rx.try_recv().is_err(), "still valid at t=99s");
+        assert!(actor.try_exit().is_none(), "still valid at t=99s");
 
         // Advance 1s to exact t=100s (10s + 90s) -> actor MUST exit Lost immediately!
         clock.advance(Duration::from_secs(1));
-        let exit = exit_rx.next().await.expect("expired at t=100s");
-        assert_eq!(exit.reason, LeaseExitReason::Lost);
-        handle.await.unwrap();
+        assert_eq!(
+            actor.wait_for_exit().await.reason,
+            LeaseExitReason::Lost,
+            "expired at t=100s"
+        );
     }
 
     /// U-CLK-05: Applied checkpoint at t=9s piggybacks heartbeat and resets
@@ -1876,45 +1937,34 @@ mod tests {
             None,
         );
 
-        let (cmd_tx, _exit_rx, _stop, handle) =
-            spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
+        let actor = spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
         tokio::task::yield_now().await;
 
         // Advance to t=9s and commit an Eager Ack.
         clock.advance(Duration::from_secs(9));
-        let (tx, rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::Ack {
-                next_continuation: Some("\"t1\"".to_owned()),
-                is_non_empty: true,
-                callback_completed_utc: clock.utc_now(),
-                reply: tx,
-            })
-            .unwrap();
+        let outcome = actor
+            .acknowledge_batch("\"t1\"", BatchKind::NonEmpty, clock.utc_now())
+            .await;
         assert_eq!(
-            rx.await.unwrap(),
+            outcome,
             AckOutcome::Accepted {
                 cursor: Some("\"t1\"".to_owned())
             }
         );
-        assert_eq!(store.replace_count.load(Ordering::SeqCst), 1);
+        assert_eq!(store.replace_count(), 1);
 
         // Advance to t=18s (past original t=10s deadline): NO heartbeat should fire!
         clock.advance(Duration::from_secs(9));
         tokio::task::yield_now().await;
-        assert_eq!(store.replace_count.load(Ordering::SeqCst), 1);
+        assert_eq!(store.replace_count(), 1);
 
         // Advance 1s to t=19s -> piggybacked renewal timer now fires!
         clock.advance(Duration::from_secs(1));
         tokio::task::yield_now().await;
-        assert_eq!(store.replace_count.load(Ordering::SeqCst), 2);
+        assert_eq!(store.replace_count(), 2);
 
-        let (stop_tx, stop_rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::Stop { reply: stop_tx })
-            .unwrap();
-        stop_rx.await.unwrap().unwrap();
-        handle.await.unwrap();
+        actor.stop().await.unwrap();
+        actor.wait_for_exit().await;
     }
 
     /// U-CLK-06: Heartbeat NotApplied while < expiry preserves doc/token and
@@ -1944,8 +1994,7 @@ mod tests {
             None,
         );
 
-        let (cmd_tx, mut exit_rx, _stop, handle) =
-            spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
+        let mut actor = spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
         tokio::task::yield_now().await;
 
         // t=10s: heartbeat hits NotApplied -> must NOT hot-spin at t=10..19s!
@@ -1953,25 +2002,21 @@ mod tests {
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(store.replace_count.load(Ordering::SeqCst), 1);
-        assert!(exit_rx.try_recv().is_err());
+        assert_eq!(store.replace_count(), 1);
+        assert!(actor.try_exit().is_none());
 
         // t=19s: still no retry.
         clock.advance(Duration::from_secs(9));
         tokio::task::yield_now().await;
-        assert_eq!(store.replace_count.load(Ordering::SeqCst), 1);
+        assert_eq!(store.replace_count(), 1);
 
         // t=20s: scheduled next heartbeat fires and succeeds!
         clock.advance(Duration::from_secs(1));
         tokio::task::yield_now().await;
-        assert_eq!(store.replace_count.load(Ordering::SeqCst), 2);
+        assert_eq!(store.replace_count(), 2);
 
-        let (stop_tx, stop_rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::Stop { reply: stop_tx })
-            .unwrap();
-        stop_rx.await.unwrap().unwrap();
-        handle.await.unwrap();
+        actor.stop().await.unwrap();
+        actor.wait_for_exit().await;
     }
 
     /// 3-step split creates children from persisted continuation only (never
@@ -2008,33 +2053,22 @@ mod tests {
             Some(format_rfc3339_utc(clock.utc_now())),
         );
 
-        let (cmd_tx, mut exit_rx, _stop, handle) =
-            spawn_test_actor(&clock, cfg, Arc::clone(&store), source, parent_doc);
+        let actor = spawn_test_actor(&clock, cfg, Arc::clone(&store), source, parent_doc);
         tokio::task::yield_now().await;
 
         // Buffer an unsaved Deferred Ack `"parent-lsn-20"` before split hits.
-        let (ack_tx, ack_rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::Ack {
-                next_continuation: Some("\"parent-lsn-20\"".to_owned()),
-                is_non_empty: true,
-                callback_completed_utc: clock.utc_now(),
-                reply: ack_tx,
-            })
-            .unwrap();
-        ack_rx.await.unwrap();
+        actor
+            .acknowledge_batch("\"parent-lsn-20\"", BatchKind::NonEmpty, clock.utc_now())
+            .await;
 
-        // Trigger split recovery.
-        let (split_tx, split_rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::RecoverTopology { reply: split_tx })
-            .unwrap();
-        assert_eq!(split_rx.await.unwrap(), TopologyOutcome::SplitDeleted);
         assert_eq!(
-            exit_rx.next().await.unwrap().reason,
+            actor.recover_topology().await,
+            TopologyOutcome::SplitDeleted
+        );
+        assert_eq!(
+            actor.wait_for_exit().await.reason,
             LeaseExitReason::SplitDeleted
         );
-        handle.await.unwrap();
 
         // Parent deleted, child 1 NOT rewound, child 2 inherits persisted parent `"parent-lsn-10"`.
         assert!(store.read_doc("-FF").is_none());
@@ -2074,23 +2108,14 @@ mod tests {
             None,
         );
 
-        let (cmd_tx, _exit_rx, _stop, handle) =
-            spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
+        let actor = spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
         tokio::task::yield_now().await;
 
-        let (tx, rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::RecoverTopology { reply: tx })
-            .unwrap();
-        assert_eq!(rx.await.unwrap(), TopologyOutcome::Merged);
+        assert_eq!(actor.recover_topology().await, TopologyOutcome::Merged);
         assert_eq!(store.delete_count.load(Ordering::SeqCst), 0);
 
-        let (stop_tx, stop_rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::Stop { reply: stop_tx })
-            .unwrap();
-        stop_rx.await.unwrap().unwrap();
-        handle.await.unwrap();
+        actor.stop().await.unwrap();
+        actor.wait_for_exit().await;
     }
 
     /// Shutdown 412/404 distinction: fails on dirty Deferred flush, succeeds on clean release.
@@ -2117,30 +2142,22 @@ mod tests {
             Some(format_rfc3339_utc(clock.utc_now())),
         );
 
-        let (cmd_tx, _exit_rx, _stop, handle) =
+        let dirty_actor =
             spawn_test_actor(&clock, cfg.clone(), Arc::clone(&store), source, doc.clone());
         tokio::task::yield_now().await;
 
-        let (ack_tx, ack_rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::Ack {
-                next_continuation: Some("\"t1\"".to_owned()),
-                is_non_empty: true,
-                callback_completed_utc: clock.utc_now(),
-                reply: ack_tx,
-            })
-            .unwrap();
-        ack_rx.await.unwrap();
+        dirty_actor
+            .acknowledge_batch("\"t1\"", BatchKind::NonEmpty, clock.utc_now())
+            .await;
 
-        let (stop_tx, stop_rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::Stop { reply: stop_tx })
-            .unwrap();
         assert!(
-            stop_rx.await.unwrap().is_err(),
+            dirty_actor.stop().await.is_err(),
             "dirty Deferred 412 must fail stop"
         );
-        assert_eq!(handle.await.unwrap().reason, LeaseExitReason::Lost);
+        assert_eq!(
+            dirty_actor.wait_for_exit().await.reason,
+            LeaseExitReason::Lost
+        );
 
         // 2) Clean lease + 412 -> stop returns Ok(()) because ownership is already gone.
         let store2 = Arc::new(ScriptedLeaseStore::new(clock.clone()));
@@ -2148,19 +2165,17 @@ mod tests {
         let source2 = Arc::new(ScriptedSource {
             overlapping: Mutex::new(vec![range("", "FF")]),
         });
-        let (cmd_tx2, _exit_rx2, _stop2, handle2) =
-            spawn_test_actor(&clock, cfg, store2, source2, doc);
+        let clean_actor = spawn_test_actor(&clock, cfg, store2, source2, doc);
         tokio::task::yield_now().await;
 
-        let (stop_tx2, stop_rx2) = oneshot::channel();
-        cmd_tx2
-            .unbounded_send(LeaseCommand::Stop { reply: stop_tx2 })
-            .unwrap();
-        stop_rx2
+        clean_actor
+            .stop()
             .await
-            .unwrap()
             .expect("clean release 412 returns Ok(())");
-        assert_eq!(handle2.await.unwrap().reason, LeaseExitReason::Lost);
+        assert_eq!(
+            clean_actor.wait_for_exit().await.reason,
+            LeaseExitReason::Lost
+        );
     }
 
     /// Deferred checkpoint NotApplied keeps lease active and retries on stop().
@@ -2186,33 +2201,25 @@ mod tests {
             None,
         );
 
-        let (cmd_tx, mut exit_rx, _stop, handle) =
-            spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
+        let mut actor = spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
         tokio::task::yield_now().await;
 
-        let (tx, rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::Ack {
-                next_continuation: Some("\"t1\"".to_owned()),
-                is_non_empty: true,
-                callback_completed_utc: clock.utc_now(),
-                reply: tx,
-            })
-            .unwrap();
+        let outcome = actor
+            .acknowledge_batch("\"t1\"", BatchKind::NonEmpty, clock.utc_now())
+            .await;
         assert_eq!(
-            rx.await.unwrap(),
+            outcome,
             AckOutcome::Accepted {
                 cursor: Some("\"t1\"".to_owned())
             }
         );
-        assert!(exit_rx.try_recv().is_err(), "lease stays active");
+        assert!(actor.try_exit().is_none(), "lease stays active");
 
-        let (stop_tx, stop_rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::Stop { reply: stop_tx })
-            .unwrap();
-        stop_rx.await.unwrap().expect("stop flushes dirty deferred");
-        assert_eq!(handle.await.unwrap().reason, LeaseExitReason::Released);
+        actor.stop().await.expect("stop flushes dirty deferred");
+        assert_eq!(
+            actor.wait_for_exit().await.reason,
+            LeaseExitReason::Released
+        );
         assert_eq!(
             store.read_doc("-FF").unwrap().continuation_token.as_deref(),
             Some("\"t1\"")
@@ -2242,15 +2249,16 @@ mod tests {
             None,
         );
 
-        let (_cmd_tx, mut exit_rx, _stop, handle) =
-            spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
+        let actor = spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
         tokio::task::yield_now().await;
 
         clock.advance(Duration::from_secs(10));
-        let exit = exit_rx.next().await.expect("unknown heartbeat exits Lost");
-        assert_eq!(exit.reason, LeaseExitReason::Lost);
-        handle.await.unwrap();
-        assert_eq!(store.replace_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            actor.wait_for_exit().await.reason,
+            LeaseExitReason::Lost,
+            "unknown heartbeat exits Lost"
+        );
+        assert_eq!(store.replace_count(), 1);
     }
 
     /// Stage-boundary hygiene: slow split executes a due heartbeat renewal
@@ -2279,25 +2287,22 @@ mod tests {
             None,
         );
 
-        let (cmd_tx, mut exit_rx, _stop, handle) =
-            spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
+        let actor = spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
         tokio::task::yield_now().await;
 
         // Advance right up to 10s so next_renewal is due when RecoverTopology hits Stage 2 boundary.
         clock.advance(Duration::from_secs(10));
-        let (split_tx, split_rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::RecoverTopology { reply: split_tx })
-            .unwrap();
-        assert_eq!(split_rx.await.unwrap(), TopologyOutcome::SplitDeleted);
         assert_eq!(
-            exit_rx.next().await.unwrap().reason,
+            actor.recover_topology().await,
+            TopologyOutcome::SplitDeleted
+        );
+        assert_eq!(
+            actor.wait_for_exit().await.reason,
             LeaseExitReason::SplitDeleted
         );
-        handle.await.unwrap();
 
         // At least 1 heartbeat replace ran before Stage 3 delete, and parent is deleted.
-        assert!(store.replace_count.load(Ordering::SeqCst) >= 1);
+        assert!(store.replace_count() >= 1);
         assert!(store.read_doc("-FF").is_none());
         assert!(store.read_doc("-80").is_some());
         assert!(store.read_doc("80-FF").is_some());
@@ -2332,8 +2337,7 @@ mod tests {
             Some(format_rfc3339_utc(clock.utc_now())),
         );
 
-        let (cmd_tx, _exit_rx, _stop, handle) =
-            spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
+        let actor = spawn_test_actor(&clock, cfg, Arc::clone(&store), source, doc);
         tokio::task::yield_now().await;
 
         // Accept a non-empty batch inside the 30s Deferred window (stays dirty in RAM).
@@ -2342,32 +2346,19 @@ mod tests {
         let batch_completed_utc = clock.utc_now();
         let expected_processed_at = format_rfc3339_utc(batch_completed_utc);
 
-        let (ack_tx, ack_rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::Ack {
-                next_continuation: Some("\"t1\"".to_owned()),
-                is_non_empty: true,
-                callback_completed_utc: batch_completed_utc,
-                reply: ack_tx,
-            })
-            .unwrap();
-        ack_rx.await.unwrap();
-        assert_eq!(store.replace_count.load(Ordering::SeqCst), 0);
+        actor
+            .acknowledge_batch("\"t1\"", BatchKind::NonEmpty, batch_completed_utc)
+            .await;
+        assert_eq!(store.replace_count(), 0);
 
         // Advance past 30s max_interval AND advance UTC further, then send an idle unchanged 304 Ack.
         clock.advance(Duration::from_secs(30));
         clock.advance_utc(time::Duration::seconds(30));
-        let (idle_tx, idle_rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::Ack {
-                next_continuation: Some("\"t1\"".to_owned()),
-                is_non_empty: false,
-                callback_completed_utc: clock.utc_now(),
-                reply: idle_tx,
-            })
-            .unwrap();
+        let idle_outcome = actor
+            .acknowledge_batch("\"t1\"", BatchKind::Idle, clock.utc_now())
+            .await;
         assert_eq!(
-            idle_rx.await.unwrap(),
+            idle_outcome,
             AckOutcome::Accepted {
                 cursor: Some("\"t1\"".to_owned())
             }
@@ -2375,7 +2366,7 @@ mod tests {
 
         // Dirty Deferred progress flushed to storage while preserving the original
         // batch's `processed_at` (NOT overwritten with the later idle 304 timestamp!).
-        assert_eq!(store.replace_count.load(Ordering::SeqCst), 1);
+        assert_eq!(store.replace_count(), 1);
         let persisted = store.read_doc("-FF").unwrap();
         assert_eq!(persisted.continuation_token.as_deref(), Some("\"t1\""));
         assert_eq!(
@@ -2383,11 +2374,7 @@ mod tests {
             Some(expected_processed_at.as_str())
         );
 
-        let (stop_tx, stop_rx) = oneshot::channel();
-        cmd_tx
-            .unbounded_send(LeaseCommand::Stop { reply: stop_tx })
-            .unwrap();
-        stop_rx.await.unwrap().unwrap();
-        handle.await.unwrap();
+        actor.stop().await.unwrap();
+        actor.wait_for_exit().await;
     }
 }
