@@ -349,6 +349,12 @@ pub struct CosmosCompletion {
 /// pointer.
 pub struct CosmosCompletionBacking {
     feed_ranges: Option<Box<crate::feed_range::OwnedFeedRangeList>>,
+    #[cfg(feature = "unstable_change_feed_processor")]
+    cfp_batch: Option<Box<crate::cfp::OwnedCfpBatch>>,
+    #[cfg(feature = "unstable_change_feed_processor")]
+    cfp_batch_ack: Option<azure_data_cosmos_driver::change_feed::processor::BatchAckHandle>,
+    #[cfg(feature = "unstable_change_feed_processor")]
+    cfp_lease_op: Option<Box<crate::cfp::OwnedCfpLeaseOp>>,
     response: Option<CosmosResponse>,
     headers: OwnedResponseHeaders,
     message: Option<CString>,
@@ -363,6 +369,12 @@ pub struct CosmosCompletionBacking {
 /// by [`PendingCompletion::into_ffi`].
 pub(crate) struct PendingCompletion {
     feed_ranges: Option<Box<crate::feed_range::OwnedFeedRangeList>>,
+    #[cfg(feature = "unstable_change_feed_processor")]
+    cfp_batch: Option<Box<crate::cfp::OwnedCfpBatch>>,
+    #[cfg(feature = "unstable_change_feed_processor")]
+    cfp_batch_ack: Option<azure_data_cosmos_driver::change_feed::processor::BatchAckHandle>,
+    #[cfg(feature = "unstable_change_feed_processor")]
+    cfp_lease_op: Option<Box<crate::cfp::OwnedCfpLeaseOp>>,
     outcome: CosmosCompletionOutcome,
     status: CosmosStatusCode,
     user_data: isize,
@@ -416,6 +428,12 @@ impl PendingCompletion {
         let patch_tracking_id = op_inner.patch_tracking_id();
         Self {
             feed_ranges: None,
+            #[cfg(feature = "unstable_change_feed_processor")]
+            cfp_batch: None,
+            #[cfg(feature = "unstable_change_feed_processor")]
+            cfp_batch_ack: None,
+            #[cfg(feature = "unstable_change_feed_processor")]
+            cfp_lease_op: None,
             outcome,
             status,
             user_data,
@@ -526,6 +544,42 @@ impl PendingCompletion {
         p
     }
 
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) fn ok_cfp_batch(
+        user_data: isize,
+        op_inner: Arc<OperationInner>,
+        batch: azure_data_cosmos_driver::change_feed::processor::ReadyBatch,
+    ) -> Self {
+        let diagnostics = Arc::clone(&batch.diagnostics);
+        let (owned, ack) = crate::cfp::OwnedCfpBatch::from_ready_batch(batch);
+        let mut p = Self::base(
+            CosmosCompletionOutcome::CosmosCompletionOutcomeOk,
+            COSMOS_STATUS_SUCCESS,
+            user_data,
+            op_inner,
+        );
+        p.diagnostics = Some(diagnostics);
+        p.cfp_batch = Some(Box::new(owned));
+        p.cfp_batch_ack = Some(ack);
+        p
+    }
+
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) fn ok_cfp_lease_op(
+        user_data: isize,
+        op_inner: Arc<OperationInner>,
+        op: crate::cfp::OwnedCfpLeaseOp,
+    ) -> Self {
+        let mut p = Self::base(
+            CosmosCompletionOutcome::CosmosCompletionOutcomeOk,
+            COSMOS_STATUS_SUCCESS,
+            user_data,
+            op_inner,
+        );
+        p.cfp_lease_op = Some(Box::new(op));
+        p
+    }
+
     /// Error completion. When `include_details` is set the rich error fields
     /// (message, wire status, headers, backtrace) are flattened inline;
     /// otherwise only the packed `status` is populated.
@@ -607,6 +661,12 @@ impl PendingCompletion {
 
         let backing = Box::new(CosmosCompletionBacking {
             feed_ranges: self.feed_ranges,
+            #[cfg(feature = "unstable_change_feed_processor")]
+            cfp_batch: self.cfp_batch,
+            #[cfg(feature = "unstable_change_feed_processor")]
+            cfp_batch_ack: self.cfp_batch_ack,
+            #[cfg(feature = "unstable_change_feed_processor")]
+            cfp_lease_op: self.cfp_lease_op,
             response: self.response,
             headers: self.headers,
             message: self.message,
@@ -621,10 +681,21 @@ impl PendingCompletion {
         let next_continuation = cstr_ptr(&backing.next_continuation);
         let backtrace = cstr_ptr(&backing.backtrace);
         let (headers, headers_len) = backing.headers.as_ptr_len();
-        let (body, body_len) = backing
-            .response
-            .as_ref()
-            .map_or((std::ptr::null(), 0), body_view);
+        let (body, body_len) = if let Some(resp) = backing.response.as_ref() {
+            body_view(resp)
+        } else {
+            #[cfg(feature = "unstable_change_feed_processor")]
+            {
+                backing
+                    .cfp_batch
+                    .as_ref()
+                    .map_or((std::ptr::null(), 0), |b| b.payload_ptr_len())
+            }
+            #[cfg(not(feature = "unstable_change_feed_processor"))]
+            {
+                (std::ptr::null(), 0)
+            }
+        };
         let diagnostics = backing
             .diagnostics
             .as_ref()
@@ -668,6 +739,81 @@ pub extern "C" fn cosmos_completion_feed_ranges(
             .and_then(|completion| completion.backing.as_ref())
             .and_then(|backing| backing.feed_ranges.as_ref())
             .map_or(std::ptr::null(), |list| list.view())
+    }
+}
+
+/// Borrows the change feed batch payload from a `cosmos_cfp_next_batch` completion.
+///
+/// Returns NULL for NULL completions, non-CFP completions, or a clean EOF/stopped
+/// completion (`outcome == COSMOS_COMPLETION_OUTCOME_OK` with no batch).
+/// The returned struct and all pointers inside it remain valid until
+/// [`cosmos_completion_queue_free_completions()`] frees this completion.
+#[cfg(feature = "unstable_change_feed_processor")]
+#[no_mangle]
+pub extern "C" fn cosmos_completion_cfp_batch(
+    completion: *const CosmosCompletion,
+) -> *const crate::cfp::CosmosCfpBatch {
+    // SAFETY: non-NULL completion and backing are live library-owned allocations.
+    unsafe {
+        completion
+            .as_ref()
+            .and_then(|completion| completion.backing.as_ref())
+            .and_then(|backing| backing.cfp_batch.as_ref())
+            .map_or(std::ptr::null(), |batch| batch.view())
+    }
+}
+
+/// Detaches and returns the owned batch acknowledgment handle from a
+/// `cosmos_cfp_next_batch` completion, transferring ownership to the caller.
+///
+/// Returns NULL when `completion` is NULL, is an EOF/stopped completion, carries
+/// no batch ack handle, or the handle was already taken. Consume the returned
+/// handle with [`crate::cfp::cosmos_cfp_batch_ack`] or
+/// [`crate::cfp::cosmos_cfp_batch_abandon`]. If left un-detached, freeing the
+/// completion drops the handle without advancing the checkpoint.
+#[cfg(feature = "unstable_change_feed_processor")]
+#[no_mangle]
+pub extern "C" fn cosmos_completion_take_cfp_batch_ack(
+    completion: *mut CosmosCompletion,
+) -> *mut crate::cfp::CfpBatchAckHandle {
+    if completion.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: access `cfp_batch_ack` through a field raw pointer so an
+    // outstanding `*const CosmosCfpBatch` borrow on `backing.cfp_batch` is
+    // never invalidated by an exclusive borrow of `backing`.
+    unsafe {
+        let backing = (*completion).backing;
+        if backing.is_null() {
+            return std::ptr::null_mut();
+        }
+        let ack_slot = std::ptr::addr_of_mut!((*backing).cfp_batch_ack);
+        (*ack_slot).take().map_or(
+            std::ptr::null_mut(),
+            crate::cfp::CfpBatchAckHandle::into_raw,
+        )
+    }
+}
+
+/// Borrows a pending pluggable lease-store operation from a
+/// `cosmos_cfp_lease_store_next_op` completion.
+///
+/// Returns NULL for NULL completions, non-lease-op completions, or a clean
+/// store-closed EOF completion (`outcome == COSMOS_COMPLETION_OUTCOME_OK` with
+/// no pending op). The returned struct and all pointers inside it remain valid
+/// until [`cosmos_completion_queue_free_completions()`] frees this completion.
+#[cfg(feature = "unstable_change_feed_processor")]
+#[no_mangle]
+pub extern "C" fn cosmos_completion_cfp_lease_op(
+    completion: *const CosmosCompletion,
+) -> *const crate::cfp::CosmosCfpLeaseOp {
+    // SAFETY: non-NULL completion and backing are live library-owned allocations.
+    unsafe {
+        completion
+            .as_ref()
+            .and_then(|completion| completion.backing.as_ref())
+            .and_then(|backing| backing.cfp_lease_op.as_ref())
+            .map_or(std::ptr::null(), |op| op.view())
     }
 }
 
