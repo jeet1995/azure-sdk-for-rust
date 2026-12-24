@@ -23,7 +23,7 @@ use futures::{future, Future};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -3170,6 +3170,1802 @@ pub async fn all_versions_and_deletes_deferred_flushes_atomically_on_stop_withou
         group_avad_events(&wave2_events.lock().unwrap()),
         expected_wave2,
         "Deferred AVAD restart must deliver only post-stop events with zero replay"
+    );
+    Ok(())
+}
+
+// =============================================================================
+// Multi-Worker Scaling, Parallel Callbacks, and Concurrent Workloads (0036/0037)
+// =============================================================================
+
+async fn write_items_distinct_pks(
+    container: &ContainerClient,
+    prefix: &str,
+    count: usize,
+    value: i64,
+) -> SpecResult<ItemMap> {
+    let mut ingested = ItemMap::new();
+    for i in 0..count {
+        let id = format!("{prefix}-{i}");
+        let pk = format!("{prefix}-pk-{i}");
+        let item = Item::new(&id, &pk, value);
+        create_test_item(container, &pk, &id, &item).await?;
+        ingested.insert(id, item);
+    }
+    Ok(ingested)
+}
+
+fn is_balanced_within_one(counts: &[usize], total: usize) -> bool {
+    if counts.is_empty() {
+        return false;
+    }
+    let sum: usize = counts.iter().sum();
+    let min = counts.iter().copied().min().unwrap_or(0);
+    let max = counts.iter().copied().max().unwrap_or(0);
+    sum == total && (max - min) <= 1
+}
+
+/// Verifies multi-worker `LatestVersion` scale-out (`1 -> 3`) and graceful scale-in (`3 -> 2`) rebalance leases and deliver every final version (`E-MW-01`).
+///
+/// 1. Worker 1 starts alone on a `>= 4`-partition container, owns all leases, and delivers Wave 1 creates and updates at their exact final versions.
+/// 2. Scaling out `1 -> 3` rebalances lease ownership within `±1` across all 3 workers and delivers Wave 2 creates and updates at their exact final versions.
+/// 3. Gracefully scaling in `3 -> 2` releases Worker 3's leases immediately, rebalances all leases within `±1` across Workers 1 and 2, and delivers Wave 3 creates.
+/// 4. Stopping the remaining workers releases every lease with exact 1:1 acquired/released callback balance and final `latest_by_id()` equality.
+#[spec_test]
+pub async fn multi_worker_latest_version_rebalances_and_delivers_all_changes_across_scale_out_and_scale_in(
+    #[profile(multi_partition)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+) -> SpecResult {
+    let ranges = monitored.feed_range_count().await?;
+    assert!(
+        ranges >= 4,
+        "multi_partition profile must provision >= 4 partitions, got {ranges}"
+    );
+
+    let received = ReceivedItems::new();
+    let page_limit = MaxItemCountHint::Limit(NonZeroU32::new(4).unwrap());
+    let make_worker = |name: &str, tracker: &OwnedLeaseTracker| {
+        ChangeFeedProcessorBuilder::new(
+            monitored.client().clone(),
+            LeaseStoreOptions::cosmos_db(leases.client().clone()),
+            "cfp-mw01-wl",
+            name,
+            ChangeFeedMode::LatestVersion,
+            received.handler(),
+        )
+        .with_start_from(ChangeFeedStartFrom::Beginning)
+        .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+        .with_max_item_count(page_limit)
+        .with_feed_poll_delay(Duration::from_millis(50))
+        .with_lease_renew_interval(Duration::from_secs(1))
+        .with_lease_expiration_interval(Duration::from_secs(6))
+        .with_lease_acquire_interval(Duration::from_secs(1))
+        .with_lease_acquired_handler(tracker.on_acquired())
+        .with_lease_released_handler(tracker.on_released())
+        .build()
+    };
+
+    let t1 = OwnedLeaseTracker::default();
+    let t2 = OwnedLeaseTracker::default();
+    let t3 = OwnedLeaseTracker::default();
+    let w1 = make_worker("worker-mw01-1", &t1)?;
+    let w2 = make_worker("worker-mw01-2", &t2)?;
+    let w3 = make_worker("worker-mw01-3", &t3)?;
+
+    // Invariant 1: Worker 1 owns all leases alone and delivers Wave 1 creates and updates at exact final versions.
+    w1.start().await?;
+    assert!(
+        wait_for(Duration::from_secs(20), || t1.owned_count() == ranges).await,
+        "w1 must own all {ranges} leases initially, got {}",
+        t1.owned_count()
+    );
+
+    let mut expected = ItemMap::new();
+    for i in 0..16 {
+        let id = format!("mw01-w1-{i}");
+        let pk = format!("mw01-pk-{i}");
+        let item = Item::new(&id, &pk, 1);
+        create_test_item(monitored.client(), &pk, &id, &item).await?;
+        expected.insert(id, item);
+    }
+    for i in (0..16).step_by(2) {
+        let id = format!("mw01-w1-{i}");
+        let pk = format!("mw01-pk-{i}");
+        let item = Item::new(&id, &pk, 2);
+        replace_test_item(monitored.client(), &pk, &id, &item).await?;
+        expected.insert(id, item);
+    }
+    assert!(
+        received
+            .wait_for_latest(Duration::from_secs(30), &expected)
+            .await,
+        "Wave 1 must deliver all 16 final versions, got {:?}",
+        received.latest_by_id()
+    );
+    assert_eq!(
+        received.latest_by_id(),
+        expected,
+        "every Wave 1 item (id, pk, value) must match its final ingested version"
+    );
+
+    // Invariant 2: Scaling out 1 -> 3 rebalances within +/-1 across all 3 workers and delivers Wave 2 final versions.
+    w2.start().await?;
+    w3.start().await?;
+    assert!(
+        wait_for(Duration::from_secs(45), || {
+            let c = [t1.owned_count(), t2.owned_count(), t3.owned_count()];
+            is_balanced_within_one(&c, ranges) && c.iter().all(|&n| n >= 1)
+        })
+        .await,
+        "3 workers must rebalance within +/-1 across {ranges} leases, got [{}, {}, {}]",
+        t1.owned_count(),
+        t2.owned_count(),
+        t3.owned_count()
+    );
+
+    for i in 0..12 {
+        let id = format!("mw01-w2-{i}");
+        let pk = format!("mw01-w2-pk-{i}");
+        let item = Item::new(&id, &pk, 10);
+        create_test_item(monitored.client(), &pk, &id, &item).await?;
+        expected.insert(id, item);
+    }
+    for i in [1usize, 3, 5, 7] {
+        let id = format!("mw01-w1-{i}");
+        let pk = format!("mw01-pk-{i}");
+        let item = Item::new(&id, &pk, 3);
+        replace_test_item(monitored.client(), &pk, &id, &item).await?;
+        expected.insert(id, item);
+    }
+    assert!(
+        received
+            .wait_for_latest(Duration::from_secs(30), &expected)
+            .await,
+        "Wave 2 must deliver all final versions across 3 workers"
+    );
+    assert_eq!(
+        received.latest_by_id(),
+        expected,
+        "every Wave 2 item (id, pk, value) must match its final ingested version"
+    );
+
+    // Invariant 3: Graceful scale-in 3 -> 2 releases w3 immediately, rebalances w1 & w2 within +/-1, and delivers Wave 3.
+    w3.stop().await?;
+    assert_eq!(t3.owned_count(), 0);
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            let c = [t1.owned_count(), t2.owned_count()];
+            is_balanced_within_one(&c, ranges)
+        })
+        .await,
+        "w1 & w2 must absorb w3's released leases within +/-1, got [{}, {}]",
+        t1.owned_count(),
+        t2.owned_count()
+    );
+
+    for i in 0..8 {
+        let id = format!("mw01-w3-{i}");
+        let pk = format!("mw01-w3-pk-{i}");
+        let item = Item::new(&id, &pk, 20);
+        create_test_item(monitored.client(), &pk, &id, &item).await?;
+        expected.insert(id, item);
+    }
+    assert!(
+        received
+            .wait_for_latest(Duration::from_secs(30), &expected)
+            .await,
+        "Wave 3 must deliver all final versions with zero missing changes"
+    );
+    assert_eq!(
+        received.latest_by_id(),
+        expected,
+        "every Wave 3 item (id, pk, value) must match its final ingested version"
+    );
+
+    // Invariant 4: Stopping remaining workers releases all leases with exact 1:1 acquired/released balance.
+    w1.stop().await?;
+    w2.stop().await?;
+    assert_eq!(t1.owned_count(), 0);
+    assert_eq!(t2.owned_count(), 0);
+    assert_eq!(t1.acquired_events(), t1.released_events());
+    assert_eq!(t2.acquired_events(), t2.released_events());
+    assert_eq!(t3.acquired_events(), t3.released_events());
+    assert_eq!(received.latest_by_id(), expected);
+    Ok(())
+}
+
+/// Verifies multi-worker `AllVersionsAndDeletes` delivers every `Create`, `Replace`, and `Delete` across scale-out and graceful scale-in (`E-MW-02`).
+///
+/// 1. Worker 1 establishes the `Now` baseline (`A-IM: Full-Fidelity Feed`) across all `>= 4` partitions and delivers all 12 Wave 1 events in per-document order.
+/// 2. Scaling out `1 -> 3` rebalances leases within `±1` across all 3 workers and delivers all 12 Wave 2 Create/Replace/Delete events.
+/// 3. Gracefully scaling in `3 -> 2` rebalances leases within `±1` across Workers 1 and 2 and delivers all Wave 3 Create/Replace events.
+#[spec_test]
+#[requires(FullFidelityChangeFeed)]
+pub async fn multi_worker_all_versions_and_deletes_delivers_every_event_across_rebalance(
+    #[profile(multi_partition)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+    tap: HttpTap,
+) -> SpecResult {
+    let ranges = monitored.feed_range_count().await?;
+    assert!(ranges >= 4);
+
+    let monitor = ChangeFeedProcessorMonitor::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw02-wl",
+        ChangeFeedMode::AllVersionsAndDeletes,
+    )?;
+
+    let events = Arc::new(Mutex::new(Vec::<AvadEvent>::new()));
+    let make_worker = |name: &str, tracker: &OwnedLeaseTracker| {
+        ChangeFeedProcessorBuilder::new(
+            monitored.client().clone(),
+            LeaseStoreOptions::cosmos_db(leases.client().clone()),
+            "cfp-mw02-wl",
+            name,
+            ChangeFeedMode::AllVersionsAndDeletes,
+            collect_avad_events(Arc::clone(&events)),
+        )
+        .with_start_from(ChangeFeedStartFrom::Now)
+        .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+        .with_max_item_count(MaxItemCountHint::Limit(NonZeroU32::new(4).unwrap()))
+        .with_feed_poll_delay(Duration::from_millis(50))
+        .with_lease_renew_interval(Duration::from_secs(1))
+        .with_lease_expiration_interval(Duration::from_secs(6))
+        .with_lease_acquire_interval(Duration::from_secs(1))
+        .with_lease_acquired_handler(tracker.on_acquired())
+        .with_lease_released_handler(tracker.on_released())
+        .build()
+    };
+
+    let t1 = OwnedLeaseTracker::default();
+    let t2 = OwnedLeaseTracker::default();
+    let t3 = OwnedLeaseTracker::default();
+    let w1 = make_worker("worker-mw02-1", &t1)?;
+    let w2 = make_worker("worker-mw02-2", &t2)?;
+    let w3 = make_worker("worker-mw02-3", &t3)?;
+
+    // Invariant 1: Worker 1 establishes the AVAD Now baseline and delivers all 12 Wave 1 events in order.
+    tap.clear();
+    w1.start().await?;
+    assert!(
+        wait_for_avad_baseline(&tap, &monitor).await?,
+        "AVAD multi-worker baseline must emit A-IM: Full-Fidelity Feed and checkpoint all {ranges} leases"
+    );
+
+    let mut expected = AvadGroupedEvents::new();
+    let write_lifecycle = |prefix: &str, count: usize| {
+        let mut ops = Vec::new();
+        for i in 0..count {
+            let id = format!("{prefix}-{i}");
+            let pk = format!("{prefix}-pk-{i}");
+            ops.push((id, pk));
+        }
+        ops
+    };
+
+    for (id, pk) in write_lifecycle("mw02-w1", 4) {
+        create_test_item(monitored.client(), &pk, &id, &AvadItem::new(&id, &pk, 1)).await?;
+        replace_test_item(monitored.client(), &pk, &id, &AvadItem::new(&id, &pk, 2)).await?;
+        delete_test_item(monitored.client(), &pk, &id).await?;
+        expected.insert(
+            id,
+            vec![
+                (ChangeFeedOperationType::Create, pk.clone(), Some(1)),
+                (ChangeFeedOperationType::Replace, pk.clone(), Some(2)),
+                (ChangeFeedOperationType::Delete, pk, None),
+            ],
+        );
+    }
+
+    let check_all_present = |expected: &AvadGroupedEvents, actual: &[AvadEvent]| -> bool {
+        let grouped = group_avad_events(actual);
+        expected.iter().all(|(id, exp_seq)| {
+            grouped.get(id).is_some_and(|got| {
+                // Allow at-least-once replay of an item across steals while verifying
+                // every expected event occurs in monotonic subsequence order.
+                let mut idx = 0usize;
+                for ev in got {
+                    if idx < exp_seq.len() && ev == &exp_seq[idx] {
+                        idx += 1;
+                    }
+                }
+                idx == exp_seq.len()
+            })
+        })
+    };
+
+    assert!(
+        wait_for(Duration::from_secs(45), || {
+            check_all_present(&expected, &events.lock().unwrap())
+        })
+        .await,
+        "AVAD Wave 1 must deliver all 12 events"
+    );
+
+    // Invariant 2: Scaling out 1 -> 3 rebalances within +/-1 and delivers all 12 Wave 2 Create/Replace/Delete events.
+    w2.start().await?;
+    w3.start().await?;
+    assert!(
+        wait_for(Duration::from_secs(45), || {
+            let c = [t1.owned_count(), t2.owned_count(), t3.owned_count()];
+            is_balanced_within_one(&c, ranges) && c.iter().all(|&n| n >= 1)
+        })
+        .await,
+        "3 AVAD workers must rebalance within +/-1"
+    );
+
+    for (id, pk) in write_lifecycle("mw02-w2", 4) {
+        create_test_item(monitored.client(), &pk, &id, &AvadItem::new(&id, &pk, 1)).await?;
+        replace_test_item(monitored.client(), &pk, &id, &AvadItem::new(&id, &pk, 2)).await?;
+        delete_test_item(monitored.client(), &pk, &id).await?;
+        expected.insert(
+            id,
+            vec![
+                (ChangeFeedOperationType::Create, pk.clone(), Some(1)),
+                (ChangeFeedOperationType::Replace, pk.clone(), Some(2)),
+                (ChangeFeedOperationType::Delete, pk, None),
+            ],
+        );
+    }
+    assert!(
+        wait_for(Duration::from_secs(45), || {
+            check_all_present(&expected, &events.lock().unwrap())
+        })
+        .await,
+        "AVAD Wave 2 must deliver every Create, Replace, and Delete across 3 workers"
+    );
+
+    // Invariant 3: Graceful scale-in 3 -> 2 rebalances within +/-1 and delivers all Wave 3 Create/Replace events.
+    w3.stop().await?;
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            let c = [t1.owned_count(), t2.owned_count()];
+            is_balanced_within_one(&c, ranges)
+        })
+        .await
+    );
+    for (id, pk) in write_lifecycle("mw02-w3", 4) {
+        create_test_item(monitored.client(), &pk, &id, &AvadItem::new(&id, &pk, 1)).await?;
+        replace_test_item(monitored.client(), &pk, &id, &AvadItem::new(&id, &pk, 2)).await?;
+        expected.insert(
+            id,
+            vec![
+                (ChangeFeedOperationType::Create, pk.clone(), Some(1)),
+                (ChangeFeedOperationType::Replace, pk.clone(), Some(2)),
+            ],
+        );
+    }
+    assert!(
+        wait_for(Duration::from_secs(45), || {
+            check_all_present(&expected, &events.lock().unwrap())
+        })
+        .await,
+        "AVAD Wave 3 must deliver every event after graceful scale-in"
+    );
+
+    w1.stop().await?;
+    w2.stop().await?;
+    Ok(())
+}
+
+/// Verifies a surviving worker takes over orphaned leases after `lease_expiration_interval` without data loss (`E-MW-03`).
+///
+/// 1. Worker 1 delivers all Wave 1 items once cleanly before its lease-store mutations are cut off and it is dropped.
+/// 2. After the abrupt drop, the lease remains orphaned in storage with `owner == Some("worker-mw03-1")`.
+/// 3. Worker 2 takes over the expired lease, delivers all post-crash writes unchanged with zero data loss, and releases cleanly on `stop()`.
+#[spec_test]
+pub async fn multi_worker_crash_takeover_recovers_orphaned_leases_without_data_loss(
+    #[profile(empty)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+    tap: HttpTap,
+) -> SpecResult {
+    let w1_crashed = Arc::new(AtomicBool::new(false));
+    let w1_leases = leases
+        .client_with_faults([faults::error(
+            Op::ReplaceItem,
+            FaultInjectionErrorType::ServiceUnavailable,
+        )
+        .when_enabled(Arc::clone(&w1_crashed))])
+        .await?;
+
+    let received = ReceivedItems::new();
+    let w1 = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(w1_leases),
+        "cfp-mw03-wl",
+        "worker-mw03-1",
+        ChangeFeedMode::LatestVersion,
+        received.handler(),
+    )
+    .with_start_from(ChangeFeedStartFrom::Beginning)
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .with_lease_renew_interval(Duration::from_secs(1))
+    .with_lease_expiration_interval(Duration::from_secs(4))
+    .with_lease_acquire_interval(Duration::from_secs(1))
+    .build()?;
+
+    // Invariant 1: Worker 1 delivers all Wave 1 items once cleanly before abrupt crash simulation.
+    let ingested_w1 = write_items(monitored.client(), "mw03-w1", 3).await?;
+    w1.start().await?;
+    assert!(
+        received
+            .wait_for_exact_and_304(
+                Duration::from_secs(20),
+                &ingested_w1,
+                &tap,
+                monitored.name()
+            )
+            .await
+    );
+    assert_items_unordered!(received.all_deliveries(), ingested_w1.values().cloned());
+
+    // Invariant 2: Cutting off lease writes and dropping Worker 1 leaves the lease orphaned in storage.
+    w1_crashed.store(true, Ordering::SeqCst);
+    drop(w1);
+
+    let monitor = ChangeFeedProcessorMonitor::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw03-wl",
+        ChangeFeedMode::LatestVersion,
+    )?;
+    assert!(
+        monitor
+            .leases()
+            .await?
+            .iter()
+            .all(|s| s.owner() == Some("worker-mw03-1")),
+        "crashed worker lease must remain orphaned in storage"
+    );
+
+    // Invariant 3: Worker 2 takes over after lease expiration, delivers all post-crash writes unchanged, and stops cleanly.
+    let ingested_w2 = write_items(monitored.client(), "mw03-w2", 4).await?;
+    let ingested_all = union_items([ingested_w1, ingested_w2]);
+
+    let t2 = OwnedLeaseTracker::default();
+    let w2 = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw03-wl",
+        "worker-mw03-2",
+        ChangeFeedMode::LatestVersion,
+        received.handler(),
+    )
+    .with_start_from(ChangeFeedStartFrom::Beginning)
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .with_lease_renew_interval(Duration::from_secs(1))
+    .with_lease_expiration_interval(Duration::from_secs(4))
+    .with_lease_acquire_interval(Duration::from_secs(1))
+    .with_lease_acquired_handler(t2.on_acquired())
+    .with_lease_released_handler(t2.on_released())
+    .build()?;
+
+    w2.start().await?;
+    assert!(
+        wait_for(Duration::from_secs(25), || {
+            t2.owned_count() == 1 && received.latest_by_id() == ingested_all
+        })
+        .await,
+        "w2 must take over orphaned lease after expiration and deliver all post-crash writes"
+    );
+    assert_eq!(
+        received.latest_by_id(),
+        ingested_all,
+        "every pre-crash and post-crash item (id, pk, value) must match as ingested"
+    );
+    w2.stop().await?;
+    assert_eq!(t2.owned_count(), 0);
+    assert_eq!(received.latest_by_id(), ingested_all);
+    Ok(())
+}
+
+/// Verifies `max_scale_count` caps per-worker lease ownership and leaves excess leases unowned until an uncapped worker joins (`E-MW-04`).
+///
+/// 1. Workers 1 and 2 (`max_scale_count = 1`) acquire 1 lease each, leaving `ranges - 2` leases unowned in `ChangeFeedProcessorMonitor::leases()`.
+/// 2. Joining an uncapped Worker 3 absorbs all remaining unowned leases while Workers 1 and 2 stay capped at `<= 1`, leaving `0` unowned leases.
+/// 3. Every ingested item is delivered exactly once across the fleet with zero misses or unexpected replays, and all workers stop cleanly.
+#[spec_test]
+pub async fn multi_worker_max_scale_count_caps_ownership_and_surfaces_unowned_leases(
+    #[profile(multi_partition)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+) -> SpecResult {
+    let ranges = monitored.feed_range_count().await?;
+    assert!(ranges >= 4);
+
+    let monitor = ChangeFeedProcessorMonitor::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw04-wl",
+        ChangeFeedMode::LatestVersion,
+    )?;
+
+    let received = ReceivedItems::new();
+    let make_capped = |name: &str, tracker: &OwnedLeaseTracker| {
+        ChangeFeedProcessorBuilder::new(
+            monitored.client().clone(),
+            LeaseStoreOptions::cosmos_db(leases.client().clone()),
+            "cfp-mw04-wl",
+            name,
+            ChangeFeedMode::LatestVersion,
+            received.handler(),
+        )
+        .with_start_from(ChangeFeedStartFrom::Beginning)
+        .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+        .with_feed_poll_delay(Duration::from_millis(50))
+        .with_lease_acquire_interval(Duration::from_secs(1))
+        .with_max_scale_count(NonZeroUsize::new(1).unwrap())
+        .with_lease_acquired_handler(tracker.on_acquired())
+        .with_lease_released_handler(tracker.on_released())
+        .build()
+    };
+
+    // Invariant 1: Capped workers acquire 1 lease each and leave ranges - 2 leases unowned in storage.
+    let t1 = OwnedLeaseTracker::default();
+    let t2 = OwnedLeaseTracker::default();
+    let w1 = make_capped("worker-mw04-1", &t1)?;
+    let w2 = make_capped("worker-mw04-2", &t2)?;
+    w1.start().await?;
+    w2.start().await?;
+
+    assert!(
+        wait_for(Duration::from_secs(25), || {
+            t1.owned_count() == 1 && t2.owned_count() == 1
+        })
+        .await,
+        "capped workers must own 1 lease each, got ({}, {})",
+        t1.owned_count(),
+        t2.owned_count()
+    );
+    let states_capped = monitor.leases().await?;
+    assert_eq!(states_capped.len(), ranges);
+    assert_eq!(
+        states_capped.iter().filter(|s| s.owner().is_none()).count(),
+        ranges - 2,
+        "excess {} leases must remain unowned while fleet is capped",
+        ranges - 2
+    );
+
+    // Invariant 2: Uncapped Worker 3 absorbs remaining unowned leases while w1 & w2 remain capped at <= 1.
+    let ingested = write_items_distinct_pks(monitored.client(), "mw04", 20, 1).await?;
+
+    let t3 = OwnedLeaseTracker::default();
+    let w3 = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw04-wl",
+        "worker-mw04-uncapped",
+        ChangeFeedMode::LatestVersion,
+        received.handler(),
+    )
+    .with_start_from(ChangeFeedStartFrom::Beginning)
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .with_lease_acquire_interval(Duration::from_secs(1))
+    .with_lease_acquired_handler(t3.on_acquired())
+    .with_lease_released_handler(t3.on_released())
+    .build()?;
+    w3.start().await?;
+
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            received.latest_by_id() == ingested
+                && t1.owned_count() <= 1
+                && t2.owned_count() <= 1
+                && t1.owned_count() + t2.owned_count() + t3.owned_count() == ranges
+        })
+        .await,
+        "uncapped worker must absorb remaining leases and drain all 20 writes"
+    );
+    let states_after = monitor.leases().await?;
+    assert_eq!(
+        states_after.iter().filter(|s| s.owner().is_none()).count(),
+        0,
+        "all leases must be owned once uncapped worker joins"
+    );
+
+    // Invariant 3: Every ingested item is delivered exactly once and all workers stop cleanly.
+    assert_items_unordered!(received.all_deliveries(), ingested.values().cloned());
+
+    w1.stop().await?;
+    w2.stop().await?;
+    w3.stop().await?;
+    assert_items_unordered!(received.all_deliveries(), ingested.values().cloned());
+    Ok(())
+}
+
+/// Verifies duplicate `worker_name` instances stay fenced via distinct `owner_instance_id`s and report conflicts via `with_error_handler` (`E-MW-05`).
+///
+/// 1. Two live workers sharing `worker_name` balance all `>= 4` leases within `±1` instead of collapsing to `W = 1`.
+/// 2. Both workers detect the duplicate name and invoke `with_error_handler` (`lease_token == None`, `409 Conflict`, `"duplicate_worker_name"`).
+/// 3. Every ingested item is delivered unchanged across the fenced twins and both workers stop cleanly.
+#[spec_test]
+pub async fn multi_worker_duplicate_worker_name_is_fenced_and_reported(
+    #[profile(multi_partition)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+) -> SpecResult {
+    let ranges = monitored.feed_range_count().await?;
+    assert!(ranges >= 4);
+
+    let received = ReceivedItems::new();
+    let make_twin = |tracker: &OwnedLeaseTracker, dup_detected: Arc<AtomicBool>| {
+        ChangeFeedProcessorBuilder::new(
+            monitored.client().clone(),
+            LeaseStoreOptions::cosmos_db(leases.client().clone()),
+            "cfp-mw05-wl",
+            "duplicate-static-worker",
+            ChangeFeedMode::LatestVersion,
+            received.handler(),
+        )
+        .with_start_from(ChangeFeedStartFrom::Beginning)
+        .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+        .with_feed_poll_delay(Duration::from_millis(50))
+        .with_lease_renew_interval(Duration::from_secs(1))
+        .with_lease_expiration_interval(Duration::from_secs(6))
+        .with_lease_acquire_interval(Duration::from_secs(1))
+        .with_lease_acquired_handler(tracker.on_acquired())
+        .with_lease_released_handler(tracker.on_released())
+        .with_error_handler(move |lease_token, err| {
+            if lease_token.is_none()
+                && err.status().status_code() == StatusCode::Conflict
+                && err.to_string().contains("duplicate_worker_name")
+            {
+                dup_detected.store(true, Ordering::SeqCst);
+            }
+        })
+        .build()
+    };
+
+    let ta = OwnedLeaseTracker::default();
+    let tb = OwnedLeaseTracker::default();
+    let dup_a = Arc::new(AtomicBool::new(false));
+    let dup_b = Arc::new(AtomicBool::new(false));
+    let twin_a = make_twin(&ta, Arc::clone(&dup_a))?;
+    let twin_b = make_twin(&tb, Arc::clone(&dup_b))?;
+    twin_a.start().await?;
+    twin_b.start().await?;
+
+    let ingested = write_items_distinct_pks(monitored.client(), "mw05", 16, 1).await?;
+
+    // Invariant 1: Twins balance leases within +/-1 via distinct instance IDs without collapsing to W = 1.
+    assert!(
+        wait_for(Duration::from_secs(35), || {
+            is_balanced_within_one(&[ta.owned_count(), tb.owned_count()], ranges)
+                && dup_a.load(Ordering::SeqCst)
+                && dup_b.load(Ordering::SeqCst)
+                && received.latest_by_id() == ingested
+        })
+        .await,
+        "duplicate worker_name twins must fence cleanly and notify error_handler (a=({}, {}), b=({}, {}))",
+        ta.owned_count(),
+        dup_a.load(Ordering::SeqCst),
+        tb.owned_count(),
+        dup_b.load(Ordering::SeqCst)
+    );
+    assert!(is_balanced_within_one(
+        &[ta.owned_count(), tb.owned_count()],
+        ranges
+    ));
+
+    // Invariant 2: Both workers detect the duplicate worker_name and report 409 Conflict via with_error_handler.
+    assert!(dup_a.load(Ordering::SeqCst) && dup_b.load(Ordering::SeqCst));
+
+    // Invariant 3: Every ingested item is delivered unchanged and both twins stop cleanly.
+    assert_eq!(
+        received.latest_by_id(),
+        ingested,
+        "every mw05 item (id, pk, value) must match as ingested"
+    );
+
+    twin_a.stop().await?;
+    twin_b.stop().await?;
+    assert_eq!(received.latest_by_id(), ingested);
+    Ok(())
+}
+
+/// Verifies a multi-worker partition split writes the Stage 2 Pre-Split CAS Fence (`splitting: true`) before creating children and balances children `[1, 1]` (`E-MW-06`).
+///
+/// 1. Pre-split writes are delivered unchanged across the 2-worker fleet before triggering `simple_partition_split()`.
+/// 2. After the `1 -> 2` split, both workers distribute the 2 child leases `[1, 1]` and deliver every pre-split and post-split item unchanged.
+/// 3. Wire proof via `HttpTap`: the Pre-Split CAS Fence `ReplaceItem` (`payload.splitting == true`) executes strictly before any child `CreateItem` and the parent `DeleteItem`.
+/// 4. Stopping both workers releases all leases with exact 1:1 acquired/released balance, leaving 2 adjacent child leases tiling the full keyspace.
+#[spec_test]
+#[requires(SimpleSplitMerge)]
+pub async fn multi_worker_partition_split_fences_parent_and_distributes_children(
+    #[profile(empty)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+    tap: HttpTap,
+) -> SpecResult {
+    assert_feed_ranges!(monitored, 1);
+    let ingested_pre = write_items_distinct_pks(monitored.client(), "mw06-pre", 2, 1).await?;
+
+    let received = ReceivedItems::new();
+    let make_worker = |name: &str, tracker: &OwnedLeaseTracker| {
+        ChangeFeedProcessorBuilder::new(
+            monitored.client().clone(),
+            LeaseStoreOptions::cosmos_db(leases.client().clone()),
+            "cfp-mw06-wl",
+            name,
+            ChangeFeedMode::LatestVersion,
+            received.handler(),
+        )
+        .with_start_from(ChangeFeedStartFrom::Beginning)
+        .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+        .with_feed_poll_delay(Duration::from_millis(50))
+        .with_lease_acquire_interval(Duration::from_secs(1))
+        .with_lease_acquired_handler(tracker.on_acquired())
+        .with_lease_released_handler(tracker.on_released())
+        .build()
+    };
+
+    let t1 = OwnedLeaseTracker::default();
+    let t2 = OwnedLeaseTracker::default();
+    let w1 = make_worker("worker-mw06-1", &t1)?;
+    let w2 = make_worker("worker-mw06-2", &t2)?;
+    w1.start().await?;
+    w2.start().await?;
+
+    // Invariant 1: Pre-split writes are delivered unchanged before splitting.
+    assert!(
+        received
+            .wait_for_latest(Duration::from_secs(20), &ingested_pre)
+            .await
+    );
+    assert_eq!(
+        received.latest_by_id(),
+        ingested_pre,
+        "every pre-split mw06 item (id, pk, value) must match as ingested"
+    );
+
+    // Invariant 2: After 1 -> 2 split, both workers balance the 2 child leases [1, 1] and deliver all items unchanged.
+    tap.clear();
+    monitored.simple_partition_split().await?;
+    assert_feed_ranges!(monitored, 2);
+    let ingested_post = write_items_distinct_pks(monitored.client(), "mw06-post", 10, 2).await?;
+    let ingested_all = union_items([ingested_pre, ingested_post]);
+
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            received.latest_by_id() == ingested_all
+                && t1.owned_count() == 1
+                && t2.owned_count() == 1
+        })
+        .await,
+        "2 workers must distribute the 2 split child leases [1, 1] and deliver all 12 items"
+    );
+    assert_eq!(
+        received.latest_by_id(),
+        ingested_all,
+        "every pre-split and post-split mw06 item (id, pk, value) must match as ingested"
+    );
+
+    // Invariant 3: Pre-Split CAS Fence ReplaceItem (payload.splitting == true) precedes child CreateItem and parent DeleteItem.
+    // `splitting: false` is skipped on serialization, so `"splitting"` appears only on the Pre-Split CAS Fence payload.
+    let fence_seq = container_ops(&tap, leases.name(), "ReplaceItem")
+        .into_iter()
+        .find(|r| {
+            r.request_body.as_ref().is_some_and(|b| {
+                serde_json::from_slice::<serde_json::Value>(b)
+                    .ok()
+                    .and_then(|v| v.pointer("/payload/splitting").and_then(|s| s.as_bool()))
+                    .unwrap_or_else(|| b.windows(b"splitting".len()).any(|w| w == b"splitting"))
+            })
+        })
+        .map(|r| r.sequence)
+        .expect("E-MW-06: expected Pre-Split CAS Fence ReplaceItem with payload.splitting == true");
+    let first_child_create_seq = container_ops(&tap, leases.name(), "CreateItem")
+        .into_iter()
+        .map(|r| r.sequence)
+        .min()
+        .expect("E-MW-06: expected child CreateItem requests");
+    let parent_delete_seq = container_ops(&tap, leases.name(), "DeleteItem")
+        .into_iter()
+        .map(|r| r.sequence)
+        .max()
+        .expect("E-MW-06: expected parent DeleteItem request");
+    assert!(
+        fence_seq < first_child_create_seq && first_child_create_seq < parent_delete_seq,
+        "expected fence ({fence_seq}) < child create ({first_child_create_seq}) < parent delete ({parent_delete_seq})"
+    );
+
+    // Invariant 4: Stopping both workers releases all leases with 1:1 callback balance and 2 adjacent child leases tiling full keyspace.
+    w1.stop().await?;
+    w2.stop().await?;
+    assert_eq!(t1.owned_count(), 0);
+    assert_eq!(t2.owned_count(), 0);
+    assert_eq!(t1.acquired_events(), t1.released_events());
+    assert_eq!(t2.acquired_events(), t2.released_events());
+    let monitor = ChangeFeedProcessorMonitor::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw06-wl",
+        ChangeFeedMode::LatestVersion,
+    )?;
+    assert_two_child_leases_tile_full_keyspace(&monitor.leases().await?);
+    Ok(())
+}
+
+/// Verifies `max_scale_count = 1` keeps Worker 1 capped at 1 child lease after a `1 -> 2` split until Worker 2 joins (`E-MW-07`).
+///
+/// 1. Worker 1 (`max_scale_count = 1`) delivers every pre-split item once cleanly before triggering the split.
+/// 2. After `simple_partition_split()`, Worker 1 acquires strictly 1 child lease and leaves child #2 unowned in `ChangeFeedProcessorMonitor::leases()`.
+/// 3. Joining Worker 2 (`max_scale_count = 1`) acquires child #2, leaves `0` unowned leases, and delivers every pre-split and post-split item unchanged.
+#[spec_test]
+#[requires(SimpleSplitMerge)]
+pub async fn multi_worker_split_respects_max_scale_count_until_second_worker_joins(
+    #[profile(empty)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+    tap: HttpTap,
+) -> SpecResult {
+    assert_feed_ranges!(monitored, 1);
+    let ingested_pre = write_items_distinct_pks(monitored.client(), "mw07-pre", 2, 1).await?;
+
+    let monitor = ChangeFeedProcessorMonitor::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw07-wl",
+        ChangeFeedMode::LatestVersion,
+    )?;
+
+    let received = ReceivedItems::new();
+    let make_worker = |name: &str, tracker: &OwnedLeaseTracker| {
+        ChangeFeedProcessorBuilder::new(
+            monitored.client().clone(),
+            LeaseStoreOptions::cosmos_db(leases.client().clone()),
+            "cfp-mw07-wl",
+            name,
+            ChangeFeedMode::LatestVersion,
+            received.handler(),
+        )
+        .with_start_from(ChangeFeedStartFrom::Beginning)
+        .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+        .with_feed_poll_delay(Duration::from_millis(50))
+        .with_lease_acquire_interval(Duration::from_secs(1))
+        .with_max_scale_count(NonZeroUsize::new(1).unwrap())
+        .with_lease_acquired_handler(tracker.on_acquired())
+        .with_lease_released_handler(tracker.on_released())
+        .build()
+    };
+
+    // Invariant 1: Worker 1 delivers every pre-split item once cleanly before splitting.
+    let t1 = OwnedLeaseTracker::default();
+    let w1 = make_worker("worker-mw07-1", &t1)?;
+    w1.start().await?;
+    assert!(
+        received
+            .wait_for_exact_and_304(
+                Duration::from_secs(20),
+                &ingested_pre,
+                &tap,
+                monitored.name()
+            )
+            .await
+    );
+    assert_items_unordered!(received.all_deliveries(), ingested_pre.values().cloned());
+
+    // Invariant 2: After 1 -> 2 split, Worker 1 stays capped at 1 child lease and leaves child #2 unowned.
+    monitored.simple_partition_split().await?;
+    assert_feed_ranges!(monitored, 2);
+    let ingested_post = write_items_distinct_pks(monitored.client(), "mw07-post", 12, 2).await?;
+
+    let mut split_capped = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    while tokio::time::Instant::now() < deadline {
+        let states = monitor.leases().await?;
+        let owned = states
+            .iter()
+            .filter(|s| s.owner() == Some("worker-mw07-1"))
+            .count();
+        let unowned = states.iter().filter(|s| s.owner().is_none()).count();
+        if states.len() == 2 && owned == 1 && unowned == 1 && t1.owned_count() == 1 {
+            split_capped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        split_capped,
+        "w1 must remain capped at 1 child lease with 1 unowned due to max_scale_count"
+    );
+
+    // Invariant 3: Worker 2 joins, acquires child #2, leaves 0 unowned leases, and fleet delivers all items unchanged.
+    let t2 = OwnedLeaseTracker::default();
+    let w2 = make_worker("worker-mw07-2", &t2)?;
+    w2.start().await?;
+    let ingested_all = union_items([ingested_pre, ingested_post]);
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            t1.owned_count() == 1
+                && t2.owned_count() == 1
+                && received.latest_by_id() == ingested_all
+        })
+        .await,
+        "w2 must acquire child #2 and fleet must deliver all 14 items"
+    );
+    assert_eq!(
+        received.latest_by_id(),
+        ingested_all,
+        "every pre-split and post-split mw07 item (id, pk, value) must match as ingested"
+    );
+    let states_balanced = monitor.leases().await?;
+    assert_eq!(
+        states_balanced
+            .iter()
+            .filter(|s| s.owner().is_none())
+            .count(),
+        0
+    );
+
+    w1.stop().await?;
+    w2.stop().await?;
+    assert_eq!(received.latest_by_id(), ingested_all);
+    Ok(())
+}
+
+/// Verifies two workers preserve independent logical leases across a physical partition merge (`E-MW-08`).
+///
+/// 1. Two workers balance the 2 split leases `[1, 1]` and deliver every pre-merge item unchanged.
+/// 2. After `simple_partition_merge()`, both workers remap `410`, retain their 2 independent logical leases `[1, 1]`, and deliver every pre-merge and post-merge item unchanged.
+/// 3. Stopping both workers leaves the 2 adjacent logical child leases tiling the full keyspace in `ChangeFeedProcessorMonitor::leases()`.
+#[spec_test]
+#[requires(SimpleSplitMerge)]
+pub async fn multi_worker_physical_merge_preserves_independent_logical_leases(
+    #[profile(empty)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+) -> SpecResult {
+    monitored.simple_partition_split().await?;
+    assert_feed_ranges!(monitored, 2);
+    let ingested_pre = write_items_distinct_pks(monitored.client(), "mw08-pre", 6, 1).await?;
+
+    let received = ReceivedItems::new();
+    let make_worker = |name: &str, tracker: &OwnedLeaseTracker| {
+        ChangeFeedProcessorBuilder::new(
+            monitored.client().clone(),
+            LeaseStoreOptions::cosmos_db(leases.client().clone()),
+            "cfp-mw08-wl",
+            name,
+            ChangeFeedMode::LatestVersion,
+            received.handler(),
+        )
+        .with_start_from(ChangeFeedStartFrom::Beginning)
+        .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+        .with_feed_poll_delay(Duration::from_millis(50))
+        .with_lease_acquire_interval(Duration::from_secs(1))
+        .with_lease_acquired_handler(tracker.on_acquired())
+        .with_lease_released_handler(tracker.on_released())
+        .build()
+    };
+
+    // Invariant 1: Two workers balance the 2 split leases [1, 1] and deliver every pre-merge item unchanged.
+    let t1 = OwnedLeaseTracker::default();
+    let t2 = OwnedLeaseTracker::default();
+    let w1 = make_worker("worker-mw08-1", &t1)?;
+    let w2 = make_worker("worker-mw08-2", &t2)?;
+    w1.start().await?;
+    w2.start().await?;
+
+    assert!(
+        wait_for(Duration::from_secs(25), || {
+            t1.owned_count() == 1
+                && t2.owned_count() == 1
+                && received.latest_by_id() == ingested_pre
+        })
+        .await
+    );
+    assert_eq!(
+        received.latest_by_id(),
+        ingested_pre,
+        "every pre-merge mw08 item (id, pk, value) must match as ingested"
+    );
+
+    // Invariant 2: After 2 -> 1 physical merge, both workers remap 410, keep [1, 1] logical leases, and deliver all post-merge writes.
+    monitored.simple_partition_merge().await?;
+    assert_feed_ranges!(monitored, 1);
+    let ingested_post = write_items_distinct_pks(monitored.client(), "mw08-post", 10, 2).await?;
+    let ingested_all = union_items([ingested_pre, ingested_post]);
+
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            received.latest_by_id() == ingested_all
+                && t1.owned_count() == 1
+                && t2.owned_count() == 1
+        })
+        .await,
+        "both workers must preserve independent logical leases across physical merge"
+    );
+    assert_eq!(
+        received.latest_by_id(),
+        ingested_all,
+        "every pre-merge and post-merge mw08 item (id, pk, value) must match as ingested"
+    );
+
+    // Invariant 3: Stopping both workers leaves the 2 adjacent logical child leases tiling the full keyspace.
+    w1.stop().await?;
+    w2.stop().await?;
+    let monitor = ChangeFeedProcessorMonitor::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw08-wl",
+        ChangeFeedMode::LatestVersion,
+    )?;
+    assert_two_child_leases_tile_full_keyspace(&monitor.leases().await?);
+    Ok(())
+}
+
+/// Verifies a single worker executes callbacks concurrently across `>= 4` partitions while keeping each partition strictly serial and ordered (`E-MW-09`).
+///
+/// 1. Callbacks execute concurrently across `>= 4` distinct leases (releasing a 4-party async `Barrier`) while per-lease concurrency never exceeds `1`.
+/// 2. Items within every individual lease arrive in strictly monotonic write order (`doc.value > prev`).
+/// 3. Every ingested item is delivered exactly once with zero duplicates and `stop()` leaves `!is_started()` with zero active callbacks.
+#[spec_test]
+pub async fn single_worker_executes_distinct_partition_callbacks_in_parallel_and_preserves_per_partition_order(
+    #[profile(multi_partition)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+) -> SpecResult {
+    let ranges = monitored.feed_range_count().await?;
+    assert!(ranges >= 4);
+
+    let mut ingested = ItemMap::new();
+    for i in 0..40 {
+        let id = format!("mw09-{i:02}");
+        let pk = format!("mw09-pk-{i}");
+        let item = Item::new(&id, &pk, i as i64);
+        create_test_item(monitored.client(), &pk, &id, &item).await?;
+        ingested.insert(id, item);
+    }
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(4));
+    let barrier_passed = Arc::new(AtomicBool::new(false));
+    let barrier_leases = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+    let active_per_lease = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
+    let per_lease_last_val = Arc::new(Mutex::new(BTreeMap::<String, i64>::new()));
+    let delivered = Arc::new(Mutex::new(Vec::<Item>::new()));
+
+    let b_cb = Arc::clone(&barrier);
+    let bp_cb = Arc::clone(&barrier_passed);
+    let bl_cb = Arc::clone(&barrier_leases);
+    let apl_cb = Arc::clone(&active_per_lease);
+    let plv_cb = Arc::clone(&per_lease_last_val);
+    let del_cb = Arc::clone(&delivered);
+
+    let processor = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw09-wl",
+        "worker-mw09",
+        ChangeFeedMode::LatestVersion,
+        move |ctx: ChangeFeedProcessorContext, items: Vec<ChangeFeedItem<Item>>| {
+            let barrier = Arc::clone(&b_cb);
+            let barrier_passed = Arc::clone(&bp_cb);
+            let barrier_leases = Arc::clone(&bl_cb);
+            let active_per_lease = Arc::clone(&apl_cb);
+            let per_lease_last_val = Arc::clone(&plv_cb);
+            let delivered = Arc::clone(&del_cb);
+            async move {
+                log_received_items(&ctx, &items);
+                let token = ctx.lease_token().to_owned();
+                // Invariant 1: Per-lease concurrency never exceeds 1 while 4 distinct leases meet at the barrier.
+                {
+                    let mut g = active_per_lease.lock().unwrap();
+                    let count = g.entry(token.clone()).or_insert(0);
+                    *count += 1;
+                    assert_eq!(*count, 1, "per-lease concurrency must never exceed 1");
+                }
+
+                let join_barrier = {
+                    let mut g = barrier_leases.lock().unwrap();
+                    if g.len() < 4 && !g.contains(&token) {
+                        g.insert(token.clone());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if join_barrier && barrier.wait().await.is_leader() {
+                    barrier_passed.store(true, Ordering::SeqCst);
+                }
+
+                // Invariant 2: Batches within every lease arrive in strictly monotonic write order.
+                {
+                    let mut last_g = per_lease_last_val.lock().unwrap();
+                    let mut del_g = delivered.lock().unwrap();
+                    for item in items {
+                        if let Some(doc) = item.current() {
+                            if let Some(&prev) = last_g.get(&token) {
+                                assert!(
+                                    doc.value > prev,
+                                    "lease {token} delivered out-of-order value {} after {prev}",
+                                    doc.value
+                                );
+                            }
+                            last_g.insert(token.clone(), doc.value);
+                            del_g.push(doc.clone());
+                        }
+                    }
+                }
+
+                let mut g = active_per_lease.lock().unwrap();
+                *g.get_mut(&token).unwrap() -= 1;
+                Ok(())
+            }
+        },
+    )
+    .with_start_from(ChangeFeedStartFrom::Beginning)
+    .with_max_item_count(MaxItemCountHint::Limit(NonZeroU32::new(2).unwrap()))
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .build()?;
+
+    // Invariant 3: All 40 ingested items are delivered exactly once and stop() leaves zero active callbacks.
+    processor.start().await?;
+    assert!(
+        wait_for(Duration::from_secs(45), || {
+            barrier_passed.load(Ordering::SeqCst)
+                && delivered.lock().unwrap().len() == ingested.len()
+        })
+        .await,
+        "4-party parallel barrier must release and all 40 items must arrive"
+    );
+    assert_items_unordered!(
+        delivered.lock().unwrap().clone(),
+        ingested.values().cloned()
+    );
+    processor.stop().await?;
+    assert!(!processor.is_started());
+    assert!(active_per_lease.lock().unwrap().values().all(|&c| c == 0));
+    Ok(())
+}
+
+/// Verifies parallel callbacks isolate sync/async panics per lease and cancel/join cleanly on `stop()` without advancing cancelled progress (`E-MW-10`).
+///
+/// 1. Synchronous and asynchronous panics on one faulted lease replay only that lease while peer leases keep delivering until every Phase A item arrives unchanged.
+/// 2. When `>= 4` parallel callbacks are blocked in flight, `stop()` cancels and joins every callback (`dropped == entered`) before returning with `!is_started()`.
+/// 3. Restarting the cancelled workload with a healthy handler replays and delivers every ingested item once with zero duplicates.
+#[spec_test]
+pub async fn parallel_callbacks_isolate_panic_and_drain_cleanly_on_stop(
+    #[profile(multi_partition)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+) -> SpecResult {
+    let ranges = monitored.feed_range_count().await?;
+    assert!(ranges >= 4);
+
+    // Invariant 1: Sync and async panics on one partition replay only that partition while peers keep delivering.
+    let ingested_a = write_items_distinct_pks(monitored.client(), "mw10-a", 24, 1).await?;
+    let faulted_lease = Arc::new(Mutex::new(Option::<String>::None));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen_a = Arc::new(Mutex::new(ItemMap::new()));
+
+    let fl_cb = Arc::clone(&faulted_lease);
+    let att_cb = Arc::clone(&attempts);
+    let sa_cb = Arc::clone(&seen_a);
+
+    let p_a = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw10-a-wl",
+        "worker-mw10-a",
+        ChangeFeedMode::LatestVersion,
+        move |ctx: ChangeFeedProcessorContext, items: Vec<ChangeFeedItem<Item>>| {
+            log_received_items(&ctx, &items);
+            let token = ctx.lease_token().to_owned();
+            let is_faulted = {
+                let mut g = fl_cb.lock().unwrap();
+                *g.get_or_insert_with(|| token.clone()) == token
+            };
+            if is_faulted {
+                let n = att_cb.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    panic!("isolated sync panic on mw10");
+                }
+                let seen = Arc::clone(&sa_cb);
+                return Box::pin(async move {
+                    if n == 1 {
+                        panic!("isolated async panic on mw10");
+                    }
+                    let mut g = seen.lock().unwrap();
+                    for item in items {
+                        if let Some(doc) = item.current() {
+                            g.insert(doc.id.clone(), doc.clone());
+                        }
+                    }
+                    Ok(())
+                }) as HandlerFuture;
+            }
+            let seen = Arc::clone(&sa_cb);
+            Box::pin(async move {
+                let mut g = seen.lock().unwrap();
+                for item in items {
+                    if let Some(doc) = item.current() {
+                        g.insert(doc.id.clone(), doc.clone());
+                    }
+                }
+                Ok(())
+            }) as HandlerFuture
+        },
+    )
+    .with_start_from(ChangeFeedStartFrom::Beginning)
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .build()?;
+
+    p_a.start().await?;
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            *seen_a.lock().unwrap() == ingested_a && attempts.load(Ordering::SeqCst) >= 3
+        })
+        .await
+    );
+    assert_eq!(
+        *seen_a.lock().unwrap(),
+        ingested_a,
+        "every mw10 Phase A item (id, pk, value) must match as ingested"
+    );
+    p_a.stop().await?;
+
+    // Invariant 2: stop() cancels and joins every blocked parallel callback (dropped == entered) before returning.
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let entered = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let ent_cb = Arc::clone(&entered);
+    let drp_cb = Arc::clone(&dropped);
+
+    let p_b = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw10-b-wl",
+        "worker-mw10-b",
+        ChangeFeedMode::LatestVersion,
+        move |ctx, items: Vec<ChangeFeedItem<Item>>| {
+            let ent = Arc::clone(&ent_cb);
+            let drp = Arc::clone(&drp_cb);
+            async move {
+                log_received_items(&ctx, &items);
+                let _guard = DropCounter(drp);
+                ent.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        },
+    )
+    .with_start_from(ChangeFeedStartFrom::Beginning)
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .build()?;
+
+    p_b.start().await?;
+    assert!(
+        wait_for(Duration::from_secs(20), || {
+            entered.load(Ordering::SeqCst) >= 4 && dropped.load(Ordering::SeqCst) == 0
+        })
+        .await,
+        "at least 4 parallel callbacks must be blocked in flight"
+    );
+    p_b.stop().await?;
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        entered.load(Ordering::SeqCst),
+        "every in-flight callback must be cancelled and joined before stop() returns"
+    );
+    assert!(!p_b.is_started());
+
+    // Invariant 3: Restarting workload B with a healthy handler replays and delivers every item exactly once.
+    let recovered = ReceivedItems::new();
+    let p_rec = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw10-b-wl",
+        "worker-mw10-b-rec",
+        ChangeFeedMode::LatestVersion,
+        recovered.handler(),
+    )
+    .with_start_from(ChangeFeedStartFrom::Beginning)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .build()?;
+    p_rec.start().await?;
+    assert!(
+        recovered
+            .wait_for_exact(Duration::from_secs(30), &ingested_a)
+            .await,
+        "cancelled parallel batches must replay cleanly after stop()"
+    );
+    assert_items_unordered!(recovered.all_deliveries(), ingested_a.values().cloned());
+    p_rec.stop().await?;
+    Ok(())
+}
+
+/// Verifies co-located `LatestVersion` and `AllVersionsAndDeletes` workloads share 1 client and 1 lease container with full isolation (`E-MW-11`).
+///
+/// 1. Both workloads start simultaneously on the same client, monitored container, and `/id` lease container, with AVAD establishing its `Now` baseline.
+/// 2. Wave 1 delivers `cw-1` unchanged to the `LatestVersion` workload and all 4 Create/Replace/Delete/Create events to the `AllVersionsAndDeletes` workload.
+/// 3. Stopping the `LatestVersion` workload leaves the `AllVersionsAndDeletes` workload started and delivering Wave 2 (`cw-2`) while the stopped LV workload receives no post-stop writes.
+/// 4. Wire proof via `HttpTap`: every `QueryItem` against the shared lease container scopes results by `workloadKey`.
+#[spec_test]
+#[requires(FullFidelityChangeFeed)]
+pub async fn concurrent_workloads_share_client_and_lease_container_with_full_isolation(
+    #[profile(empty)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+    tap: HttpTap,
+) -> SpecResult {
+    let lv_received = ReceivedItems::new();
+    let avad_events = Arc::new(Mutex::new(Vec::<AvadEvent>::new()));
+
+    let p_lv = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw11-lv",
+        "worker-shared",
+        ChangeFeedMode::LatestVersion,
+        lv_received.handler(),
+    )
+    .with_start_from(ChangeFeedStartFrom::Beginning)
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .build()?;
+
+    let p_avad = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw11-avad",
+        "worker-shared",
+        ChangeFeedMode::AllVersionsAndDeletes,
+        collect_avad_events(Arc::clone(&avad_events)),
+    )
+    .with_start_from(ChangeFeedStartFrom::Now)
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .build()?;
+
+    let mon_avad = ChangeFeedProcessorMonitor::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw11-avad",
+        ChangeFeedMode::AllVersionsAndDeletes,
+    )?;
+
+    // Invariant 1: Both workloads start concurrently and AVAD establishes its Now baseline.
+    tap.clear();
+    p_lv.start().await?;
+    p_avad.start().await?;
+    assert!(wait_for_avad_baseline(&tap, &mon_avad).await?);
+
+    // Invariant 2: Wave 1 delivers cw-1 unchanged to LV and all 4 lifecycle events to AVAD.
+    create_test_item(
+        monitored.client(),
+        "pk-0",
+        "cw-0",
+        &AvadItem::new("cw-0", "pk-0", 1),
+    )
+    .await?;
+    replace_test_item(
+        monitored.client(),
+        "pk-0",
+        "cw-0",
+        &AvadItem::new("cw-0", "pk-0", 2),
+    )
+    .await?;
+    delete_test_item(monitored.client(), "pk-0", "cw-0").await?;
+    create_test_item(
+        monitored.client(),
+        "pk-1",
+        "cw-1",
+        &AvadItem::new("cw-1", "pk-1", 10),
+    )
+    .await?;
+    let expected_cw1 = Item::new("cw-1", "pk-1", 10);
+
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            lv_received.latest_by_id().get("cw-1") == Some(&expected_cw1)
+                && avad_events.lock().unwrap().len() >= 4
+        })
+        .await
+    );
+    assert_eq!(
+        lv_received.latest_by_id().get("cw-1"),
+        Some(&expected_cw1),
+        "LV workload must deliver cw-1 (id, pk, value) unchanged"
+    );
+
+    // Invariant 3: Stopping LV leaves AVAD started and delivering Wave 2 without leaking cw-2 to LV.
+    p_lv.stop().await?;
+    assert!(p_avad.is_started());
+    create_test_item(
+        monitored.client(),
+        "pk-2",
+        "cw-2",
+        &AvadItem::new("cw-2", "pk-2", 99),
+    )
+    .await?;
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            avad_events.lock().unwrap().iter().any(|e| e.id == "cw-2")
+        })
+        .await,
+        "stopping LV workload must never interrupt co-located AVAD workload"
+    );
+    assert!(
+        !lv_received.latest_by_id().contains_key("cw-2"),
+        "stopped LV workload must not receive post-stop cw-2 writes"
+    );
+    p_avad.stop().await?;
+
+    // Invariant 4: Every QueryItem against the shared lease container filters by workloadKey.
+    let lease_queries = container_ops(&tap, leases.name(), "QueryItem");
+    assert!(!lease_queries.is_empty());
+    assert!(lease_queries.iter().all(|r| {
+        r.request_body
+            .as_ref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .is_some_and(|body| body.contains("workloadKey"))
+    }));
+    Ok(())
+}
+
+/// Verifies a transient `429` burst on Workload A's lease writes does not cascade to co-located Workload B (`E-MW-12`).
+///
+/// 1. Both workloads acquire their leases on the shared `/id` lease container.
+/// 2. Workload A hits `429` on its Deferred lease `ReplaceItem` flushes, recovers, and delivers every ingested item unchanged.
+/// 3. Workload B delivers every ingested item once cleanly with zero duplicates and never loses or releases its lease.
+#[spec_test]
+pub async fn shared_lease_container_429_burst_does_not_cascade_across_workloads(
+    #[profile(empty)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+    tap: HttpTap,
+) -> SpecResult {
+    let arm_429 = Arc::new(AtomicBool::new(false));
+    let throttled_leases = leases
+        .client_with_faults([faults::throttle(Op::ReplaceItem)
+            .when_enabled(Arc::clone(&arm_429))
+            .times(3)])
+        .await?;
+
+    let received_a = ReceivedItems::new();
+    let received_b = ReceivedItems::new();
+    let ta = OwnedLeaseTracker::default();
+    let tb = OwnedLeaseTracker::default();
+
+    let wl_a = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(throttled_leases),
+        "cfp-mw12-a",
+        "worker-a",
+        ChangeFeedMode::LatestVersion,
+        received_a.handler(),
+    )
+    .with_start_from(ChangeFeedStartFrom::Beginning)
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Deferred {
+        max_interval: Duration::from_millis(150),
+    })
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .with_lease_acquired_handler(ta.on_acquired())
+    .with_lease_released_handler(ta.on_released())
+    .build()?;
+
+    let wl_b = ChangeFeedProcessorBuilder::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw12-b",
+        "worker-b",
+        ChangeFeedMode::LatestVersion,
+        received_b.handler(),
+    )
+    .with_start_from(ChangeFeedStartFrom::Beginning)
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .with_lease_acquired_handler(tb.on_acquired())
+    .with_lease_released_handler(tb.on_released())
+    .build()?;
+
+    // Invariant 1: Both workloads acquire their leases on the shared lease container.
+    wl_a.start().await?;
+    wl_b.start().await?;
+    assert!(
+        wait_for(Duration::from_secs(15), || {
+            ta.owned_count() == 1 && tb.owned_count() == 1
+        })
+        .await
+    );
+
+    // Invariant 2: Workload A hits 429 on lease ReplaceItem, recovers, and delivers every ingested item unchanged.
+    tap.clear();
+    arm_429.store(true, Ordering::SeqCst);
+    let ingested = write_items(monitored.client(), "mw12", 5).await?;
+
+    assert!(
+        wait_for(Duration::from_secs(25), || {
+            received_a.latest_by_id() == ingested
+                && received_b.latest_by_id() == ingested
+                && container_ops(&tap, leases.name(), "ReplaceItem")
+                    .into_iter()
+                    .any(|r| r.status() == Some(429))
+        })
+        .await,
+        "both workloads must deliver all 5 items and Workload A must hit 429 on its Deferred flush"
+    );
+    assert_eq!(
+        received_a.latest_by_id(),
+        ingested,
+        "every mw12 item delivered to Workload A (id, pk, value) must match as ingested"
+    );
+
+    // Invariant 3: Workload B delivers every ingested item once cleanly and retains its lease with zero release events.
+    assert_items_unordered!(received_b.all_deliveries(), ingested.values().cloned());
+    assert_eq!(
+        tb.owned_count(),
+        1,
+        "Workload B must preserve lease ownership untouched"
+    );
+    assert_eq!(
+        tb.released_events(),
+        0,
+        "Workload B must never lose or release its lease during Workload A's 429 burst"
+    );
+
+    wl_a.stop().await?;
+    wl_b.stop().await?;
+    Ok(())
+}
+
+/// Verifies deleting and recreating Source A isolates only Workload A while co-located Workload B on Source B continues untouched (`E-MW-13`).
+///
+/// 1. Workloads A and B sharing one `/id` lease container each deliver their Wave 1 items once cleanly.
+/// 2. Deleting and recreating Source A does not disturb Workload B, which continues delivering Source B Wave 2 items once cleanly.
+/// 3. A fresh processor on recreated Source A resolves a distinct container RID and delivers post-recreate items once cleanly.
+#[spec_test]
+pub async fn recreated_source_container_only_affects_its_workload_on_shared_lease_container(
+    db: ExclusiveDatabase,
+) -> SpecResult {
+    db.client()
+        .create_container(ContainerProperties::new("mw13-src-a", "/pk".into()), None)
+        .await?;
+    db.wait_for_container_ready("mw13-src-a").await?;
+    db.client()
+        .create_container(ContainerProperties::new("mw13-src-b", "/pk".into()), None)
+        .await?;
+    db.wait_for_container_ready("mw13-src-b").await?;
+    db.client()
+        .create_container(ContainerProperties::new("mw13-leases", "/id".into()), None)
+        .await?;
+    db.wait_for_container_ready("mw13-leases").await?;
+
+    let src_a = db.client().container_client("mw13-src-a", None).await?;
+    let src_b = db.client().container_client("mw13-src-b", None).await?;
+    let leases = db.client().container_client("mw13-leases", None).await?;
+
+    let old_rid_a = src_a
+        .read(None)
+        .await?
+        .into_model()?
+        .system_properties
+        .resource_id;
+
+    let received_a = ReceivedItems::new();
+    let received_b = ReceivedItems::new();
+
+    let p_a = ChangeFeedProcessorBuilder::new(
+        src_a.clone(),
+        LeaseStoreOptions::cosmos_db(leases.clone()),
+        "cfp-mw13-a",
+        "worker-a",
+        ChangeFeedMode::LatestVersion,
+        received_a.handler(),
+    )
+    .with_start_from(ChangeFeedStartFrom::Beginning)
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .build()?;
+
+    let p_b = ChangeFeedProcessorBuilder::new(
+        src_b.clone(),
+        LeaseStoreOptions::cosmos_db(leases.clone()),
+        "cfp-mw13-b",
+        "worker-b",
+        ChangeFeedMode::LatestVersion,
+        received_b.handler(),
+    )
+    .with_start_from(ChangeFeedStartFrom::Beginning)
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .build()?;
+
+    // Invariant 1: Workloads A and B each deliver their Wave 1 items once cleanly on the shared lease container.
+    let ingested_a1 = write_items(&src_a, "a1", 2).await?;
+    let ingested_b1 = write_items(&src_b, "b1", 2).await?;
+    p_a.start().await?;
+    p_b.start().await?;
+    assert!(
+        received_a
+            .wait_for_exact(Duration::from_secs(20), &ingested_a1)
+            .await
+            && received_b
+                .wait_for_exact(Duration::from_secs(20), &ingested_b1)
+                .await
+    );
+    assert_items_unordered!(received_a.all_deliveries(), ingested_a1.values().cloned());
+    assert_items_unordered!(received_b.all_deliveries(), ingested_b1.values().cloned());
+    p_a.stop().await?;
+
+    // Delete and recreate Source A (yielding a brand new container RID).
+    // On live MultiWrite accounts, delete propagation can briefly return 409
+    // before the same container name can be recreated.
+    src_a.delete(None).await?;
+    let mut created = false;
+    for _ in 0..15 {
+        match db
+            .client()
+            .create_container(ContainerProperties::new("mw13-src-a", "/pk".into()), None)
+            .await
+        {
+            Ok(_) => {
+                created = true;
+                break;
+            }
+            Err(err)
+                if matches!(
+                    err.status().status_code(),
+                    StatusCode::Conflict | StatusCode::TooManyRequests
+                ) =>
+            {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    assert!(created, "recreating mw13-src-a must succeed after delete");
+    db.wait_for_container_ready("mw13-src-a").await?;
+
+    // Invariant 2: Workload B continues delivering Source B Wave 2 writes once cleanly after Source A recreate.
+    let ingested_b2 = write_items(&src_b, "b2", 3).await?;
+    let ingested_b_all = union_items([ingested_b1, ingested_b2]);
+    assert!(
+        received_b
+            .wait_for_exact(Duration::from_secs(20), &ingested_b_all)
+            .await,
+        "Workload B must keep delivering Source B writes untouched after Source A recreate"
+    );
+    assert_items_unordered!(
+        received_b.all_deliveries(),
+        ingested_b_all.values().cloned()
+    );
+
+    // Invariant 3: Recreated Source A resolves a distinct container RID and delivers post-recreate writes once cleanly.
+    let src_a_new = db.client().container_client("mw13-src-a", None).await?;
+    let new_rid_a = src_a_new
+        .read(None)
+        .await?
+        .into_model()?
+        .system_properties
+        .resource_id;
+    assert_ne!(
+        new_rid_a, old_rid_a,
+        "recreated Source A must resolve to a distinct container RID"
+    );
+    let ingested_a2 = write_items(&src_a_new, "a2", 2).await?;
+    let received_a2 = ReceivedItems::new();
+    let p_a2 = ChangeFeedProcessorBuilder::new(
+        src_a_new,
+        LeaseStoreOptions::cosmos_db(leases),
+        "cfp-mw13-a",
+        "worker-a-recreated",
+        ChangeFeedMode::LatestVersion,
+        received_a2.handler(),
+    )
+    .with_start_from(ChangeFeedStartFrom::Beginning)
+    .with_feed_poll_delay(Duration::from_millis(50))
+    .build()?;
+    p_a2.start().await?;
+    assert!(
+        received_a2
+            .wait_for_exact(Duration::from_secs(20), &ingested_a2)
+            .await
+    );
+    assert_items_unordered!(received_a2.all_deliveries(), ingested_a2.values().cloned());
+
+    p_a2.stop().await?;
+    p_b.stop().await?;
+    Ok(())
+}
+
+/// Verifies `ChangeFeedProcessorMonitor::leases()` and `estimate_lag()` reflect multi-worker ownership and catch-up with zero source HTTP requests for `leases()` (`E-MW-14`).
+///
+/// 1. Two workers rebalance all `>= 4` leases within `±1` and deliver every ingested item unchanged.
+/// 2. `ChangeFeedProcessorMonitor::leases()` reports both active worker owners and `estimate_lag()` converges to `0`.
+/// 3. After stopping both workers, `monitor.leases()` reports all leases unowned while sending strictly `0` HTTP requests to the monitored container.
+#[spec_test]
+pub async fn monitor_leases_and_lag_reflect_multi_worker_ownership_during_rebalance(
+    #[profile(multi_partition)] monitored: ExclusiveContainer,
+    #[profile(leases)] leases: ExclusiveContainer,
+    tap: HttpTap,
+) -> SpecResult {
+    let ranges = monitored.feed_range_count().await?;
+    assert!(ranges >= 4);
+
+    let ingested = write_items_distinct_pks(monitored.client(), "mw14", 16, 1).await?;
+    let received = ReceivedItems::new();
+    let make_worker = |name: &str, tracker: &OwnedLeaseTracker| {
+        ChangeFeedProcessorBuilder::new(
+            monitored.client().clone(),
+            LeaseStoreOptions::cosmos_db(leases.client().clone()),
+            "cfp-mw14-wl",
+            name,
+            ChangeFeedMode::LatestVersion,
+            received.handler(),
+        )
+        .with_start_from(ChangeFeedStartFrom::Beginning)
+        .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+        .with_feed_poll_delay(Duration::from_millis(50))
+        .with_lease_acquire_interval(Duration::from_secs(1))
+        .with_lease_acquired_handler(tracker.on_acquired())
+        .with_lease_released_handler(tracker.on_released())
+        .build()
+    };
+
+    let t1 = OwnedLeaseTracker::default();
+    let t2 = OwnedLeaseTracker::default();
+    let w1 = make_worker("worker-mw14-1", &t1)?;
+    let w2 = make_worker("worker-mw14-2", &t2)?;
+    w1.start().await?;
+    w2.start().await?;
+
+    let monitor = ChangeFeedProcessorMonitor::new(
+        monitored.client().clone(),
+        LeaseStoreOptions::cosmos_db(leases.client().clone()),
+        "cfp-mw14-wl",
+        ChangeFeedMode::LatestVersion,
+    )?;
+
+    // Invariant 1: Two workers rebalance all leases within +/-1 and deliver every ingested item unchanged.
+    assert!(
+        wait_for(Duration::from_secs(35), || {
+            let c = [t1.owned_count(), t2.owned_count()];
+            is_balanced_within_one(&c, ranges) && received.latest_by_id() == ingested
+        })
+        .await
+    );
+    assert_eq!(
+        received.latest_by_id(),
+        ingested,
+        "every mw14 item (id, pk, value) must match as ingested"
+    );
+
+    // Invariant 2: Monitor reports both active worker owners and 0 total estimated lag once caught up.
+    let mut caught_up = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while tokio::time::Instant::now() < deadline {
+        let states = monitor.leases().await?;
+        let owners: BTreeSet<&str> = states.iter().filter_map(|s| s.owner()).collect();
+        let lag = monitor.estimate_lag().await?;
+        if states.len() == ranges
+            && owners == BTreeSet::from(["worker-mw14-1", "worker-mw14-2"])
+            && lag.total_estimated_lag() == 0
+        {
+            caught_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        caught_up,
+        "caught-up multi-worker fleet must show both active owners and 0 estimated lag"
+    );
+
+    w1.stop().await?;
+    w2.stop().await?;
+
+    // Invariant 3: After stop, monitor.leases() reports all leases unowned while sending 0 HTTP requests to monitored container.
+    tap.clear();
+    let released_states = monitor.leases().await?;
+    assert_eq!(released_states.len(), ranges);
+    assert!(released_states.iter().all(|s| s.owner().is_none()));
+    assert!(
+        requests_targeting_container(&tap, monitored.name()).is_empty(),
+        "E-MW-14: monitor.leases() must send 0 HTTP requests to the monitored container"
     );
     Ok(())
 }

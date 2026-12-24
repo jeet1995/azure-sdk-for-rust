@@ -3,6 +3,7 @@
 
 //! Core driver primitives for the Cosmos DB Change Feed Processor.
 
+pub(crate) mod balancer;
 pub(crate) mod bootstrap;
 pub(crate) mod config;
 mod cosmos_lease_store;
@@ -21,9 +22,9 @@ pub use config::{
     ChangeFeedCheckpointPolicy, ChangeFeedProcessorConfig, LeaseActivity, LeaseFailureSummary,
     LeaseStatusSnapshot, LeaseStoreKind, ProcessorConfigSummary, ProcessorNotification,
     ProcessorState, ProcessorStatusSnapshot, DEFAULT_DEFERRED_CHECKPOINT_INTERVAL,
-    DEFAULT_FEED_POLL_DELAY, DEFAULT_LEASE_EXPIRATION_INTERVAL, DEFAULT_LEASE_RENEW_INTERVAL,
-    DEFAULT_MAX_ITEM_COUNT, DEFAULT_NOTIFICATION_CAPACITY, DEFAULT_POLLER_COUNT,
-    MIN_LEASE_RENEW_INTERVAL,
+    DEFAULT_FEED_POLL_DELAY, DEFAULT_LEASE_ACQUIRE_INTERVAL, DEFAULT_LEASE_EXPIRATION_INTERVAL,
+    DEFAULT_LEASE_RENEW_INTERVAL, DEFAULT_MAX_ITEM_COUNT, DEFAULT_NOTIFICATION_CAPACITY,
+    DEFAULT_POLLER_COUNT, MIN_LEASE_ACQUIRE_INTERVAL, MIN_LEASE_RENEW_INTERVAL,
 };
 pub use cosmos_lease_store::{CosmosDbLeaseStore, LeaseDiagnosticsObserver};
 pub use lease_store::{
