@@ -69,6 +69,8 @@ directly by Rust source remain with their crates.
 | 0031 | Query routing and backend filtering (`specs/0031-query-routing.md`) |
 | 0032 | Query routing E2E test plan (`specs/0032-query-routing-e2e-test-plan.md`) |
 | 0033 | Spec tests (`specs/0033-cosmos-spec-tests.md`) |
+| 0034 | Change feed processor (`specs/0034-change-feed-processor.md`) |
+| 0035 | Change feed processor test plan (`specs/0035-change-feed-processor-test-plan.md`) |
 
 ## Architecture decision records
 

@@ -5,7 +5,11 @@
 
 #[cfg(test)]
 use std::sync::Arc;
+#[cfg(all(test, feature = "unstable_change_feed_processor"))]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+#[cfg(feature = "unstable_change_feed_processor")]
+use time::OffsetDateTime;
 #[cfg(test)]
 use tokio::sync::watch;
 
@@ -28,6 +32,8 @@ const _: () = assert!(std::mem::size_of::<Clock>() == 0);
 #[derive(Debug)]
 struct FakeClock {
     time: watch::Sender<Instant>,
+    #[cfg(feature = "unstable_change_feed_processor")]
+    utc: Mutex<OffsetDateTime>,
 }
 
 impl Clock {
@@ -37,6 +43,16 @@ impl Clock {
             ClockKind::Real => Instant::now(),
             #[cfg(test)]
             ClockKind::Fake(inner) => *inner.time.borrow(),
+        }
+    }
+
+    /// Returns the current UTC wall-clock timestamp (informational/audit use only).
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub fn utc_now(&self) -> OffsetDateTime {
+        match &self.0 {
+            ClockKind::Real => OffsetDateTime::now_utc(),
+            #[cfg(test)]
+            ClockKind::Fake(inner) => *inner.utc.lock().expect("fake clock utc mutex poisoned"),
         }
     }
 
@@ -66,6 +82,11 @@ impl Clock {
     pub fn new_test() -> Self {
         Self(ClockKind::Fake(Arc::new(FakeClock {
             time: watch::channel(Instant::now()).0,
+            #[cfg(feature = "unstable_change_feed_processor")]
+            utc: Mutex::new(
+                OffsetDateTime::from_unix_timestamp(1_765_000_000)
+                    .expect("valid fixed test UTC epoch"),
+            ),
         })))
     }
 
@@ -75,6 +96,17 @@ impl Clock {
     #[cfg(test)]
     pub fn advance(&self, duration: Duration) {
         self.fake().time.send_modify(|now| *now += duration);
+    }
+
+    /// Moves a fake clock's UTC wall-clock time forward or backward independently of monotonic time.
+    #[cfg(all(test, feature = "unstable_change_feed_processor"))]
+    pub fn advance_utc(&self, delta: time::Duration) {
+        let mut utc = self
+            .fake()
+            .utc
+            .lock()
+            .expect("fake clock utc mutex poisoned");
+        *utc += delta;
     }
 
     /// Returns the number of registered fake-clock sleeps. Panics for a real clock.

@@ -3780,6 +3780,20 @@ impl CosmosDriver {
         Box::pin(self.execute_operation_direct_inner(operation, overrides, options, false)).await
     }
 
+    /// Executes a single-range Change Feed Processor read against the pinned
+    /// container generation captured during bootstrap without silently
+    /// re-canonicalizing onto a recreated container.
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) async fn execute_cfp_range_read(
+        &self,
+        operation: &CosmosOperation,
+        overrides: OperationOverrides,
+        options: &OperationOptions,
+    ) -> crate::error::Result<CosmosResponse> {
+        self.execute_planned_operation_direct(operation, overrides, options)
+            .await
+    }
+
     async fn execute_operation_direct_inner(
         &self,
         operation: &CosmosOperation,
@@ -4914,6 +4928,74 @@ impl CosmosDriver {
             return Ok(None);
         }
         Ok(Some(ranges.to_vec()))
+    }
+
+    /// Resolves the lowercase database account ID from cached/fetched account metadata.
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) async fn resolve_account_id(&self) -> crate::error::Result<String> {
+        let account_endpoint = AccountEndpoint::from(self.options.account());
+        let props = self
+            .runtime
+            .account_metadata_cache()
+            .get_or_fetch(account_endpoint, || {
+                self.fetch_account_properties(self.options.account())
+            })
+            .await?;
+        let id = props.id.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            return Err(crate::error::CosmosError::builder()
+                .with_status(crate::error::CosmosStatus::new(
+                    azure_core::http::StatusCode::BadRequest,
+                ))
+                .with_message("database account properties returned an empty account id")
+                .build());
+        }
+        Ok(id)
+    }
+
+    /// Resolves all partition key ranges for `container`, propagating topology
+    /// fetch and refresh errors instead of falling back to a stale cached map.
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) async fn resolve_all_partition_key_ranges_or_err(
+        &self,
+        container: &ContainerReference,
+        force_refresh: bool,
+        options: OperationOptions,
+    ) -> crate::error::Result<Vec<crate::models::partition_key_range::PartitionKeyRange>> {
+        let deadline = self
+            .operation_options_view(&options)
+            .end_to_end_latency_policy()
+            .map(|policy| Instant::now() + policy.timeout());
+        let routing_map = self
+            .pk_range_cache
+            .try_lookup_shared_for_session(
+                container,
+                force_refresh,
+                self.pk_range_page_fetcher(options, deadline),
+                deadline,
+            )
+            .await
+            .map_err(crate::error::CosmosError::into_public_error)?;
+        let Some(routing_map) = routing_map else {
+            return Err(crate::error::CosmosError::builder()
+                .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
+                .with_message(format!(
+                    "partition key ranges could not be resolved for container '{}'",
+                    container.rid()
+                ))
+                .build());
+        };
+        let ranges = routing_map.ranges();
+        if ranges.is_empty() {
+            return Err(crate::error::CosmosError::builder()
+                .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
+                .with_message(format!(
+                    "partition key range routing map is empty for container '{}'",
+                    container.rid()
+                ))
+                .build());
+        }
+        Ok(ranges.to_vec())
     }
 
     /// Returns the partition key ranges covering the given partition key.

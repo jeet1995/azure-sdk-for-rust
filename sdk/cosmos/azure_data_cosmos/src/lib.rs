@@ -34,6 +34,8 @@ pub use runtime::{CosmosRuntime, CosmosRuntimeBuilder};
 // Public modules
 // =========================================================================
 
+#[cfg(feature = "unstable_change_feed_processor")]
+pub mod change_feed;
 pub mod clients;
 pub mod diagnostics;
 pub mod error;

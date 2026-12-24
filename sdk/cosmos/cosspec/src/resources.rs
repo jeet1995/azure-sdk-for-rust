@@ -376,6 +376,28 @@ impl ExclusiveDatabase {
         )
         .await
     }
+
+    /// Waits until a container created directly through [`client`](Self::client)
+    /// is visible in metadata and ready to serve data-plane queries in every
+    /// region of the account.
+    ///
+    /// Probes run through a fresh framework harness client so retries do not
+    /// appear in `HttpTap` and never observe stale container-RID cache state
+    /// after a delete-and-recreate. This is a no-op on single-region and
+    /// in-memory accounts.
+    pub async fn wait_for_container_ready(&self, container: &str) -> SpecResult {
+        let provisioner = self.ctx.cell.account.provisioner();
+        if !provisioner.needs_container_readiness_barrier() {
+            return Ok(());
+        }
+        let harness = self
+            .ctx
+            .harness_client(self.ctx.cell.account.as_ref())
+            .await?;
+        provisioner
+            .wait_for_container_ready(&harness, &self.name, container)
+            .await
+    }
 }
 
 impl Inject for ExclusiveDatabase {
