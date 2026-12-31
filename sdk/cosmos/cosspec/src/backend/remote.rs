@@ -16,6 +16,7 @@ use azure_data_cosmos::{
     AccountEndpoint, AccountReference, CosmosClient, CosmosClientBuilder, CosmosRuntime,
     RoutingStrategy,
 };
+use azure_data_cosmos_test::resource_manager::ExistingDatabase;
 use std::{fmt, sync::Arc};
 
 /// How a remote account authenticates.
@@ -23,6 +24,7 @@ use std::{fmt, sync::Arc};
 pub(super) enum Credential {
     Key(Secret),
     Entra(Arc<dyn TokenCredential>),
+    Existing(Arc<ExistingDatabase>),
 }
 
 impl fmt::Debug for Credential {
@@ -30,6 +32,7 @@ impl fmt::Debug for Credential {
         f.write_str(match self {
             Credential::Key(_) => "Key",
             Credential::Entra(_) => "Entra",
+            Credential::Existing(_) => "Entra (existing database)",
         })
     }
 }
@@ -111,6 +114,10 @@ impl BackendAccount for EndpointAccount {
                 .build()
                 .await?;
             builder = builder.with_runtime(runtime);
+        } else if matches!(self.credential, Credential::Existing(_)) {
+            // A freshly resolved test client must not reuse routing state from
+            // a deleted container with the same name.
+            builder = builder.with_runtime(CosmosRuntime::builder().build().await?);
         }
         if let Some(encoding) = encoding {
             builder = builder.with_binary_encoding_options(encoding);
@@ -129,12 +136,18 @@ impl BackendAccount for EndpointAccount {
             Credential::Entra(credential) => {
                 AccountReference::with_credential(endpoint, credential.clone())
             }
+            Credential::Existing(database) => {
+                AccountReference::with_credential(endpoint, database.credential())
+            }
         };
         Ok(Box::pin(builder.build(account, self.routing.clone())).await?)
     }
 
     fn provisioner(&self) -> &dyn Provisioner {
-        &ControlPlaneProvisioner
+        match &self.credential {
+            Credential::Existing(database) => database.as_ref(),
+            _ => &ControlPlaneProvisioner,
+        }
     }
 }
 

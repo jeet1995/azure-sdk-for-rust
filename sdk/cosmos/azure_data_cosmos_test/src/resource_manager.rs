@@ -28,6 +28,9 @@ use std::{
 };
 use tokio::process::Command;
 
+mod existing_database;
+pub use existing_database::ExistingDatabase;
+
 const DEFAULT_RESOURCE_MANAGER_ENDPOINT: &str = "https://management.azure.com/";
 const RESOURCE_API_VERSION: &str = "2026-03-15";
 const PARTITION_MERGE_API_VERSION: &str = "2026-04-01-preview";

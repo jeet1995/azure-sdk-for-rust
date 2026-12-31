@@ -2,6 +2,11 @@
 // Licensed under the MIT License.
 
 //! Existing live Azure Cosmos DB accounts.
+//!
+//! For an Entra profile, set `COSMOS_EXISTING_DATABASE` and the ARM settings
+//! described by [`ExistingDatabase::from_env`] to borrow a database. This mode
+//! skips database creation, deletion and sweeping. It requires cleanup and
+//! rejects specs that request their own database.
 
 use super::{
     remote::{Credential, EndpointAccount},
@@ -14,6 +19,7 @@ use crate::{
 use async_trait::async_trait;
 use azure_core::credentials::{Secret, TokenCredential};
 use azure_data_cosmos::RoutingStrategy;
+use azure_data_cosmos_test::resource_manager::ExistingDatabase;
 use azure_identity::DeveloperToolsCredential;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -79,12 +85,20 @@ impl Backend for LiveBackend {
             .ok_or_else(|| format!("no enabled [backends.live.profiles.{profile}] account"))?;
         let regions = RegionMap::new(profile, |alias| account.regions.get(&alias).cloned())
             .map_err(|e| format!("[backends.live.profiles.{profile}] regions: {e}"))?;
+        let credential = if std::env::var_os("COSMOS_EXISTING_DATABASE").is_some() {
+            if !matches!(account.auth, LiveAuth::Entra) || !crate::pool::cleanup() {
+                return Err("existing database mode requires Entra and automatic cleanup".into());
+            }
+            Credential::Existing(Arc::new(ExistingDatabase::from_env(&account.endpoint)?))
+        } else {
+            Self::credential(&account.auth)?
+        };
         Ok(Arc::new(EndpointAccount {
             profile,
             routing: RoutingStrategy::PreferredRegions(regions.preferred()),
             regions,
             endpoint: account.endpoint.clone(),
-            credential: Self::credential(&account.auth)?,
+            credential,
             emulator_certificates: false,
             vnext_options: None,
         }))

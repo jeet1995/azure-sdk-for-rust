@@ -6,8 +6,9 @@
 //!
 //! * The account is opened once per `(backend, service profile)` cell.
 //! * The cell database holds every `SharedContainer` and every
-//!   `ExclusiveContainer` of the cell. It is deleted when the process exits
-//!   normally and swept on a later run otherwise.
+//!   `ExclusiveContainer` of the cell. A framework-created database is deleted
+//!   on normal exit and swept on a later run otherwise. An existing database
+//!   is never deleted or swept; only run-owned containers are removed.
 //! * With `--no-cleanup` ([`NO_CLEANUP_ARG`]), the run deletes nothing: not
 //!   exclusive resources, not cell databases, and not old leftovers.
 //! * Shared containers are created and seeded once per profile, then reused by
@@ -133,14 +134,19 @@ async fn detached<T: Send + 'static>(
 async fn open_cell(backend: Arc<dyn Backend>, profile: ServiceProfile) -> SpecResult<Arc<Cell>> {
     let account = backend.open_account(profile).await?;
     let admin = account.client(ClientOptions::default()).await?;
-    if cleanup() {
-        sweep(account.as_ref(), &admin).await?;
-    }
-    let database = resource_name();
-    account
-        .provisioner()
-        .create_database(&admin, &database)
-        .await?;
+    let database = if let Some(existing) = account.provisioner().existing_database() {
+        existing.name().to_owned()
+    } else {
+        if cleanup() {
+            sweep(account.as_ref(), &admin).await?;
+        }
+        let database = resource_name();
+        account
+            .provisioner()
+            .create_database(&admin, &database)
+            .await?;
+        database
+    };
     Ok(Arc::new(Cell {
         backend,
         account,
@@ -150,7 +156,7 @@ async fn open_cell(backend: Arc<dyn Backend>, profile: ServiceProfile) -> SpecRe
     }))
 }
 
-/// Deletes the cell database of every opened cell, unless cleanup is off.
+/// Cleans up run-owned resources of every opened cell, unless cleanup is off.
 ///
 /// Returns the kept cell databases as `(backend, profile, database)`, sorted.
 pub(crate) async fn close_all() -> SpecResult<Vec<(String, ServiceProfile, String)>> {
@@ -171,6 +177,10 @@ pub(crate) async fn close_all() -> SpecResult<Vec<(String, ServiceProfile, Strin
             .collect());
     }
     attempt_all(opened.iter().map(|(_, _, cell)| async move {
+        if let Some(existing) = cell.account.provisioner().existing_database() {
+            existing.cleanup().await?;
+            return Ok(());
+        }
         cell.account
             .provisioner()
             .delete_database(&cell.admin, &cell.database)

@@ -908,6 +908,8 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "azure_core 1.1.0",
+ "azure_identity 1.0.0",
+ "reqwest",
  "serde",
  "serde_json",
  "time",
@@ -1618,6 +1620,7 @@ dependencies = [
  "azure_core 1.1.0",
  "azure_data_cosmos",
  "azure_data_cosmos_driver",
+ "azure_data_cosmos_test",
  "azure_identity 1.0.0",
  "bytes",
  "cosspec_macros",

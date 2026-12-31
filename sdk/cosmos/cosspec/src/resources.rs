@@ -19,6 +19,7 @@ use azure_data_cosmos::{
         CustomResponseBuilder, FaultInjectionConditionBuilder, FaultInjectionResultBuilder,
         FaultInjectionRule, FaultInjectionRuleBuilder, FaultOperationType,
     },
+    models::TimeToLive,
     ContainerClient, CosmosClient, DatabaseClient, FeedScope, Query,
 };
 use futures::TryStreamExt;
@@ -193,6 +194,35 @@ pub struct ExclusiveContainer {
 }
 
 impl ExclusiveContainer {
+    /// Recreate the same empty container name and profile with a fresh client and resource ID.
+    pub async fn recreate_empty(&self) -> SpecResult<ContainerClient> {
+        let admin = self.ctx.harness_client(self.account.as_ref()).await?;
+        let provisioner = self.account.provisioner();
+        provisioner
+            .delete_container(&admin, &self.database, &self.name)
+            .await?;
+        provisioner
+            .create_container(&admin, &self.database, &self.name, &self.profile)
+            .await?;
+        self.client_with_faults([]).await
+    }
+
+    /// Enable expiration for items with an explicit TTL.
+    pub async fn enable_item_ttl(&self) -> SpecResult {
+        if let Some(existing) = self.account.provisioner().existing_database() {
+            existing.enable_item_ttl(&self.database, &self.name).await?;
+        } else {
+            let properties = self
+                .client
+                .read(None)
+                .await?
+                .into_model()?
+                .with_default_ttl(TimeToLive::NoDefault);
+            self.client.replace(properties, None).await?;
+        }
+        Ok(())
+    }
+
     async fn create(
         ctx: &Arc<SpecContext>,
         account: Arc<dyn BackendAccount>,
@@ -220,6 +250,12 @@ impl ExclusiveContainer {
         }
         pool::seed(harness, database, &name, &(profile.dataset)()).await?;
         let client = ctx.client(account.as_ref(), Vec::new()).await?;
+        if parameter.is_some() && account.provisioner().existing_database().is_some() {
+            // A different gateway connection can still be missing the new RID.
+            // These setup probes stay in the run recording, not in spec assertions.
+            crate::provision::wait_for_data_plane(&client, database, &name).await?;
+            ctx.tap().clear();
+        }
         let client = pool::container_client(&client, database, &name).await?;
         Ok(Self {
             ctx: ctx.clone(),
