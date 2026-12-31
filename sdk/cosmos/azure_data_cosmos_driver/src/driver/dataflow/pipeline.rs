@@ -239,6 +239,16 @@ impl OperationPlan {
         ContinuationToken::encode(&self.operation, &self.pipeline.snapshot_state()?)
     }
 
+    /// Returns `true` when the underlying pipeline has produced its final page
+    /// and no further pages remain.
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) fn is_drained(&self) -> crate::error::Result<bool> {
+        Ok(matches!(
+            self.pipeline.snapshot_state()?,
+            PipelineNodeState::Drained
+        ))
+    }
+
     /// Whether the driver must transcode each page's body back to text before
     /// returning it.
     ///

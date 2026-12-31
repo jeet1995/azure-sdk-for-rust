@@ -101,6 +101,7 @@ reqwest = [
 rustls = ["reqwest", "reqwest/rustls", "__tls"]
 native_tls = ["reqwest", "reqwest/native-tls", "__tls"]
 fault_injection = []
+unstable_change_feed_processor = []
 unstable_dtx = [] # Enables unstable Distributed Transaction APIs. Disabled by default and not production-ready.
 unstable_patch = [] # Enables unstable PATCH strategy configuration; core PATCH remains available without it.
 # `__internal_in_memory_emulator` exposes the in-memory query evaluator
@@ -142,6 +143,7 @@ features = [
   "tokio",
   "unstable_dtx",
   "unstable_patch",
+  "unstable_change_feed_processor",
 ]
 
 # Explicit [[test]] entries gate the feature-dependent integration test

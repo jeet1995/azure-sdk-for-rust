@@ -17,6 +17,7 @@
 - `key_auth`
 - `native_tls`
 - `rustls`
+- `unstable_change_feed_processor`
 - `unstable_delete_by_partition_key`
 - `unstable_dtx`
 - `unstable_opentelemetry`
@@ -296,6 +297,193 @@ impl From<&str> for ResourceIdentity {
 }
 impl From<String> for ResourceIdentity {
     fn from(name: String) -> Self;
+}
+#[cfg(feature = "unstable_change_feed_processor")]
+#[attr = Path("change_feed_processor/mod.rs")]
+pub mod change_feed {
+    #[derive(Clone, Debug)]
+    pub struct ChangeFeedHandlerContext {
+    }
+    impl ChangeFeedHandlerContext {
+        pub fn diagnostics(&self) -> &DiagnosticsContext;
+        pub fn lease_token(&self) -> &str;
+    }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub struct ChangeFeedLagEstimate {
+    }
+    impl ChangeFeedLagEstimate {
+        pub fn partitions(&self) -> &[ChangeFeedPartitionLag];
+        pub fn total_estimated_lag(&self) -> u64;
+    }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub struct ChangeFeedLeaseState {
+    }
+    impl ChangeFeedLeaseState {
+        pub fn has_checkpoint(&self) -> bool;
+        pub fn last_heartbeat_at(&self) -> Option<OffsetDateTime>;
+        pub fn lease_token(&self) -> &str;
+        pub fn owner(&self) -> Option<&str>;
+        pub fn processed_at(&self) -> Option<OffsetDateTime>;
+    }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub struct ChangeFeedPartitionLag {
+    }
+    impl ChangeFeedPartitionLag {
+        pub fn estimated_lag(&self) -> u64;
+        pub fn lease(&self) -> &ChangeFeedLeaseState;
+    }
+    #[derive(Debug)]
+    pub struct ChangeFeedProcessor<T> where T: DeserializeOwned + Send + 'static {
+    }
+    impl<T> ChangeFeedProcessor<T> where T: DeserializeOwned + Send + 'static {
+        pub fn builder<F, Fut, impl Into<String>: Into<String>, impl Into<String>: Into<String>>(monitored_container: ContainerClient, lease_store: LeaseStoreOptions, workload_name: impl Into<String>, worker_name: impl Into<String>, mode: ChangeFeedMode, change_feed_handler: F) -> ChangeFeedProcessorBuilder<T> where F: Fn(ChangeFeedHandlerContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static, Fut: Future<Output = crate::Result<()>> + Send + 'static;
+        pub fn is_started(&self) -> bool;
+        pub async fn start(&self) -> crate::Result<()>;
+        pub async fn stop(&self) -> crate::Result<()>;
+    }
+    impl<T> Drop for ChangeFeedProcessor<T> where T: DeserializeOwned + Send + 'static {
+        fn drop(&mut self);
+    }
+    #[derive(Debug)]
+    pub struct ChangeFeedProcessorAlert {
+    }
+    impl ChangeFeedProcessorAlert {
+        pub fn account_id(&self) -> &str;
+        pub fn container_name(&self) -> &str;
+        pub fn database_name(&self) -> Option<&str>;
+        pub fn details(&self) -> &str;
+        pub fn lease_token(&self) -> &str;
+        pub fn worker_name(&self) -> &str;
+        pub fn workload_name(&self) -> &str;
+    }
+    #[derive(Debug)]
+    pub struct ChangeFeedProcessorBuilder<T> where T: DeserializeOwned + Send + 'static {
+    }
+    impl<T> ChangeFeedProcessorBuilder<T> where T: DeserializeOwned + Send + 'static {
+        pub fn build(self) -> crate::Result<ChangeFeedProcessor<T>>;
+        pub fn new<F, Fut, impl Into<String>: Into<String>, impl Into<String>: Into<String>>(monitored_container: ContainerClient, lease_store: LeaseStoreOptions, workload_name: impl Into<String>, worker_name: impl Into<String>, mode: ChangeFeedMode, change_feed_handler: F) -> Self where F: Fn(ChangeFeedHandlerContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static, Fut: Future<Output = crate::Result<()>> + Send + 'static;
+        pub fn with_alert_handler<F, Fut>(self, handler: F) -> Self where F: Fn(ChangeFeedProcessorAlert) -> Fut + Send + Sync + 'static, Fut: Future<Output = ()> + Send + 'static;
+        pub fn with_checkpoint_policy(self, policy: ChangeFeedCheckpointPolicy) -> Self;
+        pub fn with_feed_poll_delay(self, delay: Duration) -> Self;
+        pub fn with_lease_acquire_interval(self, interval: Duration) -> Self;
+        pub fn with_lease_expiration_interval(self, interval: Duration) -> Self;
+        pub fn with_lease_renew_interval(self, interval: Duration) -> Self;
+        pub fn with_lease_verification_enabled_on_restart(self, enabled: bool) -> Self;
+        pub fn with_max_item_count(self, max_item_count: MaxItemCountHint) -> Self;
+        pub fn with_start_from(self, start_from: ChangeFeedStartFrom) -> Self;
+    }
+    #[derive(Clone, Debug)]
+    pub struct ChangeFeedProcessorMonitor {
+    }
+    impl ChangeFeedProcessorMonitor {
+        pub async fn estimate_lag(&self) -> crate::Result<ChangeFeedLagEstimate>;
+        pub async fn leases(&self) -> crate::Result<Vec<ChangeFeedLeaseState>>;
+        pub fn new<impl Into<String>: Into<String>>(monitored_container: ContainerClient, lease_store: LeaseStoreOptions, workload_name: impl Into<String>, mode: ChangeFeedMode) -> crate::Result<Self>;
+    }
+    #[derive(Clone, Debug)]
+    pub struct LeaseStoreContext {
+    }
+    impl LeaseStoreContext {
+        pub fn background() -> Self;
+        pub async fn cancelled(&self);
+        pub fn is_cancelled(&self) -> bool;
+        pub fn remaining_budget(&self) -> Option<Duration>;
+    }
+    impl Default for LeaseStoreContext {
+        fn default() -> Self;
+    }
+    #[derive(Clone)]
+    pub struct LeaseStoreError {
+    }
+    impl LeaseStoreError {
+        pub fn is_transient(&self) -> bool;
+        pub fn is_write_not_applied(&self) -> bool;
+        pub fn permanent<impl Into<Box<dyn StdError + Send + Sync + 'static>>: Into<Box<dyn StdError + Send + Sync + 'static>>>(source: impl Into<Box<dyn StdError + Send + Sync + 'static>>) -> Self;
+        pub fn retry_after(&self) -> Option<Duration>;
+        pub fn transient<impl Into<Box<dyn StdError + Send + Sync + 'static>>: Into<Box<dyn StdError + Send + Sync + 'static>>>(source: impl Into<Box<dyn StdError + Send + Sync + 'static>>) -> Self;
+        pub fn with_retry_after(self, retry_after: Duration) -> Self;
+        pub fn with_write_not_applied(self) -> Self;
+    }
+    impl Debug for LeaseStoreError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+    }
+    impl Display for LeaseStoreError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+    }
+    impl Error for LeaseStoreError {
+        fn source(&self) -> Option<&dyn StdError + 'static>;
+    }
+    #[derive(Clone, Debug, Default, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub struct LeaseStoreListPage {
+        pub records: Vec<LeaseStoreRecord>,
+        pub continuation: Option<String>,
+    }
+    impl LeaseStoreListPage {
+        pub fn new(records: Vec<LeaseStoreRecord>, continuation: Option<String>) -> Self;
+    }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub struct LeaseStoreRecord {
+        pub id: String,
+        pub concurrency_token: String,
+        pub payload: Vec<u8>,
+    }
+    impl LeaseStoreRecord {
+        pub fn new<impl Into<String>: Into<String>, impl Into<String>: Into<String>, impl Into<Vec<u8>>: Into<Vec<u8>>>(id: impl Into<String>, concurrency_token: impl Into<String>, payload: impl Into<Vec<u8>>) -> Self;
+    }
+    #[derive(Clone, Copy, Debug)]
+    pub struct LeaseStoreRecordKey<'a> {
+        pub workload_key: &'a str,
+        pub id: &'a str,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub enum ChangeFeedCheckpointPolicy {
+        Eager,
+        Deferred { max_interval: std::time::Duration },
+    }
+    impl Default for ChangeFeedCheckpointPolicy {
+        fn default() -> Self;
+    }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub enum CreateOutcome {
+        Created(String),
+        AlreadyExists,
+    }
+    #[derive(Clone, Copy, Debug)]
+    pub enum DeleteCondition<'a> {
+        IfMatch(&'a str),
+        Unconditional,
+    }
+    #[derive(Clone, Debug)]
+    #[non_exhaustive]
+    pub enum LeaseStoreOptions {
+        CosmosDb { lease_container: crate::clients::ContainerClient },
+        Custom(std::sync::Arc<dyn ChangeFeedLeaseStore>),
+    }
+    impl LeaseStoreOptions {
+        pub fn cosmos_db(lease_container: ContainerClient) -> Self;
+        pub fn custom(store: Arc<dyn ChangeFeedLeaseStore>) -> Self;
+    }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub enum ReplaceOutcome {
+        Replaced(String),
+        ConcurrencyMismatch,
+        NotFound,
+    }
+    #[async_trait]
+    pub trait ChangeFeedLeaseStore: Send + Sync + 'static {
+        async fn create(&self, ctx: &LeaseStoreContext, key: LeaseStoreRecordKey<'_>, payload: &[u8]) -> Result<CreateOutcome, LeaseStoreError>;
+        async fn delete(&self, ctx: &LeaseStoreContext, key: LeaseStoreRecordKey<'_>, condition: DeleteCondition<'_>) -> Result<(), LeaseStoreError>;
+        async fn list(&self, ctx: &LeaseStoreContext, workload_key: &str, continuation: Option<&str>, limit: Option<u32>) -> Result<LeaseStoreListPage, LeaseStoreError>;
+        async fn read(&self, ctx: &LeaseStoreContext, key: LeaseStoreRecordKey<'_>) -> Result<Option<LeaseStoreRecord>, LeaseStoreError>;
+        async fn replace(&self, ctx: &LeaseStoreContext, key: LeaseStoreRecordKey<'_>, expected_concurrency_token: &str, payload: &[u8]) -> Result<ReplaceOutcome, LeaseStoreError>;
+        async fn validate(&self, _ctx: &LeaseStoreContext) -> Result<(), LeaseStoreError>;
+    }
 }
 pub mod clients {
     #[derive(Clone)]

@@ -618,5 +618,16 @@
       ]
     }
   ],
-  "words": []
+  "words": [
+    "bootstrapper",
+    "checkpointed",
+    "checkpointing",
+    "GLSN",
+    "heartbeating",
+    "LLSN",
+    "nonblank",
+    "peekable",
+    "recoverably",
+    "wakeups"
+  ]
 }

@@ -123,6 +123,7 @@ unstable_patch = [
 ] # Enables the unstable PATCH API with bounded duplicate suppression. Disabled by default.
 unstable_delete_by_partition_key = [
 ] # Enables the unstable API for background deletion of a logical partition. Disabled by default.
+unstable_change_feed_processor = ["azure_data_cosmos_driver/unstable_change_feed_processor"]
 __internal_in_memory_emulator = [
   "azure_data_cosmos_driver/__internal_in_memory_emulator",
   "key_auth",
@@ -148,6 +149,7 @@ features = [
   "unstable_dtx",
   "unstable_patch",
   "unstable_delete_by_partition_key",
+  "unstable_change_feed_processor",
   "rustls",
 ]
 

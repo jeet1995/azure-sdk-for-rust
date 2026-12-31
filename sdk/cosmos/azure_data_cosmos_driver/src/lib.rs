@@ -23,6 +23,9 @@
 //! the consuming SDK in its native language.
 
 pub mod binary_json;
+#[cfg(feature = "unstable_change_feed_processor")]
+/// Change feed processing APIs for SDK adapters.
+pub mod change_feed;
 pub mod diagnostics;
 pub mod driver;
 pub mod error;
