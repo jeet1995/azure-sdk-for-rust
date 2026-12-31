@@ -418,6 +418,10 @@ let driver = Driver::builder()
 
 ## Testing
 
+- Read this checkout's [Cosmos test-writing guide](TESTING.md) before writing, changing or reviewing Rust Cosmos tests.
+- After each meaningful batch, complete the [author checks](TESTING.md#before-requesting-independent-review) first: simplify abstractions, demonstrate defect detection and restoration, read the full diff and affected callers, then fix and repeat.
+- Only then have an independent reviewer use [test-readability-review](../../.github/skills/test-readability-review/SKILL.md) on the corrected revision. Fix findings and obtain a recheck before handoff.
+- If the skill is unavailable, apply the [guide's checklist](TESTING.md#readability-checklist) directly. If no independent reviewer is available, use the same checklist and label the result **self-review**, noting the independent review gap.
 - Use `#[recorded::test]` for integration tests that interact with Cosmos DB
 - Unit tests should focus on:
   - Request building logic
