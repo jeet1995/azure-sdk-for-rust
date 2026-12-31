@@ -9,6 +9,8 @@
 // Specs favor plain `.await` over boxing large futures so they read as specifications.
 #![allow(clippy::large_futures)]
 
+mod change_feed_processor;
+mod change_feed_processor_cases;
 mod framework;
 mod items;
 mod query;
